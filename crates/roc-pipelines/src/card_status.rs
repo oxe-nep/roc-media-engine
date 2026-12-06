@@ -150,7 +150,10 @@ pub fn enable_ip_senders(index: u32) -> Option<IpSenderEnable> {
 
 /// [`enable_ip_senders`] for a configured device name, with logging.
 pub fn enable_ip_senders_for_device(device: &str, why: &str) {
-    let index = crate::describe::decklink_device_number(device);
+    enable_ip_senders_logged(crate::describe::decklink_device_number(device), device, why);
+}
+
+fn enable_ip_senders_logged(index: u32, device: &str, why: &str) {
     match enable_ip_senders(index) {
         Some(r) if r.failed > 0 => tracing::warn!(
             device, index, enabled = r.enabled, failed = r.failed, why,
@@ -167,8 +170,10 @@ pub fn enable_all_ip_senders() {
     {
         // SAFETY: no arguments; returns the cached device count.
         let n = unsafe { ffi::roc_dl_device_count() }.max(0) as u32;
+        // Iterate SDK indices directly: device *names* are 1-based ("… (1)"),
+        // so formatting the index as a name would skip the last device.
         for index in 0..n {
-            enable_ip_senders_for_device(&index.to_string(), "engine start");
+            enable_ip_senders_logged(index, &format!("DeckLink #{}", index + 1), "engine start");
         }
     }
 }
