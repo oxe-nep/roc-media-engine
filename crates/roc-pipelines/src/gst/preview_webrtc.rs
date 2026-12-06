@@ -56,6 +56,9 @@ impl WebRtcPreview {
 
         // Dedicated preview encode from raw progressive frames at source size.
         // x264 avoids a second NVENC session when all 8 channels already use the GPU.
+        // mtu=1200: rtph264pay's default 1400 + SRTP/UDP/IP overhead exceeds the
+        // 1422-byte path MTU to VPN/tunnel clients; full-size video fragments were
+        // silently dropped (audio fine, no frame ever assembled → black "Live").
         let desc = format!(
             "queue name=q_v_{tag} max-size-buffers=4 leaky=downstream ! \
              videoconvert ! video/x-raw,format=I420 ! \
@@ -63,7 +66,7 @@ impl WebRtcPreview {
              bitrate=8000 key-int-max=50 bframes=0 ! \
              video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline ! \
              h264parse config-interval=-1 ! \
-             rtph264pay name=vpay_{tag} pt=96 config-interval=-1 aggregate-mode=zero-latency ! \
+             rtph264pay name=vpay_{tag} pt=96 mtu=1200 config-interval=-1 aggregate-mode=zero-latency ! \
              application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 ! \
              webrtcbin name=webrtc_{tag} bundle-policy=max-bundle \
              queue name=q_a_{tag} max-size-buffers=4 leaky=downstream ! \
