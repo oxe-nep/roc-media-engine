@@ -188,6 +188,10 @@ pub fn spawn_tc_autostart(orch: Arc<Orchestrator>, ui: Arc<UiState>, hls_dir: Pa
 pub fn spawn_signal_watch(orch: Arc<Orchestrator>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        // DeckLink IP: ST 2110 senders don't always start after a host reboot.
+        // Enable every device's sender flows once at start; each output also
+        // re-enables its own senders when its pipeline starts playing.
+        let _ = tokio::task::spawn_blocking(roc_pipelines::enable_all_ip_senders).await;
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -196,6 +200,8 @@ pub fn spawn_signal_watch(orch: Arc<Orchestrator>) {
             if let Err(e) = tokio::task::spawn_blocking(move || {
                 let _ = o.list_channels();
                 let _ = o.list_tc_loops();
+                // Playout polling also arms its outputs' ST 2110 senders.
+                let _ = o.list_playout();
             })
             .await
             {

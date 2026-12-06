@@ -111,6 +111,100 @@ mod ffi {
 
     extern "C" {
         pub fn roc_dl_query(index: u32, out: *mut RocDlStatus) -> i32;
+        pub fn roc_dl_enable_output_flows(index: u32, failed: *mut i32) -> i32;
+        pub fn roc_dl_device_count() -> i32;
+    }
+}
+
+/// Result of enabling a DeckLink IP device's ST 2110 senders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpSenderEnable {
+    pub enabled: u32,
+    pub failed: u32,
+}
+
+/// Enable every ST 2110 sender flow (video/audio/anc) on DeckLink `device-number`
+/// `index` via `IDeckLinkIPFlow::Enable`. `None` when the SDK is not built in or
+/// the device has no IP flows (SDI cards).
+///
+/// After a host reboot the DeckLink IP senders do not always start transmitting
+/// even while playback runs; re-enabling the flows (what Desktop Video Setup or
+/// an NMOS controller does) brings them up. Enabling an active flow is harmless.
+pub fn enable_ip_senders(index: u32) -> Option<IpSenderEnable> {
+    #[cfg(roc_decklink_sdk)]
+    {
+        let mut failed = 0i32;
+        // SAFETY: `failed` is a valid exclusively borrowed i32; the callee only writes to it.
+        let n = unsafe { ffi::roc_dl_enable_output_flows(index, &mut failed) };
+        if n < 0 {
+            return None;
+        }
+        Some(IpSenderEnable { enabled: n as u32, failed: failed.max(0) as u32 })
+    }
+    #[cfg(not(roc_decklink_sdk))]
+    {
+        let _ = index;
+        None
+    }
+}
+
+/// [`enable_ip_senders`] for a configured device name, with logging.
+pub fn enable_ip_senders_for_device(device: &str, why: &str) {
+    let index = crate::describe::decklink_device_number(device);
+    match enable_ip_senders(index) {
+        Some(r) if r.failed > 0 => tracing::warn!(
+            device, index, enabled = r.enabled, failed = r.failed, why,
+            "ST 2110 senders: some flows failed to enable"
+        ),
+        Some(r) => tracing::info!(device, index, enabled = r.enabled, why, "ST 2110 senders enabled"),
+        None => tracing::debug!(device, index, "no DeckLink IP flows to enable"),
+    }
+}
+
+/// Enable ST 2110 senders on every DeckLink device (engine start).
+pub fn enable_all_ip_senders() {
+    #[cfg(roc_decklink_sdk)]
+    {
+        // SAFETY: no arguments; returns the cached device count.
+        let n = unsafe { ffi::roc_dl_device_count() }.max(0) as u32;
+        for index in 0..n {
+            enable_ip_senders_for_device(&index.to_string(), "engine start");
+        }
+    }
+}
+
+/// Enables an output's ST 2110 senders once its pipeline has been PLAYING for
+/// [`Self::SETTLE`] (the SDK wants playback running first so the SDP matches).
+/// Re-arm with [`Self::reset`] whenever the output pipeline is replaced.
+#[derive(Debug, Default)]
+pub struct IpSenderArm {
+    playing_since: Option<Instant>,
+    done: bool,
+}
+
+impl IpSenderArm {
+    pub const SETTLE: Duration = Duration::from_secs(1);
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Feed the output's current state; true exactly once per arm, when the
+    /// senders should be enabled now.
+    pub fn tick(&mut self, playing: bool, now: Instant) -> bool {
+        if self.done {
+            return false;
+        }
+        if !playing {
+            self.playing_since = None;
+            return false;
+        }
+        let since = *self.playing_since.get_or_insert(now);
+        if now.duration_since(since) < Self::SETTLE {
+            return false;
+        }
+        self.done = true;
+        true
     }
 }
 
@@ -150,6 +244,23 @@ mod tests {
 
     fn locked(mode: &'static str) -> CardStatus {
         CardStatus { locked: true, detected_mode: Some(mode), current_mode: None }
+    }
+
+    #[test]
+    fn sender_arm_fires_once_after_settle_and_rearms() {
+        let mut a = IpSenderArm::default();
+        let t0 = Instant::now();
+        assert!(!a.tick(false, t0));
+        assert!(!a.tick(true, t0));
+        assert!(!a.tick(true, t0 + Duration::from_millis(500)));
+        // Dropping out of PLAYING restarts the settle time.
+        assert!(!a.tick(false, t0 + Duration::from_millis(900)));
+        assert!(!a.tick(true, t0 + Duration::from_millis(1000)));
+        assert!(a.tick(true, t0 + Duration::from_millis(2100)));
+        assert!(!a.tick(true, t0 + Duration::from_secs(10)));
+        a.reset();
+        assert!(!a.tick(true, t0 + Duration::from_secs(11)));
+        assert!(a.tick(true, t0 + Duration::from_secs(13)));
     }
 
     #[test]

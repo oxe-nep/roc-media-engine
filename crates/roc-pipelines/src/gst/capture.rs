@@ -46,6 +46,46 @@ fn install_mux_av_sync_log(tag: &str) {
     tracing::info!(%tag, "mux A/V sync: identity single-segment + keyframe-gated AAC");
 }
 
+/// REC branch queues are leaky so a stalled recording (mp4mux waiting on a
+/// pad, slow NAS) drops its own buffers instead of back-pressuring the live
+/// tees. Before this, a stalled proxy REC blocked encoded tee `e`, which froze
+/// live output and let raw frames pile up until the engine was OOM-killed.
+/// Logs (at most every 10 s) whenever the recording is dropping.
+fn make_record_queue(name: &str, max_time: gstreamer::ClockTime, channel: u32, tag: &str) -> Result<gstreamer::Element> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let q = gstreamer::ElementFactory::make("queue")
+        .name(name)
+        .property("max-size-buffers", 0u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", max_time)
+        .build()
+        .context("record queue")?;
+    q.set_property_from_str("leaky", "downstream");
+    let last = std::sync::Arc::new(AtomicU64::new(0));
+    let (qname, tag) = (name.to_string(), tag.to_string());
+    q.connect("overrun", false, move |_| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = last.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 10
+            && last
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                channel,
+                role = %tag,
+                queue = %qname,
+                "REC branch stalled — dropping recording buffers to protect live output"
+            );
+        }
+        None
+    });
+    Ok(q)
+}
+
 /// Drop AAC buffers until `gate` is opened (first video keyframe).
 /// Installed on the audio queue sink so stale pre-keyframe PCM never buffers.
 fn install_av_start_gate(audio_queue: &gstreamer::Element, gate: std::sync::Arc<std::sync::atomic::AtomicBool>) {
@@ -1661,10 +1701,12 @@ impl ChannelPipeline {
         let audio_tee = pipeline.by_name("a");
         let parse_element = parse_element_for_codec(&self.preset.video_codec);
 
-        let queue_v = gstreamer::ElementFactory::make("queue")
-            .name(format!("q_{tag}_v_{}", self.id))
-            .build()
-            .context("queue video")?;
+        let queue_v = make_record_queue(
+            &format!("q_{tag}_v_{}", self.id),
+            gstreamer::ClockTime::from_seconds(2),
+            self.id,
+            tag,
+        )?;
         let parse = gstreamer::ElementFactory::make(parse_element)
             .name(format!("parse_{tag}_{}", self.id))
             .build()
@@ -2210,17 +2252,32 @@ impl ChannelPipeline {
         let mut els = Vec::new();
 
         for pair in 0..pairs {
-            let queue_a = gstreamer::ElementFactory::make("queue")
-                .name(format!("q_{tag}_a{pair}_{}", self.id))
-                .property(
+            let queue_a = if ts_align {
+                // REC: must never back-pressure the shared audio tee `a`.
+                let q = make_record_queue(
+                    &format!("q_{tag}_a{pair}_{}", self.id),
+                    gstreamer::ClockTime::from_mseconds(500),
+                    self.id,
+                    tag,
+                )?;
+                q.set_property(
                     "min-threshold-time",
                     gstreamer::ClockTime::from_mseconds(hold_ms),
-                )
-                .property("max-size-buffers", 64u32)
-                .property("max-size-bytes", 0u32)
-                .property("max-size-time", gstreamer::ClockTime::from_mseconds(250))
-                .build()
-                .context("queue audio")?;
+                );
+                q
+            } else {
+                gstreamer::ElementFactory::make("queue")
+                    .name(format!("q_{tag}_a{pair}_{}", self.id))
+                    .property(
+                        "min-threshold-time",
+                        gstreamer::ClockTime::from_mseconds(hold_ms),
+                    )
+                    .property("max-size-buffers", 64u32)
+                    .property("max-size-bytes", 0u32)
+                    .property("max-size-time", gstreamer::ClockTime::from_mseconds(250))
+                    .build()
+                    .context("queue audio")?
+            };
             let matrix = stereo_pair_matrix(pair);
             let desc = format!(
                 "audioconvert mix-matrix=\"{matrix}\" ! \

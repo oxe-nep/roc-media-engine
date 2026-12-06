@@ -14,7 +14,7 @@ pub use preview_webrtc::WebRtcPreview;
 pub use probe::probe_gst_devices;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -99,6 +99,13 @@ fn poll_tc_runtime(rt: &mut TcLoopRuntime) {
     // Refresh live format label from DeckLink src caps.
     if let Some(fmt) = tc_read_live_format(rt) {
         rt.format_summary = Some(fmt.summary());
+    }
+    let playing = rt
+        .pipeline
+        .as_ref()
+        .is_some_and(|p| p.current_state() == gstreamer::State::Playing);
+    if rt.sender_arm.tick(playing, std::time::Instant::now()) {
+        crate::enable_ip_senders_for_device(&rt.launch_opts.output_device, "TC output playing");
     }
 }
 
@@ -189,6 +196,20 @@ fn tc_adapt_candidate(rt: &mut TcLoopRuntime) -> Option<String> {
     Some(fmt.mode)
 }
 
+/// Fully release a TC pipeline's DeckLink devices before they are reopened.
+///
+/// Both engine SEGVs (Dec 2 and Dec 3 2026) hit within seconds of a TC
+/// relaunch that set the old graph to NULL and immediately opened the same
+/// DeckLink input/output in a new one. Wait for NULL to complete, drop the
+/// graph, and give the driver a moment before the caller reopens the device.
+fn release_tc_pipeline(p: gstreamer::Pipeline) {
+    use gstreamer::prelude::*;
+    let _ = p.set_state(gstreamer::State::Null);
+    let _ = p.state(gstreamer::ClockTime::from_seconds(3));
+    drop(p);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+}
+
 fn relaunch_tc_for_mode(rt: &mut TcLoopRuntime, channel_id: u32, new_mode: &str) -> Result<()> {
     use gstreamer::prelude::*;
     let was_srt = rt.srt;
@@ -211,7 +232,7 @@ fn relaunch_tc_for_mode(rt: &mut TcLoopRuntime, channel_id: u32, new_mode: &str)
         flag.store(true, Ordering::SeqCst);
     }
     if let Some(p) = rt.pipeline.take() {
-        let _ = p.set_state(gstreamer::State::Null);
+        release_tc_pipeline(p);
     }
 
     rt.launch_opts.input_mode = new_mode.to_string();
@@ -226,6 +247,7 @@ fn relaunch_tc_for_mode(rt: &mut TcLoopRuntime, channel_id: u32, new_mode: &str)
         rt.signal_flip_attempts = 0;
     }
     rt.status = TcLoopStatus::Restarting;
+    rt.sender_arm.reset();
 
     let launch = build_tc_loop_launch(&rt.launch_opts);
     let pipeline = gstreamer::parse::launch(&launch)
@@ -630,11 +652,14 @@ fn poll_playout_runtime(p: &mut PlayoutRuntime) {
             p.audio_peaks = [-90.0; 2];
         }
     }
+    let playing = pipeline.current_state() == gstreamer::State::Playing;
+    if p.sender_arm.tick(playing, std::time::Instant::now()) {
+        crate::enable_ip_senders_for_device(&p.device, "playout output playing");
+    }
 }
 
 pub struct GstBackend {
     max_nvenc: usize,
-    nvenc_used: AtomicUsize,
     /// Serialize all graph mutations (attach/detach/start/stop) across channels.
     /// Concurrent multi-channel REC stop previously raced inside GStreamer/DeckLink.
     gst_op: Mutex<()>,
@@ -662,6 +687,8 @@ struct PlayoutRuntime {
     mark_out_sec: Option<f64>,
     position_sec: Option<f64>,
     duration_sec: Option<f64>,
+    /// Enable this output's ST 2110 senders once playback is running.
+    sender_arm: crate::IpSenderArm,
 }
 
 struct TcLoopRuntime {
@@ -696,6 +723,9 @@ struct TcLoopRuntime {
     card_follow: crate::CardFormatFollower,
     /// Card status API answered — supersedes the caps-based adapt below.
     card_status_ok: bool,
+    /// Enable the OUT device's ST 2110 senders once playback is running
+    /// (re-armed on every relaunch).
+    sender_arm: crate::IpSenderArm,
 }
 
 impl GstBackend {
@@ -703,7 +733,6 @@ impl GstBackend {
         gstreamer::init().context("gstreamer::init")?;
         Ok(Self {
             max_nvenc: 8,
-            nvenc_used: AtomicUsize::new(0),
             gst_op: Mutex::new(()),
             channels: Mutex::new(HashMap::new()),
             presets: Mutex::new(HashMap::new()),
@@ -717,6 +746,35 @@ impl GstBackend {
     pub fn with_nvenc_limit(mut self, limit: usize) -> Self {
         self.max_nvenc = limit;
         self
+    }
+
+    /// NVENC sessions in use, derived from live state instead of a counter:
+    /// encode channels Running/Waiting + TC loops Running/Restarting.
+    ///
+    /// The old inc/dec counter leaked: a channel that ended in Error was never
+    /// decremented on stop (and TC decrements could wrap below zero), so the
+    /// limit check refused new work ("NVENC session limit reached") while the
+    /// GPU was idle. Errored or stopped pipelines never hold a slot here.
+    ///
+    /// Takes `channels` then `tc_loops` one after the other (never nested);
+    /// call it without holding either.
+    fn nvenc_in_use(&self) -> usize {
+        let ch = self
+            .channels
+            .lock()
+            .values()
+            .filter(|p| matches!(p.status, ChannelStatus::Running | ChannelStatus::Waiting))
+            .count();
+        let tc = self
+            .tc_loops
+            .lock()
+            .values()
+            .filter(|t| {
+                t.pipeline.is_some()
+                    && matches!(t.status, TcLoopStatus::Running | TcLoopStatus::Restarting)
+            })
+            .count();
+        ch + tc
     }
 
     /// Relaunch channels whose card status reported a different input format
@@ -936,7 +994,7 @@ impl PipelineBackend for GstBackend {
         };
 
         let _gst = self.gst_op.lock();
-        let used = self.nvenc_used.load(Ordering::SeqCst);
+        let used = self.nvenc_in_use();
         if used >= self.max_nvenc {
             bail!("NVENC session limit reached ({}/{})", used, self.max_nvenc);
         }
@@ -951,23 +1009,20 @@ impl PipelineBackend for GstBackend {
             pipe.set_detected(fmt);
         }
         pipe.start_with_mode(&locked)?;
-        self.nvenc_used.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     fn stop_capture(&self, channel_id: u32) -> Result<()> {
         // Finalize REC EOS outside gst_op (same pattern as stop_*_recording).
-        let (pending_proxy, pending_hq, was_live) = {
+        let (pending_proxy, pending_hq) = {
             let _gst = self.gst_op.lock();
             let mut map = self.channels.lock();
             let pipe = map
                 .get_mut(&channel_id)
                 .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
-            let was_live =
-                matches!(pipe.status, ChannelStatus::Running | ChannelStatus::Waiting);
             let pending_proxy = pipe.begin_stop_proxy_recording()?;
             let pending_hq = pipe.begin_stop_hq_recording()?;
-            (pending_proxy, pending_hq, was_live)
+            (pending_proxy, pending_hq)
         };
         let mut eos_err = None;
         for pending in [pending_proxy, pending_hq].into_iter().flatten() {
@@ -984,12 +1039,6 @@ impl PipelineBackend for GstBackend {
                 .get_mut(&channel_id)
                 .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
             pipe.stop()?;
-            if was_live {
-                let prev = self.nvenc_used.fetch_sub(1, Ordering::SeqCst);
-                if prev == 0 {
-                    self.nvenc_used.store(0, Ordering::SeqCst);
-                }
-            }
         }
         if let Some(e) = eos_err {
             return Err(e);
@@ -1256,23 +1305,25 @@ impl PipelineBackend for GstBackend {
         // Same lock order as mutations: gst_op → channels (poll_bus may adapt/relaunch).
         let snap = {
             let _gst = self.gst_op.lock();
+            let used = self.nvenc_in_use();
             let mut map = self.channels.lock();
             let pipe = map
                 .get_mut(&channel_id)
                 .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
             pipe.poll_bus();
             let pending = pipe.pending_format_reprobe();
-            let snap = pipe.snapshot(self.nvenc_used.load(Ordering::SeqCst));
+            let snap = pipe.snapshot(used);
             (snap, pending)
         };
         if snap.1 {
             self.drain_pending_format_reprobes();
             let _gst = self.gst_op.lock();
+            let used = self.nvenc_in_use();
             let mut map = self.channels.lock();
             let pipe = map
                 .get_mut(&channel_id)
                 .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
-            return Ok(pipe.snapshot(self.nvenc_used.load(Ordering::SeqCst)));
+            return Ok(pipe.snapshot(used));
         }
         Ok(snap.0)
     }
@@ -1281,8 +1332,8 @@ impl PipelineBackend for GstBackend {
         let mut pending = false;
         let snaps = {
             let _gst = self.gst_op.lock();
+            let used = self.nvenc_in_use();
             let mut map = self.channels.lock();
-            let used = self.nvenc_used.load(Ordering::SeqCst);
             let mut ids: Vec<u32> = map.keys().copied().collect();
             ids.sort_unstable();
             ids.into_iter()
@@ -1299,8 +1350,8 @@ impl PipelineBackend for GstBackend {
         if pending {
             self.drain_pending_format_reprobes();
             let _gst = self.gst_op.lock();
+            let used = self.nvenc_in_use();
             let map = self.channels.lock();
-            let used = self.nvenc_used.load(Ordering::SeqCst);
             let mut ids: Vec<u32> = map.keys().copied().collect();
             ids.sort_unstable();
             return ids
@@ -1319,8 +1370,8 @@ impl PipelineBackend for GstBackend {
         // Rising-edge re-probe is flagged here; drained after the lock is released.
         let (snaps, pending) = {
             let _gst = self.gst_op.lock();
+            let used = self.nvenc_in_use();
             let mut map = self.channels.lock();
-            let used = self.nvenc_used.load(Ordering::SeqCst);
             let mut ids: Vec<u32> = map.keys().copied().collect();
             ids.sort_unstable();
             let mut pending = false;
@@ -1351,7 +1402,7 @@ impl PipelineBackend for GstBackend {
     }
 
     fn nvenc_used(&self) -> usize {
-        self.nvenc_used.load(Ordering::SeqCst)
+        self.nvenc_in_use()
     }
 
     fn nvenc_limit(&self) -> usize {
@@ -1468,6 +1519,7 @@ impl PipelineBackend for GstBackend {
                 mark_out_sec: None,
                 position_sec: if is_file { Some(0.0) } else { None },
                 duration_sec,
+                sender_arm: crate::IpSenderArm::default(),
             },
         );
         Ok(())
@@ -1669,14 +1721,13 @@ impl PipelineBackend for GstBackend {
                 if let Some(flag) = &old.udp_stop {
                     flag.store(true, Ordering::SeqCst);
                 }
-                if let Some(p) = old.pipeline {
-                    let _ = p.set_state(gstreamer::State::Null);
+                if let Some(p) = old.pipeline.take() {
+                    release_tc_pipeline(p);
                 }
-                let _ = self.nvenc_used.fetch_sub(1, Ordering::SeqCst);
             }
         }
 
-        let used = self.nvenc_used.load(Ordering::SeqCst);
+        let used = self.nvenc_in_use();
         if used >= self.max_nvenc {
             bail!("NVENC session limit reached ({}/{})", used, self.max_nvenc);
         }
@@ -1720,7 +1771,6 @@ impl PipelineBackend for GstBackend {
         }
 
         let aac_pairs = crate::describe::aac_stereo_pairs(opts.preset.audio_channels);
-        self.nvenc_used.fetch_add(1, Ordering::SeqCst);
         self.tc_loops.lock().insert(
             channel_id,
             TcLoopRuntime {
@@ -1751,6 +1801,7 @@ impl PipelineBackend for GstBackend {
                 signal_flip_attempts: 0,
                 card_follow: crate::CardFormatFollower::default(),
                 card_status_ok: false,
+                sender_arm: crate::IpSenderArm::default(),
             },
         );
         self.workflows
@@ -1772,7 +1823,6 @@ impl PipelineBackend for GstBackend {
             if let Some(p) = rt.pipeline.take() {
                 let _ = p.set_state(gstreamer::State::Null);
             }
-            let _ = self.nvenc_used.fetch_sub(1, Ordering::SeqCst);
         }
         if let Some(entry) = self.workflows.lock().get_mut(&channel_id) {
             if matches!(entry.0, WorkflowKind::Timecode) {
