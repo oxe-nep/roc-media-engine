@@ -406,16 +406,20 @@ fn gst_mode_is_interlaced(mode: &str) -> bool {
     gst_mode_looks_interlaced(mode)
 }
 
-/// Live raw-video queue: about 1 s of frames, then drop the oldest.
+/// Capture raw-video queue (DeckLink → deinterlace → encoder): at most 50
+/// frames (1-2 s), then drop the oldest. Named `rawq` so the capture can log
+/// overruns.
 ///
-/// These used to be unbounded (`max-size-*=0`). When anything downstream
+/// It used to be unbounded (`max-size-*=0`). When anything downstream
 /// stalled (e.g. a recording's mp4mux blocking encoded tee `e`), raw frames
 /// from the DeckLink source piled up at ~80-100 MB/s until the kernel
 /// OOM-killed the engine (27.9 GB peak, Nov 25 / Nov 27 / Dec 4 2026).
-/// A live source cannot be back-pressured anyway; dropping is the only
-/// honest option, and it keeps the rest of the graph alive.
-pub(crate) const LIVE_RAW_QUEUE: &str =
-    "queue max-size-buffers=0 max-size-bytes=0 max-size-time=1000000000 leaky=downstream";
+///
+/// Limited by frame *count*, not `max-size-time`: a time limit is computed
+/// from buffer timestamps, which jump when a source is re-routed, and a
+/// leaky queue then drops frames that are not actually late.
+pub(crate) const CAPTURE_RAW_QUEUE: &str =
+    "queue name=rawq max-size-buffers=50 max-size-bytes=0 max-size-time=0 leaky=downstream";
 
 fn decklink_video_sink(device: &str, mode: &str) -> String {
     // Default video-format is 8bit-yuv (UYVY only). 10bit-yuv unlocks v210 for
@@ -627,7 +631,7 @@ pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
          {meter}",
         enc = nvenc_chain(live_codec, preset, bitrate_kbit, gop),
         out_branches = out_branches.join(" "),
-        live_q = LIVE_RAW_QUEUE,
+        live_q = CAPTURE_RAW_QUEUE,
     )
 }
 
@@ -762,7 +766,7 @@ pub fn build_playout_launch(opts: &PlayoutLaunchOpts) -> String {
          d. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0 ! \
            video/x-h264 ! h264parse config-interval=-1 ! avdec_h264 ! \
            videoconvert ! identity name=vpos silent=true ! tee name=v \
-         v. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=1000000000 ! \
+         v. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0 ! \
            videoscale ! videorate skip-to-first=true ! videoconvert ! \
            {raw_caps} ! \
            {vsink} \
@@ -888,14 +892,14 @@ pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
     let raw_caps = decklink_sink_raw_caps("1920", height, fr, interlaced);
     let out_branch = if interlaced {
         format!(
-            "v. ! {LIVE_RAW_QUEUE} ! \
+            "v. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0 ! \
                videoconvert ! \
                {raw_caps} ! \
                {vsink}"
         )
     } else {
         format!(
-            "v. ! {LIVE_RAW_QUEUE} ! \
+            "v. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0 ! \
                videoscale ! videorate skip-to-first=true ! videoconvert ! \
                {raw_caps} ! \
                {vsink}"
@@ -903,12 +907,10 @@ pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
     };
 
     // Progressive tee `t` for program encode + on-demand WebRTC H.264 preview.
-    // Leaky: tee `v` pushes to its branches in turn, so a stalled encode/SRT
-    // side would otherwise freeze the ST 2110 OUT as well.
     let prog_tee = if interlaced {
-        format!("v. ! {LIVE_RAW_QUEUE} ! deinterlace mode=auto ! tee name=t")
+        "v. ! queue ! deinterlace mode=auto ! tee name=t"
     } else {
-        format!("v. ! {LIVE_RAW_QUEUE} ! tee name=t")
+        "v. ! queue ! tee name=t"
     };
 
     let thumb = if let Some(dir) = &opts.hls_dir {
@@ -940,7 +942,7 @@ pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
          decklinkaudiosrc device-number={in_num} channels=8 ! \
            audioconvert ! audio/x-raw,channels=8,rate=48000,layout=interleaved ! \
            tee name=a allow-not-linked=true \
-         a. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=1000000000 leaky=downstream ! \
+         a. ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=0 ! \
            audioconvert ! audio/x-raw,format=S16LE,channels=8,rate=48000,layout=interleaved ! \
            {asink} \
          {aac} \

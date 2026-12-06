@@ -50,19 +50,31 @@ fn install_mux_av_sync_log(tag: &str) {
 /// pad, slow NAS) drops its own buffers instead of back-pressuring the live
 /// tees. Before this, a stalled proxy REC blocked encoded tee `e`, which froze
 /// live output and let raw frames pile up until the engine was OOM-killed.
+/// Limited by buffer count (not time: timestamps jump on re-route).
 /// Logs (at most every 10 s) whenever the recording is dropping.
-fn make_record_queue(name: &str, max_time: gstreamer::ClockTime, channel: u32, tag: &str) -> Result<gstreamer::Element> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+fn make_record_queue(name: &str, max_buffers: u32, channel: u32, tag: &str) -> Result<gstreamer::Element> {
     let q = gstreamer::ElementFactory::make("queue")
         .name(name)
-        .property("max-size-buffers", 0u32)
+        .property("max-size-buffers", max_buffers)
         .property("max-size-bytes", 0u32)
-        .property("max-size-time", max_time)
+        .property("max-size-time", 0u64)
         .build()
         .context("record queue")?;
     q.set_property_from_str("leaky", "downstream");
+    watch_queue_overrun(
+        &q,
+        channel,
+        tag,
+        "REC branch stalled — dropping recording buffers to protect live output",
+    );
+    Ok(q)
+}
+
+/// Log (at most every 10 s) when a leaky queue overruns, i.e. drops buffers.
+pub(crate) fn watch_queue_overrun(q: &gstreamer::Element, channel: u32, tag: &str, what: &'static str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
     let last = std::sync::Arc::new(AtomicU64::new(0));
-    let (qname, tag) = (name.to_string(), tag.to_string());
+    let (qname, tag) = (q.name().to_string(), tag.to_string());
     q.connect("overrun", false, move |_| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -74,16 +86,10 @@ fn make_record_queue(name: &str, max_time: gstreamer::ClockTime, channel: u32, t
                 .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            tracing::warn!(
-                channel,
-                role = %tag,
-                queue = %qname,
-                "REC branch stalled — dropping recording buffers to protect live output"
-            );
+            tracing::warn!(channel, role = %tag, queue = %qname, "{what}");
         }
         None
     });
-    Ok(q)
 }
 
 /// Drop AAC buffers until `gate` is opened (first video keyframe).
@@ -1275,6 +1281,15 @@ impl ChannelPipeline {
             let _ = pipeline.set_state(gstreamer::State::Null);
             return Err(err).context("capture set PLAYING");
         }
+        // Bounded raw queue (CAPTURE_RAW_QUEUE): say so when it drops frames.
+        if let Some(q) = pipeline.by_name("rawq") {
+            watch_queue_overrun(
+                &q,
+                self.id,
+                "capture",
+                "capture raw queue full — downstream stalled, dropping input frames",
+            );
+        }
         // Live encode bitrate: count buffers into encoded tee `e`.
         self.encode_bitrate.reset();
         if let Some(tee) = pipeline.by_name("e") {
@@ -1701,12 +1716,8 @@ impl ChannelPipeline {
         let audio_tee = pipeline.by_name("a");
         let parse_element = parse_element_for_codec(&self.preset.video_codec);
 
-        let queue_v = make_record_queue(
-            &format!("q_{tag}_v_{}", self.id),
-            gstreamer::ClockTime::from_seconds(2),
-            self.id,
-            tag,
-        )?;
+        // ~2-4 s of encoded video.
+        let queue_v = make_record_queue(&format!("q_{tag}_v_{}", self.id), 100, self.id, tag)?;
         let parse = gstreamer::ElementFactory::make(parse_element)
             .name(format!("parse_{tag}_{}", self.id))
             .build()
@@ -2254,12 +2265,8 @@ impl ChannelPipeline {
         for pair in 0..pairs {
             let queue_a = if ts_align {
                 // REC: must never back-pressure the shared audio tee `a`.
-                let q = make_record_queue(
-                    &format!("q_{tag}_a{pair}_{}", self.id),
-                    gstreamer::ClockTime::from_mseconds(500),
-                    self.id,
-                    tag,
-                )?;
+                // PCM buffers are one video frame each: ~1 s.
+                let q = make_record_queue(&format!("q_{tag}_a{pair}_{}", self.id), 25, self.id, tag)?;
                 q.set_property(
                     "min-threshold-time",
                     gstreamer::ClockTime::from_mseconds(hold_ms),
