@@ -77,8 +77,16 @@ pub fn decklink_device_number(device: &str) -> u32 {
 }
 
 fn decklink_src(device: &str, mode: &str) -> String {
+    decklink_src_opts(device, mode, true)
+}
+
+/// `drop_no_signal`: when true the source delivers nothing while the input
+/// has no signal (encode capture). When false it keeps delivering the card's
+/// no-signal frames (black), which TC needs: otherwise the DeckLink OUT keeps
+/// repeating the last frame of the previous source ("frozen" picture) instead
+/// of black with running timecode.
+fn decklink_src_opts(device: &str, mode: &str, drop_no_signal: bool) -> String {
     // Prefer a concrete mode (caller probes when config is `auto`).
-    // drop-no-signal-frames keeps the pipeline alive across brief ST 2110 gaps.
     // profile=one-sub-device-full allows simultaneous IN (encode) + OUT (decode)
     // on the same DeckLink IP sub-device.
     let mode = if mode.trim().is_empty() || mode.eq_ignore_ascii_case("auto") {
@@ -87,9 +95,10 @@ fn decklink_src(device: &str, mode: &str) -> String {
         mode.trim()
     };
     format!(
-        "decklinkvideosrc name=dlsrc device-number={} mode={} drop-no-signal-frames=true profile=one-sub-device-full",
+        "decklinkvideosrc name=dlsrc device-number={} mode={} drop-no-signal-frames={} profile=one-sub-device-full",
         decklink_device_number(device),
-        mode
+        mode,
+        drop_no_signal
     )
 }
 
@@ -834,7 +843,9 @@ fn tc_sink_geometry(mode: &str) -> (&'static str, &'static str) {
 /// **Proxy encode** (SRT + WebRTC tee `e`) is always progressive — deinterlace
 /// before NVENC when the source is interlaced.
 pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
-    let src = decklink_src(&opts.input_device, &opts.input_mode);
+    // Keep frames flowing without input signal: OUT shows black + timecode
+    // instead of freezing on the previous source's last frame.
+    let src = decklink_src_opts(&opts.input_device, &opts.input_mode, false);
     let overlay = tc_overlay_element(opts);
     // Prefer explicit output_mode, but default to the same as input (not playout progressive).
     let out_mode = {
@@ -1145,6 +1156,8 @@ mod tests {
             hls_dir: Some("/tmp/roc-tc".into()),
         });
         assert!(launch.contains("mode=1080i50"), "{launch}");
+        // TC keeps frames flowing without signal (black, not a frozen frame).
+        assert!(launch.contains("drop-no-signal-frames=false"), "{launch}");
         assert!(launch.contains("interlace-mode=interleaved"), "{launch}");
         assert!(
             launch.contains("format=v210")
