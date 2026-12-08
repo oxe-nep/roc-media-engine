@@ -143,7 +143,10 @@ pub struct VideoDepay {
 impl VideoDepay {
     pub fn new(device: u32, fmt: VideoFormat, sink: Box<dyn FrameSink>, status: Arc<Mutex<StreamStatus>>) -> Self {
         publish_video_input(device, &fmt, false);
-        VideoDepay { device, asm: Assembler::new(fmt), sink, status, rate: Rate::new() }
+        let asm = Assembler::new(fmt);
+        // In flight: 2 assembling + queued in GStreamer (appsrc 4, queues 3+2).
+        asm.prefill(8);
+        VideoDepay { device, asm, sink, status, rate: Rate::new() }
     }
 }
 

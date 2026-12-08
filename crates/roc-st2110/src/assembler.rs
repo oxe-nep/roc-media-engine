@@ -98,6 +98,11 @@ impl Assembler {
         &self.fmt
     }
 
+    /// Pre-allocate frame buffers (call before the stream starts).
+    pub fn prefill(&self, n: usize) {
+        self.pool.prefill(n);
+    }
+
     /// Feed one RTP packet (UDP payload) received on `leg`.
     pub fn push(&mut self, leg: usize, pkt: &[u8], emit: &mut impl FnMut(Frame)) {
         let leg = leg.min(LEGS - 1);

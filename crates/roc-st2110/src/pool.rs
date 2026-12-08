@@ -22,6 +22,17 @@ impl FramePool {
         self.size
     }
 
+    /// Allocate `n` idle buffers up front and touch every page, so the
+    /// receive thread does not stall on page faults for its first frames
+    /// (that overflowed the NIC queue at stream start).
+    pub fn prefill(&self, n: usize) {
+        let mut free = self.free.lock();
+        while free.len() < n.min(MAX_FREE) {
+            // Non-zero fill: a zero memset on fresh calloc memory may be elided.
+            free.push(vec![0x10u8; self.size]);
+        }
+    }
+
     pub fn get(&self) -> FrameBuf {
         let data = self.free.lock().pop().unwrap_or_else(|| vec![0u8; self.size]);
         FrameBuf { data, home: Arc::downgrade(&self.free) }
@@ -74,6 +85,14 @@ mod tests {
         assert_eq!(b.as_ref().as_ptr(), ptr);
         assert_eq!(b.as_ref()[0], 7, "recycled, not re-zeroed");
         assert_eq!(b.as_ref().len(), 16);
+    }
+
+    #[test]
+    fn prefill_is_capped_and_used_first() {
+        let pool = FramePool::new(8);
+        pool.prefill(100);
+        assert_eq!(pool.free.lock().len(), MAX_FREE);
+        assert_eq!(pool.get().as_ref()[0], 0x10);
     }
 
     #[test]
