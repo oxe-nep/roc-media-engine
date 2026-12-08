@@ -305,15 +305,16 @@ fn meter_branch() -> &'static str {
      fakesink name=ameter_sink sync=false async=false"
 }
 
-/// 1 fps JPEG thumbnail for the encode grid (`/thumb/{id}`).
+/// 1 fps JPEG thumbnail for the encode grid (`/thumb/{id}`). The rate is cut
+/// before converting and scaling, so only the frames kept are processed.
 fn thumb_jpeg_branch(hls_dir: &str) -> String {
     // max-files=2 + %05d keeps the last two frames, so a complete JPEG always
     // exists while the next one is written; the API serves the newest complete one.
     let loc = format!("{hls_dir}/thumb%05d.jpg");
     format!(
         "t. ! queue max-size-buffers=2 leaky=downstream ! \
-         videoconvert ! videoscale ! videorate skip-to-first=true ! \
-         video/x-raw,width=640,height=360,framerate=1/1 ! \
+         videorate skip-to-first=true drop-only=true ! video/x-raw,framerate=1/1 ! \
+         videoconvert ! videoscale ! video/x-raw,width=640,height=360 ! \
          jpegenc quality=80 idct-method=float ! \
          multifilesink location=\"{loc}\" max-files=2 next-file=buffer \
          post-messages=false sync=false async=false"
@@ -828,15 +829,15 @@ pub fn build_playout_launch(opts: &PlayoutLaunchOpts) -> String {
         // Stereo listen audio can rejoin once pad negotiation is proven stable.
         format!(
             "v. ! queue max-size-buffers=8 leaky=downstream ! \
-               videoconvert ! videoscale ! videorate skip-to-first=true ! \
-               video/x-raw,width=640,height=360,framerate=10/1 ! \
+               videorate skip-to-first=true drop-only=true ! video/x-raw,framerate=10/1 ! \
+               videoconvert ! videoscale ! video/x-raw,width=640,height=360 ! \
                x264enc tune=zerolatency speed-preset=ultrafast bitrate=800 key-int-max=20 bframes=0 ! \
                video/x-h264,profile=baseline ! h264parse config-interval=-1 ! \
                hlssink2 name=hls_l0 location=\"{seg}\" playlist-location=\"{playlist}\" \
                target-duration=1 max-files=6 playlist-length=6 \
              v. ! queue max-size-buffers=2 leaky=downstream ! \
-               videoconvert ! videoscale ! videorate skip-to-first=true ! \
-               video/x-raw,width=640,height=360,framerate=1/1 ! \
+               videorate skip-to-first=true drop-only=true ! video/x-raw,framerate=1/1 ! \
+               videoconvert ! videoscale ! video/x-raw,width=640,height=360 ! \
                jpegenc quality=80 idct-method=float ! \
                multifilesink location=\"{thumb}\" max-files=2 next-file=buffer \
                post-messages=false sync=false async=false"
@@ -1010,8 +1011,8 @@ pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
         let loc = format!("{dir}/thumb%05d.jpg");
         format!(
             "t. ! queue max-size-buffers=2 leaky=downstream ! \
-               videoconvert ! videoscale ! videorate skip-to-first=true ! \
-               video/x-raw,width=640,height=360,framerate=1/1 ! \
+               videorate skip-to-first=true drop-only=true ! video/x-raw,framerate=1/1 ! \
+               videoconvert ! videoscale ! video/x-raw,width=640,height=360 ! \
                jpegenc quality=80 idct-method=float ! \
                multifilesink location=\"{loc}\" max-files=2 next-file=buffer \
                post-messages=false sync=false async=false"
