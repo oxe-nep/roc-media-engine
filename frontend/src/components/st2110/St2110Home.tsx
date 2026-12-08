@@ -8,12 +8,14 @@ import { St2110Provider, useSt2110 } from "./useSt2110";
 import InputsView from "./InputsView";
 import OutputsView from "./OutputsView";
 import MediaView from "./MediaView";
+import SettingsView from "./SettingsView";
 
-type Tab = "inputs" | "outputs" | "media" | "system";
+type Tab = "inputs" | "outputs" | "media" | "settings" | "system";
 const TABS: { id: Tab; label: string; icon: string }[] = [
-  { id: "inputs", label: "Inputs", icon: "fa-table-cells" },
+  { id: "inputs", label: "Channels", icon: "fa-table-cells" },
   { id: "outputs", label: "Outputs", icon: "fa-tower-broadcast" },
-  { id: "media", label: "Media", icon: "fa-film" },
+  { id: "media", label: "Playout media", icon: "fa-film" },
+  { id: "settings", label: "Settings", icon: "fa-sliders" },
   { id: "system", label: "System", icon: "fa-gauge" },
 ];
 
@@ -67,12 +69,12 @@ function Shell() {
                 <i className={`fa-solid ${t.icon}`} aria-hidden /> {t.label}
               </button>
             ))}
-            <button type="button" className="s2-tab" onClick={() => setLibrary(true)}>
-              <i className="fa-solid fa-folder-open" aria-hidden /> Recordings
-            </button>
           </nav>
         </div>
         <div className="header-actions">
+          <button type="button" className="s2-btn" onClick={() => setLibrary(true)}>
+            <i className="fa-solid fa-folder-open" aria-hidden /> Recordings
+          </button>
           <SystemStatus />
         </div>
       </header>
@@ -80,6 +82,7 @@ function Shell() {
       {tab === "inputs" ? <InputsView /> : null}
       {tab === "outputs" ? <OutputsView /> : null}
       {tab === "media" ? <MediaView /> : null}
+      {tab === "settings" ? <SettingsView /> : null}
       {tab === "system" ? (
         <div className="s2-system">
           <St2110Panel open />

@@ -119,7 +119,7 @@ export default function MediaView() {
             <tr key={m.id}>
               <td>{m.name}</td>
               <td className="num">{fmtSize(m.size)}</td>
-              <td className="s2-muted">{new Date(m.created_at).toLocaleString()}</td>
+              <td className="s2-muted">{new Date(m.created_at).toLocaleString("sv-SE", { dateStyle: "short", timeStyle: "short" })}</td>
               <td className="s2-actions">
                 {players.map((p) => (
                   <button key={p.device} type="button" className="s2-btn sm" onClick={() => play(p.device, m)} title={`Play now on TX ${p.device}`}>

@@ -92,9 +92,11 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
       <div className="s2-card-body">
         <div className="s2-card-head">
           <div>
-            <div className="s2-card-title">TX {o.device}</div>
-            <div className="s2-muted" title={o.label}>
-              {o.label}
+            <div className="s2-card-title" title={`NMOS: ${o.label}`}>
+              TX {o.device}
+            </div>
+            <div className="s2-muted s2-small">
+              {o.video_legs.length ? o.video_legs.map((l) => l ?? "—").join(" / ") : "No destination"}
             </div>
           </div>
           <span className={`s2-chip ${state.cls}`} title={state.text}>
@@ -144,10 +146,8 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
         </div>
 
         <div className="s2-muted s2-small">
-          {o.video_legs.length ? `To ${o.video_legs.map((l) => l ?? "—").join(" / ")}` : "No destination"}
           {o.source !== o.configured_source ? (
             <>
-              {" · "}
               <button type="button" className="s2-link" disabled={busy} onClick={() => run(() => setSt2110OutputSource(o.device, null))}>
                 back to config ({o.configured_source})
               </button>
