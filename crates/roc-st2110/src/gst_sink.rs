@@ -95,7 +95,7 @@ impl Feed {
     }
 }
 
-struct Snapshot {
+pub(crate) struct Snapshot {
     pipeline: gst::Pipeline,
     appsrc: AppSrc,
     last: Option<Instant>,

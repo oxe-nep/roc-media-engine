@@ -361,11 +361,11 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
             drop(t);
             if !live {
                 canvas.fill(x0, y0, tw, th, GREY);
-                canvas.text(x0 + tw / 2 - 27, y0 + th / 2 - 7, 1, "NO SIGNAL", RED);
+                canvas.text(x0 + tw / 2 - 54, y0 + th / 2 - 14, 2, "NO SIGNAL", RED);
             }
             // Label.
             let name = if live && !format.is_empty() { format!("RX {device}  {format}") } else { format!("RX {device}") };
-            canvas.label(x0 + 4, y0 + th - 30, 1, &name, WHITE, PANEL);
+            canvas.label(x0 + 4, y0 + th - 44, 2, &name, WHITE, PANEL);
             // Meters on the right edge.
             let mh = th - 24;
             for ch in 0..2 {
@@ -386,11 +386,11 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
         for r in 1..ROWS {
             canvas.fill(0, r * th - 2, canvas.w_pg, 4, BLACK);
         }
-        // Title + clock, centred.
+        // Title (if any) + clock, centred.
         let clock = chrono::Local::now().format("%H:%M:%S").to_string();
-        let banner = format!("{}  {clock}", title.to_ascii_uppercase());
-        let bw = banner.chars().count() * 12 + 4;
-        canvas.label(canvas.w_pg.saturating_sub(bw) / 2, canvas.h / 2 - 18, 2, &banner, WHITE, BLACK);
+        let banner = if title.is_empty() { clock } else { format!("{}  {clock}", title.to_ascii_uppercase()) };
+        let bw = banner.chars().count() * 18 + 6;
+        canvas.label(canvas.w_pg.saturating_sub(bw) / 2, canvas.h / 2 - 27, 3, &banner, WHITE, BLACK);
 
         queue.push(Arc::new(canvas.data[..frame_bytes].to_vec()));
     }

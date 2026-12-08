@@ -335,7 +335,7 @@ impl Service {
                 let pk = crate::tx::VideoPacketizer::new(fmt.clone(), s.ssrc, roc_nmos::senders::VIDEO_PT)?;
                 if let SenderSource::Multiview(first) = source {
                     let devices: Vec<u32> = (first..first + 16).collect();
-                    let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.node_label.clone(), self.busy_cpus.clone())?;
+                    let (m, q) = crate::multiview::Multiview::start(devices, &fmt, String::new(), self.busy_cpus.clone())?;
                     mv = Some(m);
                     snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
