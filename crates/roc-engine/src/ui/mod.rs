@@ -45,6 +45,7 @@ pub fn router(
     ui: Arc<UiState>,
     hls_dir: PathBuf,
     data_dir: PathBuf,
+    extra: Router,
 ) -> Router {
     let _ = std::fs::create_dir_all(&hls_dir);
     let sys = Arc::new(SysCollector::new(ui.recordings_dir()));
@@ -73,6 +74,7 @@ pub fn router(
     let mut app = Router::new()
         .merge(ui_routes)
         .merge(native)
+        .merge(extra)
         .nest_service("/hls", hls)
         .layer(from_fn(move |req: Request, next: Next| {
             let key = key_for_mw.clone();

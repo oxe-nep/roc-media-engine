@@ -35,6 +35,44 @@ pub struct Config {
     /// Absent = disabled (DeckLink capture hosts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nmos: Option<NmosConfig>,
+    /// ST 2110 receive path (DPDK). Needs `nmos` (routes and leg interfaces come from it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub st2110: Option<St2110Config>,
+}
+
+/// DPDK receive path for the NMOS receivers. The ports are the netdevs of
+/// `nmos.interfaces`; mlx5 runs bifurcated in flow-isolation mode, so the
+/// kernel keeps PTP and everything else.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct St2110Config {
+    /// CPU for the DPDK main lcore / receive thread (pick one on the NIC's NUMA node).
+    pub rx_cpu: u32,
+    /// Hugepage memory to reserve on the NIC's NUMA node, MB.
+    #[serde(default = "default_st2110_socket_mem")]
+    pub socket_mem_mb: u32,
+    /// RX queues per port = max concurrent streams.
+    #[serde(default = "default_st2110_queues")]
+    pub queues: u16,
+    /// Also join the groups on the kernel netdev (registers the multicast MAC;
+    /// SDN fabrics route without it).
+    #[serde(default = "default_true")]
+    pub igmp_join: bool,
+    /// Write a 1 fps JPEG per active video receiver to `{hls_dir}/st2110/rx{N}.jpg`.
+    #[serde(default = "default_true")]
+    pub snapshots: bool,
+    /// Extra EAL arguments, appended as-is.
+    #[serde(default)]
+    pub eal_args: Vec<String>,
+}
+
+fn default_st2110_socket_mem() -> u32 {
+    2048
+}
+fn default_st2110_queues() -> u16 {
+    8
+}
+fn default_true() -> bool {
+    true
 }
 
 /// NMOS node presented to the facility controller (TFC). Mirrors how a
@@ -385,6 +423,7 @@ impl Config {
                 })
                 .collect(),
             nmos: None,
+            st2110: None,
         }
     }
 

@@ -1,0 +1,31 @@
+[package]
+name = "roc-st2110"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ST 2110-20 video receive path: DPDK RX, ST 2022-7 merge, frame assembly"
+
+[features]
+default = []
+# DPDK receive (Linux, needs libdpdk via pkg-config). Without it the crate
+# builds (assembler, SDP, stats) but cannot open ports.
+dpdk = ["dep:libc"]
+# GStreamer bridge: frames → appsrc → intervideosink + JPEG snapshot.
+gst = ["dep:gstreamer", "dep:gstreamer-app"]
+
+[dependencies]
+anyhow.workspace = true
+parking_lot.workspace = true
+roc-config.workspace = true
+roc-nmos.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+libc = { version = "0.2", optional = true }
+gstreamer = { workspace = true, optional = true }
+gstreamer-app = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = "1"

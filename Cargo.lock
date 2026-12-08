@@ -1234,7 +1234,9 @@ dependencies = [
  "parking_lot",
  "roc-config",
  "roc-devices",
+ "roc-nmos",
  "roc-pipelines",
+ "roc-st2110",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1244,6 +1246,23 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "roc-nmos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "parking_lot",
+ "roc-config",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
  "uuid",
 ]
 
@@ -1266,6 +1285,24 @@ dependencies = [
  "thiserror",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "roc-st2110"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "gstreamer",
+ "gstreamer-app",
+ "libc",
+ "parking_lot",
+ "roc-config",
+ "roc-nmos",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1384,6 +1421,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sharded-slab"
@@ -1829,6 +1872,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 

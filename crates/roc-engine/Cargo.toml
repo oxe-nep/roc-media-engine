@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [features]
 default = []
-gst = ["roc-pipelines/gst"]
+gst = ["roc-pipelines/gst", "roc-st2110/gst"]
+# ST 2110 receive via DPDK (Linux, libdpdk). recording-2110 builds with `--features gst,st2110`.
+st2110 = ["roc-st2110/dpdk"]
 
 [dependencies]
 anyhow.workspace = true
@@ -23,6 +25,7 @@ parking_lot.workspace = true
 roc-config.workspace = true
 roc-devices.workspace = true
 roc-nmos.workspace = true
+roc-st2110 = { workspace = true, default-features = false }
 roc-pipelines = { path = "../roc-pipelines", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

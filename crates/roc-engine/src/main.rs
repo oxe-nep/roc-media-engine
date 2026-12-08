@@ -144,7 +144,22 @@ async fn main() -> Result<()> {
         None => None,
     };
 
-    let app = ui::router(orch, ui, cfg.hls_dir.clone(), data_dir.clone());
+    // ST 2110 receive path (DPDK): follows the NMOS receivers' active routes.
+    let mut extra = axum::Router::new();
+    if let (Some(node), Some(nmos_cfg), Some(st)) = (&_nmos, cfg.nmos.clone(), cfg.st2110.clone()) {
+        let svc = roc_st2110::start(node.clone(), nmos_cfg, st, cfg.hls_dir.clone()).await;
+        extra = extra.route(
+            "/api/st2110",
+            axum::routing::get(move || {
+                let svc = svc.clone();
+                async move { axum::Json(svc.status_json()) }
+            }),
+        );
+    } else if cfg.st2110.is_some() {
+        tracing::error!("st2110 is configured but the NMOS node is not running; receive path disabled");
+    }
+
+    let app = ui::router(orch, ui, cfg.hls_dir.clone(), data_dir.clone(), extra);
     tracing::info!(%addr, hls = %cfg.hls_dir.display(), "roc-media-engine listening (UI cutover)");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;

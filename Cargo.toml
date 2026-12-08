@@ -5,6 +5,7 @@ members = [
     "crates/roc-devices",
     "crates/roc-pipelines",
     "crates/roc-nmos",
+    "crates/roc-st2110",
     "crates/roc-engine",
     "spikes/decklink_nvenc",
     "spikes/list_devices",
@@ -14,6 +15,7 @@ default-members = [
     "crates/roc-devices",
     "crates/roc-pipelines",
     "crates/roc-nmos",
+    "crates/roc-st2110",
     "crates/roc-engine",
 ]
 
@@ -52,3 +54,4 @@ roc-config = { path = "crates/roc-config" }
 roc-devices = { path = "crates/roc-devices" }
 roc-pipelines = { path = "crates/roc-pipelines" }
 roc-nmos = { path = "crates/roc-nmos" }
+roc-st2110 = { path = "crates/roc-st2110" }
