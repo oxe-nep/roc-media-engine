@@ -68,7 +68,7 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
     Ok(RxConfig {
         pci,
         numa_node,
-        rx_cpu: cfg.rx_cpu,
+        rx_cpus: if cfg.rx_cpus.is_empty() { vec![cfg.rx_cpu] } else { cfg.rx_cpus.clone() },
         socket_mem_mb: cfg.socket_mem_mb,
         queues: cfg.queues,
         igmp_join: cfg.igmp_join,

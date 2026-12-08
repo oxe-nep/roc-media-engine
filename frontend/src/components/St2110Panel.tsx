@@ -167,6 +167,16 @@ export default function St2110Panel({ open }: { open: boolean }) {
               </span>
             );
           })}
+          {data.rx.workers?.map((w) => (
+            <span key={w.cpu} title="Receive core: share of time spent on packets (the rest is empty polling)">
+              Rx CPU {w.cpu}: {w.streams} stream{w.streams === 1 ? "" : "s"} ·{" "}
+              {w.busy_pct >= 85 ? (
+                <Sev sev="warning">{w.busy_pct.toFixed(0)}% busy</Sev>
+              ) : (
+                `${w.busy_pct.toFixed(0)}% busy`
+              )}
+            </span>
+          ))}
         </div>
       ) : null}
     </>

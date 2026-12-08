@@ -1096,6 +1096,8 @@ export interface St2110Status {
     ready: boolean;
     error: string | null;
     ports: { pci: string; ipackets: number; imissed: number; ierrors: number; rx_nombuf: number }[];
+    /** Busy-polling receive cores; busy_pct near 100 = saturated. */
+    workers?: { cpu: number; streams: number; busy_pct: number }[];
   } | null;
   init_error: string | null;
   streams: St2110Stream[];

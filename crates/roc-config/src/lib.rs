@@ -47,6 +47,11 @@ pub struct Config {
 pub struct St2110Config {
     /// CPU for the DPDK main lcore / receive thread (pick one on the NIC's NUMA node).
     pub rx_cpu: u32,
+    /// All receive cores, if more than one is needed (each busy-polls its
+    /// share of the streams; ~2 1080p50 inputs per core). The first is the
+    /// DPDK main lcore. Empty = just `rx_cpu`. Same NUMA node as the NIC.
+    #[serde(default)]
+    pub rx_cpus: Vec<u32>,
     /// Hugepage memory to reserve on the NIC's NUMA node, MB.
     #[serde(default = "default_st2110_socket_mem")]
     pub socket_mem_mb: u32,

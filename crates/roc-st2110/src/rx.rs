@@ -20,18 +20,30 @@ pub struct PortStatus {
     pub rx_nombuf: u64,
 }
 
+/// One busy-polling receive thread.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WorkerStatus {
+    pub cpu: u32,
+    pub streams: usize,
+    /// Share of the last second spent handling packets (the rest is empty
+    /// polls), percent. Near 100 = this core is saturated.
+    pub busy_pct: f64,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RxStatus {
     pub ready: bool,
     pub error: Option<String>,
     pub ports: Vec<PortStatus>,
+    pub workers: Vec<WorkerStatus>,
 }
 
 pub struct RxConfig {
     /// PCI address per leg, e.g. `0000:8b:00.0`.
     pub pci: Vec<String>,
     pub numa_node: u32,
-    pub rx_cpu: u32,
+    /// Receive cores; the first is the EAL main lcore. Never empty.
+    pub rx_cpus: Vec<u32>,
     pub socket_mem_mb: u32,
     pub queues: u16,
     pub igmp_join: bool,
@@ -119,6 +131,7 @@ mod dpdk {
         fn roc_dpdk_free_bulk(bufs: *mut Mbuf, n: u32);
         fn roc_dpdk_port_stats(port: u16, ipackets: *mut u64, imissed: *mut u64, ierrors: *mut u64, rx_nombuf: *mut u64) -> c_int;
         fn roc_dpdk_thread_register() -> c_int;
+        fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int;
     }
 
     const BURST: usize = 64;
@@ -165,6 +178,7 @@ mod dpdk {
     struct Running {
         key: StreamKey,
         queue: u16,
+        worker: usize,
         legs: Vec<Leg>,
         flows: Vec<Flow>,
     }
@@ -200,7 +214,7 @@ mod dpdk {
         let mut a = vec![
             "roc-media-engine".to_string(),
             "-l".into(),
-            cfg.rx_cpu.to_string(),
+            cfg.rx_cpus[0].to_string(),
             "--in-memory".into(),
             "--socket-mem".into(),
             mem.join(","),
@@ -246,9 +260,29 @@ mod dpdk {
         Ok(ports)
     }
 
-    /// Control thread: starts the receive thread (which initialises EAL and
-    /// is pinned to `rx_cpu` by it), then handles stream start/stop. It keeps
-    /// the process's normal CPU affinity, registered with EAL as a non-EAL
+    /// Relative receive cost of a stream, for spreading them over workers.
+    fn weight(key: &StreamKey) -> u32 {
+        match key.1 {
+            crate::stream::Kind::Video => 20,
+            crate::stream::Kind::Audio => 1,
+        }
+    }
+
+    /// Pin the calling thread to `cpu`.
+    fn pin_to(cpu: u32) -> bool {
+        let mut mask = [0u8; 128];
+        let (byte, bit) = (cpu as usize / 8, cpu % 8);
+        if byte >= mask.len() {
+            return false;
+        }
+        mask[byte] |= 1 << bit;
+        unsafe { sched_setaffinity(0, mask.len(), mask.as_ptr()) == 0 }
+    }
+
+    /// Control thread: starts receive worker 0 (which initialises EAL and is
+    /// pinned to the first rx CPU by it), then the other workers (pinned and
+    /// registered with EAL), then handles stream start/stop. It keeps the
+    /// process's normal CPU affinity, registered with EAL as a non-EAL
     /// thread so it may call the (thread-safe, mlx5) flow API and free mbufs.
     fn control(
         cfg: RxConfig,
@@ -258,12 +292,15 @@ mod dpdk {
     ) {
         let igmp_join = cfg.igmp_join;
         let queues = cfg.queues;
-        let (rx_tx, rx_cmds) = std::sync::mpsc::channel::<RxCmd>();
+        let cpus = cfg.rx_cpus.clone();
+        status.lock().workers = cpus.iter().map(|&cpu| WorkerStatus { cpu, ..Default::default() }).collect();
+
+        let (tx0, rx0) = std::sync::mpsc::channel::<RxCmd>();
         let (init_tx, init_rx) = std::sync::mpsc::channel();
         let st = status.clone();
         if let Err(e) = std::thread::Builder::new()
-            .name("st2110-rx".into())
-            .spawn(move || run(cfg, rx_cmds, st, init_tx))
+            .name("st2110-rx0".into())
+            .spawn(move || run(0, Some(cfg), Vec::new(), rx0, st, init_tx))
         {
             let _ = ready.send(Err(format!("spawn receive thread: {e}")));
             return;
@@ -280,9 +317,40 @@ mod dpdk {
                 return;
             }
         };
+        let mut workers: Vec<std::sync::mpsc::Sender<RxCmd>> = vec![tx0];
+        for (i, &cpu) in cpus.iter().enumerate().skip(1) {
+            let (tx, rx) = std::sync::mpsc::channel::<RxCmd>();
+            let (up_tx, up_rx) = std::sync::mpsc::channel();
+            let st = status.clone();
+            let p = ports.clone();
+            let spawned = std::thread::Builder::new().name(format!("st2110-rx{i}")).spawn(move || {
+                if !pin_to(cpu) {
+                    let _ = up_tx.send(Err(format!("cannot pin receive worker to CPU {cpu}")));
+                    return;
+                }
+                if unsafe { roc_dpdk_thread_register() } != 0 {
+                    let _ = up_tx.send(Err(format!("rte_thread_register failed for CPU {cpu}")));
+                    return;
+                }
+                run(i, None, p, rx, st, up_tx)
+            });
+            let r = match spawned {
+                Ok(_) => up_rx.recv().unwrap_or(Err("receive worker exited".into())),
+                Err(e) => Err(e.to_string()),
+            };
+            match r {
+                Ok(_) => workers.push(tx),
+                Err(e) => {
+                    status.lock().error = Some(e.clone());
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            }
+        }
         if unsafe { roc_dpdk_thread_register() } != 0 {
             tracing::warn!("ST 2110: rte_thread_register failed for the control thread");
         }
+        tracing::info!(cpus = ?cpus, "ST 2110: receive workers running");
         let _ = ready.send(Ok(()));
 
         let mut free_queues: Vec<u16> = (0..queues).rev().collect();
@@ -294,7 +362,11 @@ mod dpdk {
                     let r = if running.iter().any(|r| r.key == key) {
                         Err(format!("device {} {:?} already receiving", key.0, key.1))
                     } else {
-                        start_stream(&ports, igmp_join, &mut free_queues, &rx_tx, spec, depay)
+                        // Least loaded worker.
+                        let w = (0..workers.len())
+                            .min_by_key(|&w| running.iter().filter(|r| r.worker == w).map(|r| weight(&r.key)).sum::<u32>())
+                            .unwrap_or(0);
+                        start_stream(&ports, igmp_join, &mut free_queues, w, &workers[w], spec, depay)
                     };
                     let r = r.map(|run| {
                         running.push(run);
@@ -307,7 +379,8 @@ mod dpdk {
                 Cmd::Stop { key, reply } => {
                     if let Some(i) = running.iter().position(|r| r.key == key) {
                         let run = running.swap_remove(i);
-                        stop_stream(run, &rx_tx, &mut free_queues);
+                        let w = run.worker;
+                        stop_stream(run, &workers[w], &mut free_queues);
                     }
                     let _ = reply.send(());
                 }
@@ -315,29 +388,43 @@ mod dpdk {
         }
     }
 
+    /// Receive worker `idx`. Worker 0 (`cfg` given) initialises EAL + ports
+    /// and reports them on `ready`; the others get `ports` and report `[]`.
+    /// Worker 0 also reads the port counters.
     fn run(
-        cfg: RxConfig,
+        idx: usize,
+        cfg: Option<RxConfig>,
+        ports: Vec<u16>,
         cmds: Receiver<RxCmd>,
         status: Arc<Mutex<RxStatus>>,
         ready: std::sync::mpsc::Sender<Result<Vec<u16>, String>>,
     ) {
-        let ports = match init(&cfg) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
+        let ports = match cfg {
+            Some(cfg) => match init(&cfg) {
+                Ok(p) => {
+                    let mut s = status.lock();
+                    s.ready = true;
+                    s.ports = cfg.pci.iter().map(|p| PortStatus { pci: p.clone(), ..Default::default() }).collect();
+                    drop(s);
+                    let _ = ready.send(Ok(p.clone()));
+                    p
+                }
+                Err(e) => {
+                    let _ = ready.send(Err(e));
+                    return;
+                }
+            },
+            None => {
+                let _ = ready.send(Ok(Vec::new()));
+                ports
             }
         };
-        {
-            let mut s = status.lock();
-            s.ready = true;
-            s.ports = cfg.pci.iter().map(|p| PortStatus { pci: p.clone(), ..Default::default() }).collect();
-        }
-        let _ = ready.send(Ok(ports.clone()));
+        let read_ports = idx == 0;
 
         let mut streams: Vec<Active> = Vec::new();
         let mut bufs: [Mbuf; BURST] = [std::ptr::null_mut(); BURST];
-        let mut last_port_stats = Instant::now();
+        let mut last_stats = Instant::now();
+        let mut busy = Duration::ZERO;
 
         loop {
             // Commands: block while idle, poll while streaming.
@@ -370,6 +457,7 @@ mod dpdk {
                     if n == 0 {
                         continue;
                     }
+                    let t = Instant::now();
                     for &m in &bufs[..n] {
                         let (mut len, mut segs) = (0u32, 0u32);
                         let p = unsafe { roc_dpdk_pkt(m, &mut len, &mut segs) };
@@ -380,6 +468,7 @@ mod dpdk {
                         }
                     }
                     unsafe { roc_dpdk_free_bulk(bufs.as_mut_ptr(), n as u32) };
+                    busy += t.elapsed();
                 }
                 if s.last_publish.elapsed() >= PUBLISH_EVERY {
                     s.last_publish = Instant::now();
@@ -387,18 +476,26 @@ mod dpdk {
                 }
             }
 
-            if last_port_stats.elapsed() >= Duration::from_secs(1) {
-                last_port_stats = Instant::now();
+            let since = last_stats.elapsed();
+            if since >= Duration::from_secs(1) {
+                last_stats = Instant::now();
                 let mut st = status.lock();
-                for (i, &port) in ports.iter().enumerate() {
-                    let p = &mut st.ports[i];
-                    unsafe {
-                        roc_dpdk_port_stats(port, &mut p.ipackets, &mut p.imissed, &mut p.ierrors, &mut p.rx_nombuf);
+                if let Some(w) = st.workers.get_mut(idx) {
+                    w.streams = streams.len();
+                    w.busy_pct = (busy.as_secs_f64() / since.as_secs_f64() * 1000.0).round() / 10.0;
+                }
+                busy = Duration::ZERO;
+                if read_ports {
+                    for (i, &port) in ports.iter().enumerate() {
+                        let p = &mut st.ports[i];
+                        unsafe {
+                            roc_dpdk_port_stats(port, &mut p.ipackets, &mut p.imissed, &mut p.ierrors, &mut p.rx_nombuf);
+                        }
                     }
                 }
             }
         }
-        tracing::warn!("ST 2110 receive thread stopped");
+        tracing::warn!(worker = idx, "ST 2110 receive thread stopped");
     }
 
     /// Start a stream, on the control thread. The receive thread starts
@@ -408,6 +505,7 @@ mod dpdk {
         ports: &[u16],
         igmp_join: bool,
         free_queues: &mut Vec<u16>,
+        worker: usize,
         rx_tx: &std::sync::mpsc::Sender<RxCmd>,
         spec: StreamSpec,
         depay: Box<dyn Depacketizer>,
@@ -432,7 +530,7 @@ mod dpdk {
             free_queues.push(queue);
             return Err("receive thread is gone".into());
         }
-        let mut run = Running { key, queue, legs, flows: Vec::new() };
+        let mut run = Running { key, queue, worker, legs, flows: Vec::new() };
 
         let t0 = Instant::now();
         for leg in run.legs.clone() {
@@ -454,6 +552,7 @@ mod dpdk {
             queue,
             legs = run.legs.len(),
             kind = ?key.1,
+            worker,
             format = %spec.describe(),
             setup_ms = t0.elapsed().as_millis() as u64,
             "ST 2110: receive started"
