@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feature/st2110
     paths:
       - "frontend/**"
       - ".github/workflows/docker-publish.yml"
@@ -48,8 +49,11 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ steps.img.outputs.frontend }}
+          # `latest` (what production pulls) only from main; the ST 2110
+          # branch publishes `st2110` for the recording-2110 frontend.
           tags: |
-            type=raw,value=latest
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=st2110,enable=${{ github.ref == 'refs/heads/feature/st2110' }}
             type=sha,prefix=
             type=raw,value=${{ github.sha }}
 
