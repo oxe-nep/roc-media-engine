@@ -122,7 +122,7 @@ pub async fn start(cfg: NmosConfig, data_dir: &Path) -> Result<Arc<NmosNode>> {
         };
         let app = NormalizePathLayer::trim_trailing_slash().layer(router(node.clone()));
         tokio::spawn(async move {
-            let svc = tower::ServiceExt::<axum::extract::Request>::into_make_service(app);
+            let svc = axum::ServiceExt::<axum::extract::Request>::into_make_service(app);
             if let Err(e) = axum::serve(listener, svc).await {
                 tracing::error!(%addr, error = %e, "NMOS listener stopped");
             }
