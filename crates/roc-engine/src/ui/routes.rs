@@ -28,6 +28,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/st2110/playback/{sender}", get(st2110_playback_get).post(st2110_playback_cmd))
         .route("/api/st2110/senders/{device}/format", put(st2110_sender_format));
     r
+        .route("/api/st2110/outputs", get(st2110_outputs))
+        .route("/api/st2110/outputs/{device}/source", put(st2110_output_source))
         .route("/api/streams", get(list_streams))
         .route("/api/streams/{id}/start", post(start_stream))
         .route("/api/streams/{id}/stop", post(stop_stream))
@@ -1525,7 +1527,49 @@ async fn st2110_playback_cmd(
     roc_st2110::playback::command(sender, cmd).map_err(UiError::bad)?;
     // Let the player act before reporting.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    Ok(Json(json!({ "sender": sender, "status": roc_st2110::playback::status(sender) })))
+    let status = roc_st2110::playback::status(sender);
+    if let Some(s) = &status {
+        // Remember the playlist so it comes back after an engine restart.
+        let playlist = match s.state {
+            "stopped" => None,
+            _ if s.items.is_empty() => None,
+            state => Some(crate::ui::st2110::Playlist {
+                media: s.items.iter().map(|i| i.id.clone()).collect(),
+                index: s.index.unwrap_or(0),
+                looping: s.looping,
+                paused: state == "paused",
+            }),
+        };
+        crate::ui::st2110::set_playlist(sender, playlist);
+    }
+    Ok(Json(json!({ "sender": sender, "status": status })))
+}
+
+async fn st2110_outputs(State(st): State<AppState>) -> Json<Value> {
+    let orch = st.orch.clone();
+    let v = tokio::task::spawn_blocking(move || crate::ui::st2110::outputs_json(&orch))
+        .await
+        .unwrap_or_else(|_| json!({ "outputs": [], "channels": [] }));
+    Json(v)
+}
+
+#[derive(Debug, Deserialize)]
+struct OutputSourceBody {
+    /// `test`, `multiview`, `playback`, `channel:N`, `tc:N`, or null for the configured source.
+    source: Option<String>,
+}
+
+async fn st2110_output_source(
+    State(st): State<AppState>,
+    Path(device): Path<u32>,
+    Json(body): Json<OutputSourceBody>,
+) -> Result<Json<Value>, UiError> {
+    crate::ui::st2110::set_source(device, body.source).map_err(UiError::bad)?;
+    let orch = st.orch.clone();
+    let v = tokio::task::spawn_blocking(move || crate::ui::st2110::outputs_json(&orch))
+        .await
+        .unwrap_or(Value::Null);
+    Ok(Json(v))
 }
 
 #[cfg(feature = "gst")]
@@ -1540,15 +1584,8 @@ async fn st2110_sender_format(
     Path(device): Path<u32>,
     Json(body): Json<SenderFormatBody>,
 ) -> Result<Json<Value>, UiError> {
-    let mode = match body.format.as_deref() {
-        None | Some("") => None,
-        Some(f) => Some(
-            roc_nmos::senders::VideoMode::parse(f)
-                .ok_or_else(|| UiError::bad(format!("unknown format `{f}` (e.g. 1080i50, 1080p50)")))?,
-        ),
-    };
-    roc_st2110::set_sender_format(device, mode);
-    Ok(Json(json!({ "device": device, "format": mode.map(|m| m.name()) })))
+    let name = crate::ui::st2110::set_format(device, body.format.as_deref()).map_err(UiError::bad)?;
+    Ok(Json(json!({ "device": device, "format": name })))
 }
 
 async fn delete_playout_media(

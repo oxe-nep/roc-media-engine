@@ -147,6 +147,8 @@ async fn main() -> Result<()> {
     // ST 2110 receive path (DPDK): follows the NMOS receivers' active routes.
     let mut extra = axum::Router::new();
     if let (Some(node), Some(nmos_cfg), Some(st)) = (&_nmos, cfg.nmos.clone(), cfg.st2110.clone()) {
+        // Sources and formats the UI set for the outputs.
+        ui::st2110::init(node.clone(), &data_dir);
         let svc = roc_st2110::start(node.clone(), nmos_cfg, st, cfg.hls_dir.clone()).await;
         // The ST 2110 timecode output follows the channels' TC settings.
         {

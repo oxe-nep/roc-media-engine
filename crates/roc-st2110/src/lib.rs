@@ -27,4 +27,4 @@ pub mod gst_source;
 #[cfg(feature = "gst")]
 pub mod playback;
 
-pub use service::{set_sender_format, start, Service};
+pub use service::{check_source, set_sender_format, start, Service};

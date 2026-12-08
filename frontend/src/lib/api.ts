@@ -1111,3 +1111,129 @@ export async function fetchSt2110(): Promise<St2110Status | null> {
   if (!res.ok) throw new Error(`st2110: ${res.status}`);
   return res.json();
 }
+
+// ---- ST 2110 outputs (senders), playback ----
+
+export interface St2110SendStatus {
+  running: boolean;
+  error: string | null;
+  packets: number;
+  frames: number;
+  repeated: number;
+  source_frames: number;
+  source_dropped: number;
+  skipped: number;
+  tx_dropped: number;
+  mbps: number;
+  legs: number;
+}
+
+export interface St2110Sender {
+  device: number;
+  kind: "video" | "audio";
+  sender_id: string;
+  source: string;
+  timecode: string | null;
+  snapshot: string | null;
+  status: St2110SendStatus;
+}
+
+export interface St2110StatusWithSenders extends St2110Status {
+  senders?: St2110Sender[];
+  senders_failed?: { device: number; kind: string; sender_id: string; error: string }[];
+}
+
+export interface PlaybackItem {
+  id: string;
+  name: string;
+}
+
+export interface PlaybackStatus {
+  state: "stopped" | "playing" | "paused" | "error";
+  items: PlaybackItem[];
+  index: number | null;
+  looping: boolean;
+  position_s: number | null;
+  duration_s: number | null;
+  error: string | null;
+  format: string;
+}
+
+export interface St2110Output {
+  device: number;
+  label: string;
+  /** In use: `test`, `multiview`, `playback`, `channel:N`, `tc:N`. */
+  source: string;
+  configured_source: string;
+  /** Current video mode, e.g. `1080i50`. */
+  video_format: string;
+  /** Format chosen in the UI (fixed-format sources). */
+  format_override: string | null;
+  audio_channels: number;
+  /** Enabled by the controller (IS-05 master_enable). */
+  enabled: boolean;
+  video_legs: (string | null)[];
+  playback: PlaybackStatus | null;
+}
+
+export interface St2110ChannelInput {
+  id: number;
+  name: string;
+  /** ST 2110 input number (receiver device), when the channel is on one. */
+  input: number | null;
+}
+
+export interface St2110Outputs {
+  outputs: St2110Output[];
+  channels: St2110ChannelInput[];
+}
+
+async function jsonOrThrow<T>(res: Response, what: string): Promise<T> {
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `${what}: ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchSt2110Full(): Promise<St2110StatusWithSenders | null> {
+  const res = await apiFetch("/api/st2110");
+  if (res.status === 404) return null;
+  return jsonOrThrow(res, "st2110");
+}
+
+export async function fetchSt2110Outputs(): Promise<St2110Outputs> {
+  return jsonOrThrow(await apiFetch("/api/st2110/outputs"), "st2110 outputs");
+}
+
+export async function setSt2110OutputSource(device: number, source: string | null): Promise<St2110Outputs> {
+  const res = await apiFetch(`/api/st2110/outputs/${device}/source`, {
+    method: "PUT",
+    body: JSON.stringify({ source }),
+  });
+  return jsonOrThrow(res, "set output source");
+}
+
+export async function setSt2110OutputFormat(device: number, format: string | null): Promise<void> {
+  const res = await apiFetch(`/api/st2110/senders/${device}/format`, {
+    method: "PUT",
+    body: JSON.stringify({ format }),
+  });
+  await jsonOrThrow(res, "set output format");
+}
+
+export type PlaybackCmd =
+  | { cmd: "play"; media: string[]; index?: number; loop?: boolean }
+  | { cmd: "pause" | "resume" | "stop" | "next" }
+  | { cmd: "jump"; index: number };
+
+export async function sendPlaybackCmd(
+  sender: number,
+  body: PlaybackCmd,
+): Promise<{ sender: number; status: PlaybackStatus | null }> {
+  const res = await apiFetch(`/api/st2110/playback/${sender}`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  return jsonOrThrow(res, "playback");
+}

@@ -7,6 +7,7 @@ pub mod state;
 mod sysmetrics;
 
 pub use library::safe_file_label;
+pub(crate) mod st2110;
 pub(crate) mod tc;
 mod ws;
 
@@ -51,6 +52,8 @@ pub fn router(
     let sys = Arc::new(SysCollector::new(ui.recordings_dir()));
     sysmetrics::spawn_sampler(sys.clone(), orch.clone());
     let playout_media = Arc::new(MediaStore::open(&data_dir));
+    #[cfg(feature = "gst")]
+    st2110::restore_playback(&playout_media);
     let state = AppState {
         orch: orch.clone(),
         ui: ui.clone(),

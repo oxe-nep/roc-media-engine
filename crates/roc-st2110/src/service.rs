@@ -77,6 +77,12 @@ enum SenderSource {
     Playback,
 }
 
+/// Is `s` a valid sender source (`test`, `channel:N`, `tc:N`, `multiview`,
+/// `playback`)?
+pub fn check_source(s: &str) -> Result<(), String> {
+    parse_source(s).map(|_| ())
+}
+
 fn parse_source(s: &str) -> Result<SenderSource, String> {
     let s = s.trim();
     if s == "test" {

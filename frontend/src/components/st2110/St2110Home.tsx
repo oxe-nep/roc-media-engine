@@ -1,0 +1,79 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import SystemStatus from "@/components/SystemStatus";
+import St2110Panel from "@/components/St2110Panel";
+import { St2110Provider, useSt2110 } from "./useSt2110";
+import InputsView from "./InputsView";
+import OutputsView from "./OutputsView";
+import MediaView from "./MediaView";
+
+type Tab = "inputs" | "outputs" | "media" | "system";
+const TABS: { id: Tab; label: string; icon: string }[] = [
+  { id: "inputs", label: "Inputs", icon: "fa-table-cells" },
+  { id: "outputs", label: "Outputs", icon: "fa-tower-broadcast" },
+  { id: "media", label: "Media", icon: "fa-film" },
+  { id: "system", label: "System", icon: "fa-gauge" },
+];
+
+function tabFromHash(): Tab {
+  if (typeof window === "undefined") return "inputs";
+  const h = window.location.hash.replace("#", "");
+  return (TABS.find((t) => t.id === h)?.id ?? "inputs") as Tab;
+}
+
+/** The ST 2110 node's UI: inputs, outputs, media, system. */
+export default function St2110Home() {
+  return (
+    <St2110Provider>
+      <Shell />
+    </St2110Provider>
+  );
+}
+
+function Shell() {
+  const [tab, setTab] = useState<Tab>("inputs");
+  const { error } = useSt2110();
+
+  useEffect(() => {
+    setTab(tabFromHash());
+    const onHash = () => setTab(tabFromHash());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const go = (t: Tab) => {
+    window.history.replaceState(null, "", `#${t}`);
+    setTab(t);
+  };
+
+  return (
+    <>
+      <header className="compact-header s2-header">
+        <div className="header-brand">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/nep-logo.svg" alt="NEP" className="nep-logo" />
+          <nav className="s2-tabs" aria-label="Sections">
+            {TABS.map((t) => (
+              <button key={t.id} type="button" className={`s2-tab${tab === t.id ? " active" : ""}`} onClick={() => go(t.id)}>
+                <i className={`fa-solid ${t.icon}`} aria-hidden /> {t.label}
+              </button>
+            ))}
+          </nav>
+        </div>
+        <div className="header-actions">
+          <SystemStatus />
+        </div>
+      </header>
+      {error ? <div className="s2-err s2-banner">Engine: {error}</div> : null}
+      {tab === "inputs" ? <InputsView /> : null}
+      {tab === "outputs" ? <OutputsView /> : null}
+      {tab === "media" ? <MediaView /> : null}
+      {tab === "system" ? (
+        <div className="s2-system">
+          <St2110Panel open />
+        </div>
+      ) : null}
+    </>
+  );
+}

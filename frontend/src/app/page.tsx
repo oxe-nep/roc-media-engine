@@ -9,8 +9,33 @@ import SystemStatus from "@/components/SystemStatus";
 import LibraryModal from "@/components/LibraryModal";
 import SettingsModal from "@/components/SettingsModal";
 import { DashboardProvider } from "@/hooks/useDashboard";
+import St2110Home from "@/components/st2110/St2110Home";
+import { fetchSt2110 } from "@/lib/api";
 
+/** ST 2110 nodes get their own UI (`?classic` keeps the old dashboard). */
 export default function Home() {
+  const [mode, setMode] = useState<"unknown" | "st2110" | "classic">("unknown");
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has("classic")) {
+      setMode("classic");
+      return;
+    }
+    fetchSt2110()
+      .then((s) => setMode(s ? "st2110" : "classic"))
+      .catch(() => setMode("classic"));
+  }, []);
+  if (mode === "unknown") return null;
+  if (mode === "st2110") {
+    return (
+      <DashboardProvider>
+        <St2110Home />
+      </DashboardProvider>
+    );
+  }
+  return <ClassicHome />;
+}
+
+function ClassicHome() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [anyRecording, setAnyRecording] = useState(false);

@@ -95,6 +95,23 @@ pub fn status(sender: u32) -> Option<Status> {
     PLAYERS.lock().get(&sender).map(|h| h.status.lock().clone())
 }
 
+/// Play `items` on sender `sender` now if its player runs, else as soon as it
+/// starts (e.g. a playlist restored after an engine restart).
+pub fn restore(sender: u32, items: Vec<Item>, index: usize, looping: bool, paused: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let index = index.min(items.len() - 1);
+    if let Some(h) = PLAYERS.lock().get(&sender) {
+        let _ = h.tx.send(Cmd::Play { items, index, looping });
+        if paused {
+            let _ = h.tx.send(Cmd::Pause);
+        }
+        return;
+    }
+    WANTED.lock().insert(sender, Wanted { items, index, looping, paused });
+}
+
 /// Sender devices with a running player.
 pub fn senders() -> Vec<u32> {
     let mut v: Vec<u32> = PLAYERS.lock().keys().copied().collect();

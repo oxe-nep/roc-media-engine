@@ -75,6 +75,26 @@ pub struct NmosNode {
     ptp_domain: u8,
     /// Current video mode (and its flow version) per sender device.
     video_modes: Mutex<std::collections::HashMap<u32, (senders::VideoMode, String)>>,
+    /// Source set at runtime per sender device (overrides the config's `source`).
+    sources: Mutex<std::collections::HashMap<u32, String>>,
+}
+
+/// One sender device as the UI shows it.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SenderOutput {
+    pub device: u32,
+    pub label: String,
+    /// Source from the config.
+    pub configured_source: String,
+    /// Source in use (configured or set at runtime).
+    pub source: String,
+    /// Current video mode, e.g. `1080i50`.
+    pub video_format: String,
+    pub audio_channels: u16,
+    /// A controller (or the config) enabled the video sender.
+    pub enabled: bool,
+    /// Destinations of the video sender, per leg (`group:port`), when enabled.
+    pub video_legs: Vec<Option<String>>,
 }
 
 struct ApiError(StatusCode, String);
@@ -139,6 +159,7 @@ pub async fn start(cfg: NmosConfig, data_dir: &Path) -> Result<Arc<NmosNode>> {
         changes,
         ptp_domain,
         video_modes: Mutex::new(Default::default()),
+        sources: Mutex::new(Default::default()),
     });
 
     for b in &cfg.bind {
@@ -198,7 +219,7 @@ impl NmosNode {
                     sender_id: d.id.clone(),
                     device: d.device_index,
                     format: d.format,
-                    cfg: d.cfg.clone(),
+                    cfg: self.live_cfg(d),
                     master_enable: st.active.master_enable,
                     legs: (0..st.active.transport_params.len()).map(|i| st.active.leg(i)).collect(),
                     sdp: self.sender_sdp(&self.live_def(d), st),
@@ -214,6 +235,65 @@ impl NmosNode {
             (c.gmid.clone(), c.locked && c.traceable)
         };
         senders::sdp(d, &st.active, &st.version, gmid.as_deref(), traceable, self.ptp_domain)
+    }
+
+    fn live_cfg(&self, d: &senders::SenderDef) -> roc_config::NmosSender {
+        let mut cfg = d.cfg.clone();
+        if let Some(s) = self.sources.lock().get(&d.device_index) {
+            cfg.source = s.clone();
+        }
+        cfg
+    }
+
+    /// Set what sender device `device` plays out (video and audio); `None` =
+    /// back to the configured source. A running sender restarts with it.
+    /// Returns true when it changed.
+    pub fn set_sender_source(&self, device: u32, source: Option<String>) -> bool {
+        let changed = {
+            let mut m = self.sources.lock();
+            match source {
+                Some(s) => m.insert(device, s.clone()).as_ref() != Some(&s),
+                None => m.remove(&device).is_some(),
+            }
+        };
+        if changed {
+            tracing::info!(device, "NMOS sender source changed");
+            self.changes.send_modify(|n| *n += 1);
+        }
+        changed
+    }
+
+    /// The sender devices (one entry per device, from its video sender).
+    pub fn sender_outputs(&self) -> Vec<SenderOutput> {
+        let store = self.store.lock();
+        let mut out: Vec<SenderOutput> = self
+            .model
+            .senders
+            .iter()
+            .filter(|d| d.format == Format::Video)
+            .map(|d| {
+                let st = store.senders.get(&d.id);
+                let enabled = st.is_some_and(|s| s.active.master_enable);
+                let video_legs = match st {
+                    Some(s) if enabled => (0..s.active.transport_params.len())
+                        .map(|i| s.active.leg(i).map(|(_, g, _, p)| format!("{g}:{p}")))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                SenderOutput {
+                    device: d.device_index,
+                    label: d.label.clone(),
+                    configured_source: d.cfg.source.clone(),
+                    source: self.live_cfg(d).source,
+                    video_format: self.live_def(d).video.name(),
+                    audio_channels: d.cfg.audio_channels,
+                    enabled,
+                    video_legs,
+                }
+            })
+            .collect();
+        out.sort_by_key(|o| o.device);
+        out
     }
 
     /// The sender as it is now (its device's current video mode).
