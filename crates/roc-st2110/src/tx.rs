@@ -57,6 +57,7 @@ struct FrameQueueInner {
     frames: VecDeque<FrameRef>,
     dropped: u64,
     pushed: u64,
+    latest: Option<FrameRef>,
 }
 
 impl FrameQueue {
@@ -65,11 +66,17 @@ impl FrameQueue {
     pub fn push(&self, f: FrameRef) {
         let mut q = self.inner.lock();
         q.pushed += 1;
+        q.latest = Some(f.clone());
         if q.frames.len() >= Self::DEPTH {
             q.frames.pop_front();
             q.dropped += 1;
         }
         q.frames.push_back(f);
+    }
+
+    /// The newest frame produced (for snapshots).
+    pub fn latest(&self) -> Option<FrameRef> {
+        self.inner.lock().latest.clone()
     }
 
     /// Frames waiting.

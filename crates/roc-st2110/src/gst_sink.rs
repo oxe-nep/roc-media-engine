@@ -132,7 +132,7 @@ impl GstSink {
         })
     }
 
-    fn snapshot_pipeline(device: u32, caps: &str, path: &Path) -> Result<Snapshot> {
+    pub(crate) fn snapshot_pipeline(device: u32, caps: &str, path: &Path) -> Result<Snapshot> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
@@ -154,6 +154,56 @@ impl GstSink {
         watch_bus(&pipeline, device, "snapshot")?;
         pipeline.set_state(gst::State::Playing).context("snapshot → PLAYING")?;
         Ok(Snapshot { pipeline, appsrc, last: None })
+    }
+}
+
+/// 1 fps JPEG of what a video sender sends (its source's newest frame).
+pub struct TxSnapshot {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pipeline: gst::Pipeline,
+}
+
+struct FrameMem(crate::tx::FrameRef);
+
+impl AsRef<[u8]> for FrameMem {
+    fn as_ref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
+}
+
+impl TxSnapshot {
+    pub fn start(device: u32, fmt: &VideoFormat, queue: crate::tx::FrameQueue, path: &Path) -> Result<Self> {
+        gst::init().context("gstreamer::init")?;
+        let s = GstSink::snapshot_pipeline(device, &fmt.caps(), path)?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let st = stop.clone();
+        let appsrc = s.appsrc.clone();
+        let need = fmt.frame_bytes();
+        let thread = std::thread::Builder::new()
+            .name("st2110-txsnap".into())
+            .spawn(move || {
+                while !st.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Some(f) = queue.latest() {
+                        if (*f).as_ref().len() >= need {
+                            let _ = appsrc.push_buffer(gst::Buffer::from_slice(FrameMem(f)));
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            })
+            .context("spawn sender snapshot thread")?;
+        Ok(TxSnapshot { stop, thread: Some(thread), pipeline: s.pipeline })
+    }
+}
+
+impl Drop for TxSnapshot {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 

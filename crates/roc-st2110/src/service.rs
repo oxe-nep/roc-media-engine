@@ -35,6 +35,9 @@ struct Sending {
     _tap: Option<crate::tap::TapGuard>,
     /// Multiviewer compositor, stopped when the stream stops.
     _mv: Option<crate::multiview::Multiview>,
+    /// 1 fps JPEG of the output.
+    #[cfg(feature = "gst")]
+    _snapshot: Option<crate::gst_sink::TxSnapshot>,
 }
 
 /// What a sender plays out.
@@ -324,6 +327,7 @@ impl Service {
         let mut picture = None;
         let mut tap = None;
         let mut mv = None;
+        let mut snap_queue: Option<(crate::format::VideoFormat, crate::tx::FrameQueue)> = None;
         let mut source_dropped: Option<Box<dyn Fn() -> (u64, u64) + Send>> = None;
         let media = match kind {
             Kind::Video => {
@@ -333,11 +337,13 @@ impl Service {
                     let devices: Vec<u32> = (first..first + 16).collect();
                     let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.node_label.clone(), self.busy_cpus.clone())?;
                     mv = Some(m);
+                    snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
                     crate::tx::Media::Video(pk, Box::new(q))
                 } else if let SenderSource::Input(n) = source {
                     let (q, guard) = crate::tap::tap_video(n, &fmt);
+                    snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
                     tap = Some(guard);
@@ -349,6 +355,7 @@ impl Service {
                     let p = crate::gst_source::PictureSource::test_signal(s.device, &fmt, &ident)
                         .map_err(|e| format!("{e:#}"))?;
                     let q = p.queue.clone();
+                    snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
                     picture = Some(p);
@@ -380,6 +387,21 @@ impl Service {
             }
         };
         let _ = &mut source_dropped;
+        #[cfg(feature = "gst")]
+        let snapshot = match (&snap_queue, &self.snapshot_dir) {
+            (Some((fmt, q)), Some(dir)) => {
+                match crate::gst_sink::TxSnapshot::start(s.device, fmt, q.clone(), &dir.join(format!("tx{}.jpg", s.device))) {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        tracing::warn!(device = s.device, error = %format!("{e:#}"), "ST 2110: sender snapshot unavailable");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "gst"))]
+        let _ = &snap_queue;
         let start = crate::tx::TxStart { key, legs: s.legs.clone(), media, status: status.clone(), source_dropped };
         let sending = Sending {
             sender: s.clone(),
@@ -388,6 +410,8 @@ impl Service {
             _picture: picture,
             _tap: tap,
             _mv: mv,
+            #[cfg(feature = "gst")]
+            _snapshot: snapshot,
         };
         Ok((start, sending))
     }
@@ -473,6 +497,10 @@ impl Service {
                     "kind": kind,
                     "sender_id": r.sender.sender_id,
                     "source": r.sender.cfg.source,
+                    "snapshot": match kind {
+                        Kind::Video => self.snapshot_dir.as_ref().map(|_| format!("/hls/st2110/tx{dev}.jpg")),
+                        Kind::Audio => None,
+                    },
                     "legs": r.sender.legs.iter().map(|l| l.map(|(src, g, sp, dp)| json!({
                         "source": src, "group": g, "source_port": sp, "port": dp,
                     }))).collect::<Vec<_>>(),
