@@ -32,7 +32,6 @@ const STALE: Duration = Duration::from_millis(400);
 struct Color(u16, u16, u16);
 
 const BLACK: Color = Color(64, 512, 512);
-const GREY: Color = Color(160, 512, 512);
 const PANEL: Color = Color(120, 512, 512);
 const WHITE: Color = Color(940, 512, 512);
 const GREEN: Color = Color(690, 167, 105);
@@ -91,28 +90,143 @@ impl Picture {
             }
         }
     }
+}
 
-    /// Draw `text` with the 5×7 font; each font dot is `s` pgroups wide and 2·s rows high.
-    fn text(&mut self, x: usize, y: usize, s: usize, text: &str, c: Color) {
-        for (i, ch) in text.chars().enumerate() {
-            let g = glyph(ch);
-            let gx = x + i * 6 * s;
-            for (r, bits) in g.iter().enumerate() {
-                for col in 0..5 {
-                    if bits & (0x10 >> col) != 0 {
-                        self.fill(gx + col * s, y + r * 2 * s, s, 2 * s, c);
+/// Anti-aliased text: rendered once per (text, size, weight) from a system
+/// TrueType font, then blended; falls back to the 5×7 bitmap font.
+struct Mask {
+    /// Width in pixels (even), height in rows, coverage 0..255.
+    w: usize,
+    h: usize,
+    a: Vec<u8>,
+}
+
+struct Fonts {
+    bold: Option<ab_glyph::FontArc>,
+    regular: Option<ab_glyph::FontArc>,
+    cache: std::collections::HashMap<(String, u32, bool), Mask>,
+}
+
+const BOLD_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+];
+const REGULAR_FONTS: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+];
+
+fn load_font(paths: &[&str]) -> Option<ab_glyph::FontArc> {
+    paths.iter().find_map(|p| ab_glyph::FontArc::try_from_vec(std::fs::read(p).ok()?).ok())
+}
+
+impl Fonts {
+    fn load() -> Fonts {
+        let bold = load_font(BOLD_FONTS);
+        if bold.is_none() {
+            tracing::warn!("multiviewer: no TrueType font found; using the bitmap font");
+        }
+        Fonts { bold, regular: load_font(REGULAR_FONTS), cache: Default::default() }
+    }
+
+    fn mask(&mut self, text: &str, px: f32, bold: bool) -> &Mask {
+        let key = (text.to_string(), px as u32, bold);
+        if !self.cache.contains_key(&key) {
+            let font = if bold { self.bold.as_ref() } else { self.regular.as_ref().or(self.bold.as_ref()) };
+            let m = match font {
+                Some(f) => render_text(f, px, text),
+                None => bitmap_text(text, (px / 14.0).max(1.0) as usize),
+            };
+            if self.cache.len() > 512 {
+                self.cache.clear();
+            }
+            self.cache.insert(key.clone(), m);
+        }
+        &self.cache[&key]
+    }
+}
+
+fn render_text(font: &ab_glyph::FontArc, px: f32, text: &str) -> Mask {
+    use ab_glyph::{point, Font, ScaleFont};
+    let sf = font.as_scaled(px);
+    let ascent = sf.ascent();
+    let h = (ascent - sf.descent()).ceil() as usize + 1;
+    let mut caret = 0.0f32;
+    let mut last = None;
+    let mut glyphs = Vec::new();
+    for c in text.chars() {
+        let id = sf.glyph_id(c);
+        if let Some(prev) = last {
+            caret += sf.kern(prev, id);
+        }
+        glyphs.push(id.with_scale_and_position(px, point(caret, ascent)));
+        caret += sf.h_advance(id);
+        last = Some(id);
+    }
+    let w = ((caret.ceil() as usize) + 2 + 1) & !1;
+    let mut a = vec![0u8; w * h];
+    for g in glyphs {
+        if let Some(o) = font.outline_glyph(g) {
+            let b = o.px_bounds();
+            o.draw(|x, y, cov| {
+                let (gx, gy) = (b.min.x as i32 + x as i32, b.min.y as i32 + y as i32);
+                if gx >= 0 && gy >= 0 && (gx as usize) < w && (gy as usize) < h {
+                    let p = &mut a[gy as usize * w + gx as usize];
+                    *p = (*p).max((cov.clamp(0.0, 1.0) * 255.0) as u8);
+                }
+            });
+        }
+    }
+    Mask { w, h, a }
+}
+
+/// The 5×7 font as a mask (fallback), `s` pixels per dot.
+fn bitmap_text(text: &str, s: usize) -> Mask {
+    let n = text.chars().count();
+    let (w, h) = ((n * 6 * s + 1) & !1, 7 * s);
+    let mut a = vec![0u8; w.max(2) * h];
+    for (i, ch) in text.chars().enumerate() {
+        for (r, bits) in glyph(ch).iter().enumerate() {
+            for col in 0..5 {
+                if bits & (0x10 >> col) != 0 {
+                    for dy in 0..s {
+                        for dx in 0..s {
+                            a[(r * s + dy) * w + i * 6 * s + col * s + dx] = 255;
+                        }
                     }
                 }
             }
         }
     }
+    Mask { w: w.max(2), h, a }
+}
 
-    /// Text on a panel with a margin; returns the panel width in pgroups.
-    fn label(&mut self, x: usize, y: usize, s: usize, text: &str, fg: Color, bg: Color) -> usize {
-        let w = text.chars().count() * 6 * s + 2 * s;
-        self.fill(x, y, w, 7 * 2 * s + 4 * s, bg);
-        self.text(x + 2 * s, y + 2 * s, s, text, fg);
-        w
+impl Picture {
+    /// Blend `m` in colour `c` at pixel (x, y) (x rounded down to even).
+    fn draw_mask(&mut self, x: usize, y: usize, m: &Mask, c: Color) {
+        let x_pg = x / 2;
+        let stride = self.stride();
+        for r in 0..m.h {
+            let row = y + r;
+            if row >= self.h {
+                break;
+            }
+            for j in 0..m.w / 2 {
+                let col = x_pg + j;
+                if col >= self.w_pg {
+                    break;
+                }
+                let (a0, a1) = (m.a[r * m.w + 2 * j] as u32, m.a[r * m.w + 2 * j + 1] as u32);
+                if a0 == 0 && a1 == 0 {
+                    continue;
+                }
+                let o = row * stride + col * 5;
+                let [cb, y0, cr, y1] = read_pg(&self.data[o..o + 5], 10);
+                let mix = |bg: u16, fg: u16, a: u32| ((bg as u32 * (255 - a) + fg as u32 * a) / 255) as u16;
+                let ac = (a0 + a1) / 2;
+                write_pg(&mut self.data[o..o + 5], mix(cb, c.1, ac), mix(y0, c.0, a0), mix(cr, c.2, ac), mix(y1, c.0, a1));
+            }
+        }
     }
 }
 
@@ -154,7 +268,9 @@ struct Tile {
     last: Option<Instant>,
     format: String,
     /// Peak since the compositor last looked, ch 1/2, 0..1.
-    peak: [f32; 2],
+    peak: [f32; METERS],
+    /// Audio channels of this input (meters beyond are drawn idle).
+    channels: usize,
 }
 
 struct Shared {
@@ -165,6 +281,20 @@ struct Shared {
 }
 
 static ACTIVE: LazyLock<Mutex<Vec<Arc<Shared>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// What the engine knows about the channel on input N (UMD text, REC tally).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tally {
+    pub name: Option<String>,
+    pub recording: bool,
+}
+
+static TALLIES: LazyLock<Mutex<std::collections::HashMap<u32, Tally>>> = LazyLock::new(Default::default);
+
+/// Replace the tally table (input device → tally). Called by the engine.
+pub fn set_tallies(t: std::collections::HashMap<u32, Tally>) {
+    *TALLIES.lock() = t;
+}
 
 /// Is `device` on any multiviewer?
 pub fn wants(device: u32) -> bool {
@@ -223,26 +353,32 @@ fn avoid_cpus(cpus: &[u32]) {
 fn avoid_cpus(_cpus: &[u32]) {}
 
 /// From a receive worker: audio of `device` (interleaved S32LE, 8 channels) for the meters.
-pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
+pub fn offer_peaks(device: u32, peaks: &[f32]) {
     let mvs = ACTIVE.lock();
-    if mvs.is_empty() {
+    for mv in mvs.iter() {
+        for (i, _) in mv.devices.iter().enumerate().filter(|(_, d)| **d == device) {
+            let mut t = mv.tiles[i].lock();
+            t.channels = peaks.len().min(METERS);
+            for (p, v) in t.peak.iter_mut().zip(peaks) {
+                *p = p.max(*v);
+            }
+        }
+    }
+}
+
+/// From a receive worker: audio of `device` (interleaved S32LE, 8 channels) for the meters.
+pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
+    if ACTIVE.lock().is_empty() {
         return;
     }
-    let mut peak = [0f32; 2];
+    let mut peak = [0f32; METERS];
     for f in s32le_8ch.chunks_exact(32) {
         for (ch, p) in peak.iter_mut().enumerate() {
             let v = i32::from_le_bytes([f[ch * 4], f[ch * 4 + 1], f[ch * 4 + 2], f[ch * 4 + 3]]);
             *p = p.max((v as f32 / i32::MAX as f32).abs());
         }
     }
-    for mv in mvs.iter() {
-        for t in mv.tiles.iter() {
-            let mut t = t.lock();
-            if t.device == device {
-                t.peak = [t.peak[0].max(peak[0]), t.peak[1].max(peak[1])];
-            }
-        }
-    }
+    offer_peaks(device, &peak);
 }
 
 /// A running multiviewer; dropping it stops the compositor.
@@ -265,12 +401,12 @@ impl Drop for Multiview {
 impl Multiview {
     /// Mosaic of `devices` (row by row, up to 16) in output format `out`
     /// (10-bit). Its threads stay off `avoid` (receive/transmit cores).
-    pub fn start(devices: Vec<u32>, out: &VideoFormat, title: String, avoid: Vec<u32>) -> Result<(Multiview, FrameQueue), String> {
-        if out.depth != 10 || out.interlaced || out.width % (COLS as u32 * 2) != 0 {
-            return Err("multiviewer output must be progressive 10-bit".into());
+    pub fn start(devices: Vec<u32>, out: &VideoFormat, avoid: Vec<u32>) -> Result<(Multiview, FrameQueue), String> {
+        if out.depth != 10 || out.interlaced || out.width < 1280 || out.width % (COLS as u32 * 2) != 0 {
+            return Err("multiviewer output must be progressive 10-bit, at least 1280 wide".into());
         }
-        let tile_w_pg = out.width as usize / 2 / COLS;
-        let tile_h = out.height as usize / ROWS;
+        let layout = Layout::new(out);
+        let (tile_w_pg, tile_h) = (layout.pic_w_pg, layout.pic_h);
         let devices: Vec<u32> = devices.into_iter().take(COLS * ROWS).collect();
         let shared = Arc::new(Shared {
             devices: devices.clone(),
@@ -283,7 +419,8 @@ impl Multiview {
                         pic: Picture::new(tile_w_pg, tile_h),
                         last: None,
                         format: String::new(),
-                        peak: [0.0; 2],
+                        peak: [0.0; METERS],
+                        channels: 0,
                     })
                 })
                 .collect(),
@@ -300,7 +437,7 @@ impl Multiview {
                 .name("st2110-mv".into())
                 .spawn(move || {
                     avoid_cpus(&av);
-                    compositor(sh, fmt, q, st, title)
+                    compositor(sh, fmt, q, st)
                 })
                 .map_err(|e| format!("spawn multiviewer: {e}"))?,
         );
@@ -329,69 +466,112 @@ fn meter_rows(peak: f32, h: usize) -> usize {
     (((db + 60.0) / 60.0).clamp(0.0, 1.0) * h as f32) as usize
 }
 
-fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<AtomicBool>, title: String) {
+/// Audio meters shown per tile, and their width in pgroups (bar 4 + gap 2).
+pub const METERS: usize = 8;
+const METER_PG: usize = 6;
+const BAR_PG: usize = 4;
+
+/// Cell layout: picture (16:9) top-left, UMD under it, meters to the right.
+struct Layout {
+    tile_w_pg: usize,
+    tile_h: usize,
+    pic_x: usize,
+    pic_y: usize,
+    pic_w_pg: usize,
+    pic_h: usize,
+    meter_x: usize,
+}
+
+impl Layout {
+    fn new(fmt: &VideoFormat) -> Layout {
+        let tile_w_pg = fmt.width as usize / 2 / COLS;
+        let tile_h = fmt.height as usize / ROWS;
+        let pic_w_pg = tile_w_pg - METERS * METER_PG - 6;
+        let pic_h = (pic_w_pg * 2 * 9 / 16).min(tile_h - 50);
+        Layout { tile_w_pg, tile_h, pic_x: 2, pic_y: 6, pic_w_pg, pic_h, meter_x: 2 + pic_w_pg + 2 }
+    }
+}
+
+fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<AtomicBool>) {
     let mut canvas = Picture::new(fmt.width as usize / 2, fmt.height as usize);
-    let mut shown = vec![[0f32; 2]; sh.tiles.len()];
-    let (tw, th) = (sh.tile_w_pg, sh.tile_h);
+    let mut shown = vec![[0f32; METERS]; sh.tiles.len()];
+    let l = Layout::new(&fmt);
+    let (tw, th) = (l.tile_w_pg, l.tile_h);
     let frame_bytes = fmt.frame_bytes();
+    let mh = th - 12; // meter height
+    let mut fonts = Fonts::load();
     while !stop.load(Ordering::Relaxed) {
         // Keep one frame ready: compose only when the transmit side has taken it.
-        if queue.len() >= 1 {
+        if !queue.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
+        canvas.fill(0, 0, canvas.w_pg, canvas.h, BLACK);
         let stride = canvas.stride();
+        let tallies = TALLIES.lock().clone();
         for (i, t) in sh.tiles.iter().enumerate() {
             let (x0, y0) = ((i % COLS) * tw, (i / COLS) * th);
+            let (px, py) = (x0 + l.pic_x, y0 + l.pic_y);
             let mut t = t.lock();
-            let live = t.last.is_some_and(|l| l.elapsed() < STALE);
+            let live = t.last.is_some_and(|last| last.elapsed() < STALE);
             if live {
                 let ts = t.pic.stride();
-                for r in 0..th {
-                    let d = (y0 + r) * stride + x0 * 5;
+                for r in 0..l.pic_h.min(t.pic.h) {
+                    let d = (py + r) * stride + px * 5;
                     canvas.data[d..d + ts].copy_from_slice(&t.pic.data[r * ts..(r + 1) * ts]);
                 }
             }
             // Meters: fast attack, ~20 dB/s release.
-            for ch in 0..2 {
-                shown[i][ch] = if live { t.peak[ch].max(shown[i][ch] * 0.955) } else { 0.0 };
+            let channels = t.channels;
+            for ch in 0..METERS {
+                shown[i][ch] = if live && ch < channels { t.peak[ch].max(shown[i][ch] * 0.955) } else { 0.0 };
             }
-            t.peak = [0.0; 2];
+            t.peak = [0.0; METERS];
             let (device, format) = (t.device, t.format.clone());
             drop(t);
             if !live {
-                canvas.fill(x0, y0, tw, th, GREY);
-                canvas.text(x0 + tw / 2 - 54, y0 + th / 2 - 14, 2, "NO SIGNAL", RED);
+                canvas.fill(px, py, l.pic_w_pg, l.pic_h, Color(100, 512, 512));
+                let m = fonts.mask("NO SIGNAL", 34.0, true);
+                canvas.draw_mask(px * 2 + (l.pic_w_pg * 2).saturating_sub(m.w) / 2, py + (l.pic_h.saturating_sub(m.h)) / 2, m, RED);
             }
-            // Label.
-            let name = if live && !format.is_empty() { format!("RX {device}  {format}") } else { format!("RX {device}") };
-            canvas.label(x0 + 4, y0 + th - 44, 2, &name, WHITE, PANEL);
-            // Meters on the right edge.
-            let mh = th - 24;
-            for ch in 0..2 {
-                let mx = x0 + tw - 9 + ch * 4;
-                canvas.fill(mx, y0 + 12, 3, mh, BLACK);
+            let tally = tallies.get(&device).cloned().unwrap_or_default();
+            // UMD under the picture: channel name, format, REC.
+            let umd_y = py + l.pic_h + 6;
+            let umd_h = th - l.pic_h - l.pic_y - 10;
+            canvas.fill(px, umd_y, l.pic_w_pg, umd_h, PANEL);
+            let label = tally.name.clone().unwrap_or_else(|| format!("RX {device}"));
+            let name = fonts.mask(&label, 28.0, true);
+            canvas.draw_mask(px * 2 + 10, umd_y + umd_h.saturating_sub(name.h) / 2, name, WHITE);
+            let mut right = (px + l.pic_w_pg) * 2 - 8;
+            if tally.recording {
+                let r = fonts.mask("REC", 22.0, true);
+                let (rw, rh) = (r.w + 16, r.h + 6);
+                let rx = right - rw;
+                let ry = umd_y + umd_h.saturating_sub(rh) / 2;
+                canvas.fill(rx / 2, ry, rw / 2, rh, RED);
+                canvas.draw_mask(rx + 8, ry + 3, r, WHITE);
+                right = rx - 10;
+            }
+            if live && !format.is_empty() {
+                let f = fonts.mask(&format, 22.0, false);
+                canvas.draw_mask(right.saturating_sub(f.w), umd_y + umd_h.saturating_sub(f.h) / 2, f, Color(700, 512, 512));
+            }
+            // 16 meters to the right of the picture.
+            for ch in 0..METERS {
+                let mx = x0 + l.meter_x + ch * METER_PG;
+                let my = y0 + 6;
+                let active = ch < channels;
+                canvas.fill(mx, my, BAR_PG, mh, if active { Color(90, 512, 512) } else { Color(72, 512, 512) });
                 let n = meter_rows(shown[i][ch], mh);
                 for r in 0..n {
                     let level = r as f32 / mh as f32; // 0 = -60 dB, 1 = 0 dB
                     let c = if level > 0.9 { RED } else if level > 0.7 { YELLOW } else { GREEN };
-                    canvas.fill(mx, y0 + 12 + mh - 1 - r, 3, 1, c);
+                    canvas.fill(mx, my + mh - 1 - r, BAR_PG, 1, c);
                 }
+                // -18 dBFS reference tick.
+                canvas.fill(mx, my + mh - 1 - (mh * 42 / 60), BAR_PG, 1, WHITE);
             }
         }
-        // Grid lines.
-        for c in 1..COLS {
-            canvas.fill(c * tw - 1, 0, 1, canvas.h, BLACK);
-        }
-        for r in 1..ROWS {
-            canvas.fill(0, r * th - 2, canvas.w_pg, 4, BLACK);
-        }
-        // Title (if any) + clock, centred.
-        let clock = chrono::Local::now().format("%H:%M:%S").to_string();
-        let banner = if title.is_empty() { clock } else { format!("{}  {clock}", title.to_ascii_uppercase()) };
-        let bw = banner.chars().count() * 18 + 6;
-        canvas.label(canvas.w_pg.saturating_sub(bw) / 2, canvas.h / 2 - 27, 3, &banner, WHITE, BLACK);
-
         queue.push(Arc::new(canvas.data[..frame_bytes].to_vec()));
     }
 }
@@ -482,7 +662,7 @@ mod tests {
     #[test]
     fn composes_on_demand_with_no_signal_tiles() {
         let out = fmt(1920, 1080);
-        let (mv, mut q) = Multiview::start(vec![9101, 9102], &out, "test".into(), vec![]).unwrap();
+        let (mv, mut q) = Multiview::start(vec![9101, 9102], &out, vec![]).unwrap();
         use crate::tx::VideoSource;
         let t0 = Instant::now();
         let first = loop {
@@ -494,8 +674,8 @@ mod tests {
         };
         let first: &[u8] = (*first).as_ref();
         assert_eq!(first.len(), out.frame_bytes());
-        // Tile 0 has no input: grey background at its top-left.
-        assert_eq!(read_pg(&first[0..5], 10)[1], GREY.0);
+        // Tile 0 has no input: its picture area is the NO SIGNAL grey.
+        assert_eq!(read_pg(&first[10 * out.stride() + 50..], 10)[1], 100);
         // Now feed device 9101 a white frame: tile 0 turns white.
         let mut src = vec![0u8; out.frame_bytes()];
         for pg in src.chunks_exact_mut(5) {

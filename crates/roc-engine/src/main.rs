@@ -148,6 +148,23 @@ async fn main() -> Result<()> {
     let mut extra = axum::Router::new();
     if let (Some(node), Some(nmos_cfg), Some(st)) = (&_nmos, cfg.nmos.clone(), cfg.st2110.clone()) {
         let svc = roc_st2110::start(node.clone(), nmos_cfg, st, cfg.hls_dir.clone()).await;
+        // Multiviewer UMD / REC tally from the channels on `ST 2110 (N)`.
+        let o = orch.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_millis(500));
+            loop {
+                every.tick().await;
+                let t: std::collections::HashMap<u32, roc_st2110::multiview::Tally> = o
+                    .list_channel_meters()
+                    .into_iter()
+                    .filter_map(|c| {
+                        let n = roc_pipelines::st2110_input_number(&o.channel_config(c.id).ok()?.device)?;
+                        Some((n, roc_st2110::multiview::Tally { name: Some(c.name.clone()), recording: c.recording }))
+                    })
+                    .collect();
+                roc_st2110::multiview::set_tallies(t);
+            }
+        });
         extra = extra.route(
             "/api/st2110",
             axum::routing::get(move || {

@@ -15,7 +15,6 @@ gst = ["dep:gstreamer", "dep:gstreamer-app", "roc-pipelines/gst"]
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 parking_lot.workspace = true
 roc-config.workspace = true
 roc-nmos.workspace = true
@@ -29,6 +28,7 @@ tracing.workspace = true
 libc = { version = "0.2", optional = true }
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
+ab_glyph = "0.2"
 
 [build-dependencies]
 cc = "1"
