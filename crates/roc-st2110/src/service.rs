@@ -1,6 +1,7 @@
 //! Keeps the receive path in step with NMOS: every enabled video or audio
 //! receiver with a routed leg becomes a stream; a changed route restarts it, a
-//! disabled one stops it.
+//! disabled one stops it. Senders likewise: every enabled NMOS sender with an
+//! enabled leg is sent, from its configured source.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use roc_config::{NmosConfig, St2110Config};
-use roc_nmos::{ActiveReceiver, Format, NmosNode};
+use roc_nmos::{ActiveReceiver, ActiveSender, Format, NmosNode};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -24,6 +25,14 @@ struct Running {
     status: Arc<Mutex<StreamStatus>>,
 }
 
+struct Sending {
+    sender: ActiveSender,
+    status: Arc<Mutex<crate::tx::SendStatus>>,
+    /// Owns the source pipeline, if any; dropped after the stream stops.
+    #[cfg(feature = "gst")]
+    _picture: Option<crate::gst_source::PictureSource>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct Failed {
     receiver_id: String,
@@ -36,6 +45,9 @@ pub struct Service {
     snapshot_dir: Option<PathBuf>,
     running: Mutex<BTreeMap<StreamKey, Running>>,
     failed: Mutex<BTreeMap<StreamKey, Failed>>,
+    node_label: String,
+    sending: Mutex<BTreeMap<StreamKey, Sending>>,
+    send_failed: Mutex<BTreeMap<StreamKey, Failed>>,
 }
 
 fn sysfs(netdev: &str, leaf: &str) -> std::io::Result<String> {
@@ -73,6 +85,9 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
         queues: cfg.queues,
         igmp_join: cfg.igmp_join,
         eal_args: cfg.eal_args.clone(),
+        tx_cpu: if nmos.senders.is_empty() { None } else { cfg.tx_cpu },
+        tx_queues: (nmos.senders.len() * 2) as u16,
+        tx_pp_ns: cfg.tx_pp_ns,
     })
 }
 
@@ -151,12 +166,18 @@ impl Service {
                 (None, Some(e))
             }
         };
+        if !nmos.senders.is_empty() && cfg.tx_cpu.is_none() {
+            tracing::error!("nmos.senders configured but st2110.tx_cpu is not set: nothing will be sent");
+        }
         Service {
             rx,
             init_error,
             snapshot_dir,
             running: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
+            node_label: nmos.node_label.clone(),
+            sending: Mutex::new(BTreeMap::new()),
+            send_failed: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -253,6 +274,105 @@ impl Service {
         }
     }
 
+    /// Build what a sender stream sends: packetizer + source.
+    fn sender_media(&self, s: &ActiveSender) -> Result<(crate::tx::TxStart, Sending), String> {
+        let kind = kind_of(s.format).ok_or("data senders are not supported")?;
+        let key = (s.device, kind);
+        let status = Arc::new(Mutex::new(crate::tx::SendStatus::default()));
+        let source = s.cfg.source.as_str();
+        if source != "test" {
+            return Err(format!("source `{source}` is not available yet (only `test`)"));
+        }
+        #[cfg(feature = "gst")]
+        let mut picture = None;
+        let mut source_dropped: Option<Box<dyn Fn() -> u64 + Send>> = None;
+        let media = match kind {
+            Kind::Video => {
+                let fmt = crate::format::parse_sdp(&s.sdp)?;
+                let pk = crate::tx::VideoPacketizer::new(fmt.clone(), s.ssrc, roc_nmos::senders::VIDEO_PT)?;
+                #[cfg(feature = "gst")]
+                let src: Box<dyn crate::tx::VideoSource> = {
+                    let ident = s.cfg.ident.clone().unwrap_or_else(|| format!("{} TX {}", self.node_label, s.device));
+                    let p = crate::gst_source::PictureSource::test_signal(s.device, &fmt, &ident)
+                        .map_err(|e| format!("{e:#}"))?;
+                    let q = p.queue.clone();
+                    let qd = q.clone();
+                    source_dropped = Some(Box::new(move || qd.dropped()));
+                    picture = Some(p);
+                    Box::new(q)
+                };
+                #[cfg(not(feature = "gst"))]
+                let src: Box<dyn crate::tx::VideoSource> = {
+                    let _ = &self.node_label;
+                    Box::new(crate::tx::FrameQueue::default())
+                };
+                crate::tx::Media::Video(pk, src)
+            }
+            Kind::Audio => {
+                let fmt = crate::audio::parse_sdp(&s.sdp)?;
+                if fmt.bytes != 3 || fmt.ptime_us != Some(125) {
+                    return Err(format!("only L24 125 µs audio can be sent (SDP says {})", fmt.describe()));
+                }
+                let pk = crate::tx::AudioPacketizer::new(fmt.channels as u16, s.ssrc, roc_nmos::senders::AUDIO_PT);
+                crate::tx::Media::Audio(pk, Box::new(crate::tx::ToneSource::new(fmt.channels as u16)))
+            }
+        };
+        let _ = &mut source_dropped;
+        let start = crate::tx::TxStart { key, legs: s.legs.clone(), media, status: status.clone(), source_dropped };
+        let sending = Sending {
+            sender: s.clone(),
+            status,
+            #[cfg(feature = "gst")]
+            _picture: picture,
+        };
+        Ok((start, sending))
+    }
+
+    /// Bring sender streams in line with NMOS. Blocking.
+    fn reconcile_senders(&self, active: &[ActiveSender]) {
+        let want: BTreeMap<StreamKey, &ActiveSender> = active
+            .iter()
+            .filter(|s| s.master_enable && s.legs.iter().any(Option::is_some))
+            .filter_map(|s| kind_of(s.format).map(|k| ((s.device, k), s)))
+            .collect();
+        let mut sending = self.sending.lock();
+        let mut failed = self.send_failed.lock();
+        failed.retain(|k, _| want.contains_key(k));
+        let Some(rx) = &self.rx else {
+            for (key, s) in want {
+                let error = self.init_error.clone().unwrap_or_default();
+                failed.insert(key, Failed { receiver_id: s.sender_id.clone(), error });
+            }
+            return;
+        };
+        let stale: Vec<StreamKey> = sending
+            .iter()
+            .filter(|(k, r)| want.get(k).is_none_or(|s| **s != r.sender))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in stale {
+            rx.stop_sender(key);
+            sending.remove(&key);
+        }
+        for (key, s) in want {
+            if sending.contains_key(&key) {
+                continue;
+            }
+            match self.sender_media(s).and_then(|(start, run)| rx.start_sender(start).map(|_| run)) {
+                Ok(run) => {
+                    failed.remove(&key);
+                    sending.insert(key, run);
+                }
+                Err(error) => {
+                    if failed.get(&key).map(|f| &f.error) != Some(&error) {
+                        tracing::error!(device = key.0, kind = ?key.1, %error, "ST 2110: sender not started");
+                    }
+                    failed.insert(key, Failed { receiver_id: s.sender_id.clone(), error });
+                }
+            }
+        }
+    }
+
     pub fn status_json(&self) -> Value {
         let running = self.running.lock();
         let failed = self.failed.lock();
@@ -279,11 +399,36 @@ impl Service {
             .iter()
             .map(|((dev, kind), f)| json!({"device": dev, "kind": kind, "receiver_id": f.receiver_id, "error": f.error}))
             .collect();
+        let senders: Vec<Value> = self
+            .sending
+            .lock()
+            .iter()
+            .map(|((dev, kind), r)| {
+                json!({
+                    "device": dev,
+                    "kind": kind,
+                    "sender_id": r.sender.sender_id,
+                    "source": r.sender.cfg.source,
+                    "legs": r.sender.legs.iter().map(|l| l.map(|(src, g, sp, dp)| json!({
+                        "source": src, "group": g, "source_port": sp, "port": dp,
+                    }))).collect::<Vec<_>>(),
+                    "status": *r.status.lock(),
+                })
+            })
+            .collect();
+        let send_failed: Vec<Value> = self
+            .send_failed
+            .lock()
+            .iter()
+            .map(|((dev, kind), f)| json!({"device": dev, "kind": kind, "sender_id": f.receiver_id, "error": f.error}))
+            .collect();
         json!({
             "rx": self.rx.as_ref().map(|r| serde_json::to_value(&*r.status.lock()).unwrap_or(Value::Null)),
             "init_error": self.init_error,
             "streams": streams,
             "failed": failed,
+            "senders": senders,
+            "senders_failed": send_failed,
         })
     }
 }
@@ -304,8 +449,14 @@ pub async fn start(
     tokio::spawn(async move {
         loop {
             let active = node.active_receivers();
+            let senders = node.active_senders();
             let s2 = s.clone();
-            if let Err(e) = tokio::task::spawn_blocking(move || s2.reconcile(&active)).await {
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                s2.reconcile(&active);
+                s2.reconcile_senders(&senders);
+            })
+            .await
+            {
                 tracing::error!(error = %e, "ST 2110 reconcile panicked");
             }
             if changes.changed().await.is_err() {

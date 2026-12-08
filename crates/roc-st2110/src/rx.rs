@@ -30,12 +30,33 @@ pub struct WorkerStatus {
     pub busy_pct: f64,
 }
 
+/// Transmit counters of one port, incl. the mlx5 send-scheduler's (`tx_pp_*`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TxPortStatus {
+    pub pci: String,
+    pub opackets: u64,
+    pub oerrors: u64,
+    pub scheduler: std::collections::BTreeMap<String, u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RxStatus {
     pub ready: bool,
     pub error: Option<String>,
     pub ports: Vec<PortStatus>,
     pub workers: Vec<WorkerStatus>,
+    /// Transmit side (present when senders are configured).
+    pub tx: Option<TxStatus>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct TxStatus {
+    pub cpu: u32,
+    /// The NIC paces packets (mlx5 tx_pp).
+    pub hardware_pacing: bool,
+    pub streams: usize,
+    pub ports: Vec<TxPortStatus>,
+    pub error: Option<String>,
 }
 
 pub struct RxConfig {
@@ -48,6 +69,12 @@ pub struct RxConfig {
     pub queues: u16,
     pub igmp_join: bool,
     pub eal_args: Vec<String>,
+    /// Transmit thread core; `None` = no transmit path.
+    pub tx_cpu: Option<u32>,
+    /// TX queues per port for sender streams (one per stream).
+    pub tx_queues: u16,
+    /// mlx5 send-scheduling granularity, ns; 0 = software timing.
+    pub tx_pp_ns: u32,
 }
 
 /// Handle to the receive path (its control thread).
@@ -67,6 +94,14 @@ enum Cmd {
         reply: std::sync::mpsc::Sender<Result<(), String>>,
     },
     Stop {
+        key: StreamKey,
+        reply: std::sync::mpsc::Sender<()>,
+    },
+    StartTx {
+        start: crate::tx::TxStart,
+        reply: std::sync::mpsc::Sender<Result<(), String>>,
+    },
+    StopTx {
         key: StreamKey,
         reply: std::sync::mpsc::Sender<()>,
     },
@@ -90,6 +125,22 @@ impl Rx {
     pub fn stop_stream(&self, key: StreamKey) {
         let (reply, rx) = std::sync::mpsc::channel();
         if self.tx.send(Cmd::Stop { key, reply }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Start a sender stream on the transmit thread.
+    pub fn start_sender(&self, start: crate::tx::TxStart) -> Result<(), String> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        self.tx
+            .send(Cmd::StartTx { start, reply })
+            .map_err(|_| "receive thread is gone".to_string())?;
+        rx.recv().map_err(|_| "receive thread is gone".to_string())?
+    }
+
+    pub fn stop_sender(&self, key: StreamKey) {
+        let (reply, rx) = std::sync::mpsc::channel();
+        if self.tx.send(Cmd::StopTx { key, reply }).is_ok() {
             let _ = rx.recv();
         }
     }
@@ -123,7 +174,21 @@ mod dpdk {
     extern "C" {
         fn roc_dpdk_eal_init(argc: c_int, argv: *mut *mut c_char) -> c_int;
         fn roc_dpdk_port_by_pci(pci: *const c_char, port: *mut u16) -> c_int;
-        fn roc_dpdk_port_start(port: u16, nb_rxq: u16, nb_desc: u16, nb_mbufs: u32, err: *mut c_char, errlen: usize) -> c_int;
+        fn roc_dpdk_port_start(
+            port: u16,
+            nb_rxq: u16,
+            nb_desc: u16,
+            nb_mbufs: u32,
+            nb_txq: u16,
+            tx_desc: u16,
+            tx_sched: c_int,
+            err: *mut c_char,
+            errlen: usize,
+        ) -> c_int;
+        fn roc_dpdk_tx_pool(n: u32, port: u16, err: *mut c_char, errlen: usize) -> *mut c_void;
+        fn roc_dpdk_mac(port: u16, mac: *mut u8) -> c_int;
+        fn roc_dpdk_tx_stats(port: u16, opackets: *mut u64, oerrors: *mut u64) -> c_int;
+        fn roc_dpdk_xstat(port: u16, name: *const c_char, value: *mut u64) -> c_int;
         fn roc_dpdk_flow_add(port: u16, queue: u16, dst_be: u32, src_be: u32, dport: u16, err: *mut c_char, errlen: usize) -> *mut c_void;
         fn roc_dpdk_flow_del(port: u16, flow: *mut c_void, err: *mut c_char, errlen: usize) -> c_int;
         fn roc_dpdk_rx(port: u16, queue: u16, bufs: *mut Mbuf, n: u16) -> u16;
@@ -136,6 +201,26 @@ mod dpdk {
 
     const BURST: usize = 64;
     const NB_DESC: u16 = 4096;
+    const TX_DESC: u16 = 2048;
+    /// mlx5 send-scheduler counters worth watching.
+    const TX_PP_XSTATS: &[&str] = &[
+        "tx_pp_missed_interrupt_errors",
+        "tx_pp_rearm_queue_errors",
+        "tx_pp_clock_queue_errors",
+        "tx_pp_timestamp_past_errors",
+        "tx_pp_timestamp_future_errors",
+        "tx_pp_jitter",
+        "tx_pp_wander",
+        "tx_pp_sync_lost",
+    ];
+
+    fn tx_enabled(cfg: &RxConfig) -> bool {
+        cfg.tx_cpu.is_some() && cfg.tx_queues > 0
+    }
+
+    fn tx_hw(cfg: &RxConfig) -> bool {
+        tx_enabled(cfg) && cfg.tx_pp_ns > 0
+    }
 
     struct ErrBuf([c_char; 512]);
 
@@ -222,7 +307,8 @@ mod dpdk {
         ];
         for pci in &cfg.pci {
             a.push("-a".into());
-            a.push(pci.clone());
+            // Send scheduling is a probe-time devarg.
+            a.push(if tx_hw(cfg) { format!("{pci},tx_pp={}", cfg.tx_pp_ns) } else { pci.clone() });
         }
         a.extend(cfg.eal_args.iter().cloned());
         a
@@ -253,7 +339,10 @@ mod dpdk {
             // rounded up to a power of two: with many queues that doubles the
             // hugepage need (68 queues: 557k vs 1M mbufs, ~1.3 vs 2.4 GB/port).
             let nb_mbufs = cfg.queues as u32 * NB_DESC as u32 * 2 - 1;
-            let rc = unsafe { roc_dpdk_port_start(port, cfg.queues, NB_DESC, nb_mbufs, err.ptr(), 512) };
+            let txq = if tx_enabled(cfg) { 1 + cfg.tx_queues } else { 1 };
+            let rc = unsafe {
+                roc_dpdk_port_start(port, cfg.queues, NB_DESC, nb_mbufs, txq, TX_DESC, tx_hw(cfg) as c_int, err.ptr(), 512)
+            };
             if rc != 0 {
                 return Err(format!("port {pci}: {}", err.text()));
             }
@@ -296,6 +385,8 @@ mod dpdk {
         let igmp_join = cfg.igmp_join;
         let queues = cfg.queues;
         let cpus = cfg.rx_cpus.clone();
+        let (tx_cpu, tx_queues, hw) = (cfg.tx_cpu.filter(|_| tx_enabled(&cfg)), cfg.tx_queues, tx_hw(&cfg));
+        let pcis = cfg.pci.clone();
         status.lock().workers = cpus.iter().map(|&cpu| WorkerStatus { cpu, ..Default::default() }).collect();
 
         let (tx0, rx0) = std::sync::mpsc::channel::<RxCmd>();
@@ -354,12 +445,85 @@ mod dpdk {
             tracing::warn!("ST 2110: rte_thread_register failed for the control thread");
         }
         tracing::info!(cpus = ?cpus, "ST 2110: receive workers running");
+
+        let tx = match tx_cpu {
+            Some(cpu) => match start_tx(cpu, tx_queues, hw, &ports) {
+                Ok(t) => {
+                    status.lock().tx = Some(TxStatus {
+                        cpu,
+                        hardware_pacing: hw,
+                        ports: pcis.iter().map(|p| TxPortStatus { pci: p.clone(), ..Default::default() }).collect(),
+                        ..Default::default()
+                    });
+                    Some(t)
+                }
+                Err(e) => {
+                    // Receive keeps working without the transmit path.
+                    tracing::error!(error = %e, "ST 2110: transmit path unavailable");
+                    status.lock().tx = Some(TxStatus { cpu, error: Some(e), ..Default::default() });
+                    None
+                }
+            },
+            None => None,
+        };
         let _ = ready.send(Ok(()));
 
         let mut free_queues: Vec<u16> = (0..queues).rev().collect();
+        let mut free_txq: Vec<u16> = (1..=tx_queues).rev().collect();
         let mut running: Vec<Running> = Vec::new();
-        while let Ok(cmd) = cmds.recv() {
+        let mut sending: Vec<(StreamKey, u16)> = Vec::new();
+        loop {
+            let cmd = match cmds.recv_timeout(Duration::from_secs(1)) {
+                Ok(c) => c,
+                Err(RecvTimeoutError::Timeout) => {
+                    if tx.is_some() {
+                        read_tx_counters(&ports, &status);
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             match cmd {
+                Cmd::StartTx { start, reply } => {
+                    let r = match &tx {
+                        None => Err("no transmit path (set st2110.tx_cpu)".to_string()),
+                        Some(_) if sending.iter().any(|(k, _)| *k == start.key) => {
+                            Err(format!("device {} {:?} already sending", start.key.0, start.key.1))
+                        }
+                        Some(t) => match free_txq.pop() {
+                            None => Err("no free TX queue".into()),
+                            Some(q) => {
+                                let key = start.key;
+                                match t.add(q, start) {
+                                    Ok(()) => {
+                                        sending.push((key, q));
+                                        Ok(())
+                                    }
+                                    Err(e) => {
+                                        free_txq.push(q);
+                                        Err(e)
+                                    }
+                                }
+                            }
+                        },
+                    };
+                    if let Some(s) = status.lock().tx.as_mut() {
+                        s.streams = sending.len();
+                    }
+                    let _ = reply.send(r);
+                }
+                Cmd::StopTx { key, reply } => {
+                    if let (Some(t), Some(i)) = (&tx, sending.iter().position(|(k, _)| *k == key)) {
+                        let (_, q) = sending.swap_remove(i);
+                        t.remove(key);
+                        free_txq.push(q);
+                        tracing::info!(device = key.0, kind = ?key.1, "ST 2110: sending stopped");
+                    }
+                    if let Some(s) = status.lock().tx.as_mut() {
+                        s.streams = sending.len();
+                    }
+                    let _ = reply.send(());
+                }
                 Cmd::Start { spec, depay, status, reply } => {
                     let key = spec.key();
                     let r = if running.iter().any(|r| r.key == key) {
@@ -386,6 +550,109 @@ mod dpdk {
                         stop_stream(run, &workers[w], &mut free_queues);
                     }
                     let _ = reply.send(());
+                }
+            }
+        }
+    }
+
+    /// The transmit thread's handle, held by the control thread.
+    struct TxHandle {
+        cmds: std::sync::mpsc::Sender<crate::tx::dpdk::Cmd>,
+        ports: Vec<u16>,
+        macs: Vec<[u8; 6]>,
+    }
+
+    impl TxHandle {
+        fn add(&self, queue: u16, s: crate::tx::TxStart) -> Result<(), String> {
+            use crate::tx::dpdk::{Active, Cmd as TxCmd, Leg as TxLeg};
+            let mut legs = Vec::new();
+            for (i, l) in s.legs.iter().enumerate() {
+                let Some((src, group, sport, dport)) = *l else { continue };
+                let Some(&port) = self.ports.get(i) else { continue };
+                legs.push(TxLeg::new(port, queue, crate::tx::leg_header(self.macs[i], src, group, sport, dport)));
+            }
+            if legs.is_empty() {
+                return Err("no enabled leg".into());
+            }
+            let n = legs.len();
+            let key = s.key;
+            let active = Active::new(s.key, legs, s.media, s.status, s.source_dropped);
+            self.cmds.send(TxCmd::Add(Box::new(active))).map_err(|_| "transmit thread is gone".to_string())?;
+            tracing::info!(device = key.0, kind = ?key.1, queue, legs = n, "ST 2110: sending started");
+            Ok(())
+        }
+
+        fn remove(&self, key: StreamKey) {
+            let (reply, rx) = std::sync::mpsc::channel();
+            if self.cmds.send(crate::tx::dpdk::Cmd::Remove { key, reply }).is_ok() {
+                // Dropped here, off the transmit thread.
+                let _ = rx.recv();
+            }
+        }
+    }
+
+    /// Create the TX mempool and start the transmit thread on `cpu`.
+    fn start_tx(cpu: u32, tx_queues: u16, hw: bool, ports: &[u16]) -> Result<TxHandle, String> {
+        let mut err = ErrBuf::new();
+        let n = (ports.len() as u32 * tx_queues as u32 * TX_DESC as u32 * 2).max(4096) - 1;
+        let pool = unsafe { roc_dpdk_tx_pool(n, ports[0], err.ptr(), 512) };
+        if pool.is_null() {
+            return Err(format!("TX mempool: {}", err.text()));
+        }
+        let mut macs = Vec::new();
+        for &p in ports {
+            let mut mac = [0u8; 6];
+            if unsafe { roc_dpdk_mac(p, mac.as_mut_ptr()) } != 0 {
+                return Err(format!("port {p}: no MAC address"));
+            }
+            macs.push(mac);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (up_tx, up_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let pool = crate::tx::dpdk::Pool(pool);
+        let clock_port = ports[0];
+        std::thread::Builder::new()
+            .name("st2110-tx".into())
+            .spawn(move || {
+                if !pin_to(cpu) {
+                    let _ = up_tx.send(Err(format!("cannot pin transmit thread to CPU {cpu}")));
+                    return;
+                }
+                if unsafe { roc_dpdk_thread_register() } != 0 {
+                    let _ = up_tx.send(Err(format!("rte_thread_register failed for CPU {cpu}")));
+                    return;
+                }
+                let _ = up_tx.send(Ok(()));
+                crate::tx::dpdk::run(pool, clock_port, hw, rx)
+            })
+            .map_err(|e| format!("spawn transmit thread: {e}"))?;
+        up_rx.recv().unwrap_or(Err("transmit thread exited".into()))?;
+        tracing::info!(cpu, tx_queues, hardware_pacing = hw, "ST 2110: transmit thread running");
+        Ok(TxHandle { cmds: tx, ports: ports.to_vec(), macs })
+    }
+
+    fn read_tx_counters(ports: &[u16], status: &Arc<Mutex<RxStatus>>) {
+        let mut out = Vec::new();
+        for &p in ports {
+            let (mut opk, mut oerr) = (0u64, 0u64);
+            unsafe { roc_dpdk_tx_stats(p, &mut opk, &mut oerr) };
+            let mut sched = std::collections::BTreeMap::new();
+            for name in TX_PP_XSTATS {
+                let c = CString::new(*name).expect("static name");
+                let mut v = 0u64;
+                if unsafe { roc_dpdk_xstat(p, c.as_ptr(), &mut v) } == 0 {
+                    sched.insert(name.trim_start_matches("tx_pp_").to_string(), v);
+                }
+            }
+            out.push((opk, oerr, sched));
+        }
+        let mut st = status.lock();
+        if let Some(tx) = st.tx.as_mut() {
+            for (i, (opk, oerr, sched)) in out.into_iter().enumerate() {
+                if let Some(p) = tx.ports.get_mut(i) {
+                    p.opackets = opk;
+                    p.oerrors = oerr;
+                    p.scheduler = sched;
                 }
             }
         }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::{Format, Model};
+use crate::senders::{self, SenderConn};
 use crate::{sdp, tai};
 
 /// Default RTP destination port when a leg is left on `auto` (DeckLink uses 5004).
@@ -222,7 +223,12 @@ pub fn apply_patch(
         }
     }
 
-    match obj.get("activation") {
+    parse_activation(obj.get("activation"))
+}
+
+/// The `activation` object of a PATCH body (`activation_time` left unset).
+pub fn parse_activation(v: Option<&Value>) -> Result<Option<Activation>, PatchError> {
+    match v {
         None => Ok(None),
         Some(a) => {
             let ao = a.as_object().ok_or_else(|| bad("activation must be an object"))?;
@@ -265,14 +271,32 @@ pub struct RecState {
     pub sched_gen: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct SendState {
+    pub staged: SenderConn,
+    pub active: SenderConn,
+    pub version: String,
+    pub sched_gen: u64,
+}
+
 pub struct Store {
     pub legs: Vec<String>,
     pub receivers: BTreeMap<String, RecState>,
+    pub senders: BTreeMap<String, SendState>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     receivers: BTreeMap<String, SavedRec>,
+    #[serde(default)]
+    senders: BTreeMap<String, SavedSend>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedSend {
+    staged: SenderConn,
+    active: SenderConn,
+    version: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -302,7 +326,24 @@ impl Store {
                 )
             })
             .collect();
-        Store { legs, receivers }
+        let senders = model
+            .senders
+            .iter()
+            .map(|d| {
+                let staged = SenderConn::default_staged(legs.len(), d.cfg.enabled);
+                let active = senders::resolve(&staged, d, &legs);
+                (
+                    d.id.clone(),
+                    SendState {
+                        staged,
+                        active,
+                        version: model.version.clone(),
+                        sched_gen: 0,
+                    },
+                )
+            })
+            .collect();
+        Store { legs, receivers, senders }
     }
 
     /// Restore saved state for receivers that still exist. Pending scheduled
@@ -315,6 +356,18 @@ impl Store {
         let mut n = 0;
         for (id, s) in saved.receivers {
             if let Some(r) = self.receivers.get_mut(&id) {
+                if s.active.transport_params.len() != self.legs.len() {
+                    continue;
+                }
+                r.staged = s.staged;
+                r.staged.activation = Activation::default();
+                r.active = s.active;
+                r.version = s.version;
+                n += 1;
+            }
+        }
+        for (id, s) in saved.senders {
+            if let Some(r) = self.senders.get_mut(&id) {
                 if s.active.transport_params.len() != self.legs.len() {
                     continue;
                 }
@@ -339,6 +392,15 @@ impl Store {
                     (id.clone(), SavedRec { staged, active: r.active.clone(), version: r.version.clone() })
                 })
                 .collect(),
+            senders: self
+                .senders
+                .iter()
+                .map(|(id, r)| {
+                    let mut staged = r.staged.clone();
+                    staged.activation = Activation::default();
+                    (id.clone(), SavedSend { staged, active: r.active.clone(), version: r.version.clone() })
+                })
+                .collect(),
         };
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&saved)?)?;
@@ -360,6 +422,17 @@ pub fn activate(rec: &mut RecState, legs: &[String], mode: &str, requested: Opti
     rec.active.activation = act.clone();
     rec.staged.activation = Activation::default();
     rec.version = t;
+    act
+}
+
+/// Sender counterpart of [`activate`].
+pub fn activate_sender(st: &mut SendState, def: &senders::SenderDef, legs: &[String], mode: &str, requested: Option<String>) -> Activation {
+    let t = tai::now_str();
+    let act = Activation { mode: Some(mode.to_string()), requested_time: requested, activation_time: Some(t.clone()) };
+    st.active = senders::resolve(&st.staged, def, legs);
+    st.active.activation = act.clone();
+    st.staged.activation = Activation::default();
+    st.version = t;
     act
 }
 

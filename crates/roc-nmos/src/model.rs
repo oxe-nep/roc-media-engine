@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 use roc_config::NmosConfig;
 
+use crate::senders::SenderDef;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -59,6 +61,7 @@ pub struct DeviceDef {
     pub index: u32,
     pub id: String,
     pub label: String,
+    pub senders: Vec<String>,
     pub receivers: Vec<String>,
 }
 
@@ -84,6 +87,7 @@ pub struct Model {
     pub interfaces: Vec<InterfaceDef>,
     pub devices: Vec<DeviceDef>,
     pub receivers: Vec<ReceiverDef>,
+    pub senders: Vec<SenderDef>,
 }
 
 /// Stable id: UUIDv5 of `"<seed>/<path>"` under a fixed engine namespace.
@@ -104,6 +108,7 @@ impl Model {
         let count = cfg.device_count.max(1);
         let mut devices = Vec::new();
         let mut receivers = Vec::new();
+        let mut senders = Vec::new();
         for n in 1..=count {
             let device_id = uid(seed, &format!("device/{n}"));
             let label = format!("{} ({n})", cfg.device_label_prefix);
@@ -130,10 +135,38 @@ impl Model {
                 });
                 ids.push(id);
             }
+            let mut sender_ids = Vec::new();
+            if let Some(sc) = cfg.senders.iter().find(|s| s.device == n) {
+                // DeckLink outputs: video, audio (no ancillary yet).
+                for f in [Format::Video, Format::Audio] {
+                    let word = match f {
+                        Format::Data => "Ancillary",
+                        other => other.word(),
+                    };
+                    let id = uid(seed, &format!("device/{n}/sender/{}", f.slug()));
+                    senders.push(SenderDef {
+                        id: id.clone(),
+                        flow_id: uid(seed, &format!("device/{n}/flow/{}", f.slug())),
+                        source_id: uid(seed, &format!("device/{n}/source/{}", f.slug())),
+                        device_index: n,
+                        device_id: device_id.clone(),
+                        format: f,
+                        label: label.clone(),
+                        description: format!("{label}: {word}"),
+                        tags: json!({
+                            "urn:blackmagic-design:sendreceive:index": [format!("{n}/{count}")],
+                            "urn:x-nmos:tag:grouphint/v1.0": [format!("Transmit{}:{}:device", n - 1, f.word())],
+                        }),
+                        cfg: sc.clone(),
+                    });
+                    sender_ids.push(id);
+                }
+            }
             devices.push(DeviceDef {
                 index: n,
                 id: device_id,
                 label,
+                senders: sender_ids,
                 receivers: ids,
             });
         }
@@ -155,7 +188,12 @@ impl Model {
                 .collect(),
             devices,
             receivers,
+            senders,
         }
+    }
+
+    pub fn sender(&self, id: &str) -> Option<&SenderDef> {
+        self.senders.iter().find(|s| s.id == id)
     }
 
     pub fn receiver(&self, id: &str) -> Option<&ReceiverDef> {
@@ -184,7 +222,7 @@ impl Model {
             "tags": {},
             "type": "urn:x-nmos:device:generic",
             "node_id": self.node_id,
-            "senders": [],
+            "senders": d.senders,
             "receivers": d.receivers,
             "controls": [
                 {"href": format!("{base}/x-nmos/connection/v1.0"), "type": "urn:x-nmos:control:sr-ctrl/v1.0", "authorization": false},
@@ -290,6 +328,7 @@ pub(crate) mod tests {
             ptp_domain: 127,
             ptp_uds: vec![],
             state_file: "nmos-state.json".into(),
+            senders: vec![],
         }
     }
 
@@ -312,5 +351,30 @@ pub(crate) mod tests {
         ids.dedup();
         assert_eq!(ids.len(), 24);
         assert_eq!(m.constraints_json()[1]["interface_ip"]["enum"][0], "198.51.100.42");
+    }
+
+    #[test]
+    fn configured_device_gets_video_and_audio_senders() {
+        let mut c = cfg();
+        c.senders = vec![roc_config::NmosSender {
+            device: 2,
+            source: "test".into(),
+            ident: None,
+            video_multicast: vec!["239.0.0.101".into(), "239.1.0.101".into()],
+            video_port: 20000,
+            audio_multicast: vec!["239.0.1.101".into(), "239.1.1.101".into()],
+            audio_port: 30000,
+            audio_channels: 16,
+            enabled: true,
+        }];
+        let m = Model::build(&c, "test", "1:0".into());
+        assert_eq!(m.senders.len(), 2);
+        assert_eq!(m.devices[1].senders.len(), 2);
+        assert!(m.devices[0].senders.is_empty());
+        let v = &m.senders[0];
+        assert_eq!(v.description, "DeckLink IP 100G (2): Video");
+        assert_eq!(v.tags["urn:x-nmos:tag:grouphint/v1.0"][0], "Transmit1:Video:device");
+        assert_eq!(m.senders[1].description, "DeckLink IP 100G (2): Audio");
+        assert_ne!(v.flow_id, v.source_id);
     }
 }

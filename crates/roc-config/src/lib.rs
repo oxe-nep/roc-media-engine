@@ -71,6 +71,19 @@ pub struct St2110Config {
     /// Extra EAL arguments, appended as-is.
     #[serde(default)]
     pub eal_args: Vec<String>,
+    /// Core for the transmit thread (senders in `nmos.senders`); same NUMA
+    /// node as the NIC, not one of `rx_cpus`. Required when there are senders.
+    #[serde(default)]
+    pub tx_cpu: Option<u32>,
+    /// mlx5 send-scheduling granularity, ns (`tx_pp` devarg; 500..1_000_000).
+    /// Packets leave at their ST 2110-21 times, paced by the NIC. 0 = no
+    /// hardware pacing (software timing only; not 2110-21 compliant).
+    #[serde(default = "default_st2110_tx_pp")]
+    pub tx_pp_ns: u32,
+}
+
+fn default_st2110_tx_pp() -> u32 {
+    500
 }
 
 fn default_st2110_socket_mem() -> u32 {
@@ -116,6 +129,51 @@ pub struct NmosConfig {
     /// IS-05 staged/active state, persisted so routes survive restarts.
     #[serde(default = "default_nmos_state_file")]
     pub state_file: PathBuf,
+    /// ST 2110 senders (a video + an audio sender on device N, like a
+    /// DeckLink IP output). Sent by the `st2110` transmit path.
+    #[serde(default)]
+    pub senders: Vec<NmosSender>,
+}
+
+/// One output: what it plays out and where to by default (IS-05 `auto`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NmosSender {
+    /// Device number (1-based) the senders appear on.
+    pub device: u32,
+    /// `test` (bars, tone, ident + time), `channel:N` (channel N's picture
+    /// and sound) or `multiview`.
+    #[serde(default = "default_sender_source")]
+    pub source: String,
+    /// Text on the test signal; default `"{node_label} TX {device}"`.
+    #[serde(default)]
+    pub ident: Option<String>,
+    /// Video destination groups, one per leg (red, blue).
+    pub video_multicast: Vec<String>,
+    #[serde(default = "default_sender_video_port")]
+    pub video_port: u16,
+    /// Audio destination groups, one per leg.
+    pub audio_multicast: Vec<String>,
+    #[serde(default = "default_sender_audio_port")]
+    pub audio_port: u16,
+    /// Audio channels (L24, 48 kHz, 125 µs packets).
+    #[serde(default = "default_sender_audio_channels")]
+    pub audio_channels: u16,
+    /// Send from start-up until a controller says otherwise (IS-05 master_enable).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_sender_source() -> String {
+    "test".into()
+}
+fn default_sender_video_port() -> u16 {
+    20000
+}
+fn default_sender_audio_port() -> u16 {
+    30000
+}
+fn default_sender_audio_channels() -> u16 {
+    16
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

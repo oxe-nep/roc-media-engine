@@ -1,0 +1,781 @@
+//! ST 2110 transmit: packetizers (2110-20 video, 2110-30 audio) with their
+//! wire schedule, and the DPDK thread that sends them on both 2022-7 legs.
+//!
+//! Timing follows ST 2110-10/-21: media time is TAI (the NIC clock, which
+//! ptp4l keeps on PTP), frame k starts at k × frame period since the epoch,
+//! its RTP timestamp is that instant at 90 kHz, and its packets leave evenly
+//! spread over the active lines (Type N, gapped: TRO_default + i × TRS). With
+//! mlx5 `tx_pp` every packet carries its send time and the NIC releases it
+//! then; the thread only has to stay a little ahead.
+
+use std::collections::VecDeque;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use serde::Serialize;
+
+use crate::format::VideoFormat;
+
+/// RTP payload bytes per video packet at most (keeps frames < 1300 B).
+const MAX_VIDEO_PAYLOAD: usize = 1200;
+/// Bytes before the RTP header: Ethernet 14 + IPv4 20 + UDP 8.
+pub const HDR_LEN: usize = 42;
+/// RTP fixed header + 2110-20 extended sequence number + one SRD header.
+const VIDEO_RTP_HDR: usize = 12 + 2 + 6;
+/// 2110-30 packet time and samples per packet at 48 kHz.
+pub const AUDIO_PTIME_NS: u64 = 125_000;
+pub const AUDIO_SAMPLES: u64 = 6;
+/// DSCP for media (AF41).
+const DSCP: u8 = 34;
+
+/// Where a stream's video frames come from. `next_frame` is called once per
+/// frame period from the transmit thread and must not block.
+pub trait VideoSource: Send {
+    /// The next frame (rows at the format's stride), or `None` to repeat the last.
+    fn next_frame(&mut self) -> Option<Arc<[u8]>>;
+}
+
+/// Where a stream's audio comes from: fill `out` (interleaved L24 big-endian)
+/// with the samples starting at `first_sample` (48 kHz ticks since the TAI epoch).
+pub trait AudioSource: Send {
+    fn fill(&mut self, first_sample: u64, out: &mut [u8]);
+}
+
+/// Frames handed from a producer thread (GStreamer) to the transmit thread.
+/// Holds a few frames so production jitter does not show as repeats.
+#[derive(Clone, Default)]
+pub struct FrameQueue {
+    inner: Arc<Mutex<FrameQueueInner>>,
+}
+
+#[derive(Default)]
+struct FrameQueueInner {
+    frames: VecDeque<Arc<[u8]>>,
+    dropped: u64,
+}
+
+impl FrameQueue {
+    const DEPTH: usize = 3;
+
+    pub fn push(&self, f: Arc<[u8]>) {
+        let mut q = self.inner.lock();
+        if q.frames.len() >= Self::DEPTH {
+            q.frames.pop_front();
+            q.dropped += 1;
+        }
+        q.frames.push_back(f);
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.inner.lock().dropped
+    }
+}
+
+impl VideoSource for FrameQueue {
+    fn next_frame(&mut self) -> Option<Arc<[u8]>> {
+        self.inner.lock().frames.pop_front()
+    }
+}
+
+/// 1 kHz sine at −18 dBFS on every channel, phase-locked to TAI.
+pub struct ToneSource {
+    channels: usize,
+    table: [[u8; 3]; 48],
+}
+
+impl ToneSource {
+    pub fn new(channels: u16) -> Self {
+        let amp = 8_388_607.0 * 10f64.powf(-18.0 / 20.0);
+        let mut table = [[0u8; 3]; 48];
+        for (i, t) in table.iter_mut().enumerate() {
+            let v = (amp * (2.0 * std::f64::consts::PI * i as f64 / 48.0).sin()).round() as i32;
+            let b = v.to_be_bytes();
+            *t = [b[1], b[2], b[3]];
+        }
+        ToneSource { channels: channels as usize, table }
+    }
+}
+
+impl AudioSource for ToneSource {
+    fn fill(&mut self, first_sample: u64, out: &mut [u8]) {
+        for (n, frame) in out.chunks_exact_mut(self.channels * 3).enumerate() {
+            let s = self.table[((first_sample + n as u64) % 48) as usize];
+            for ch in frame.chunks_exact_mut(3) {
+                ch.copy_from_slice(&s);
+            }
+        }
+    }
+}
+
+/// UYVP (10-bit) or UYVY (8-bit) black frame at the format's stride.
+pub fn black_frame(fmt: &VideoFormat) -> Arc<[u8]> {
+    let pg: Vec<u8> = match fmt.depth {
+        8 => vec![0x80, 0x10, 0x80, 0x10],
+        _ => {
+            // Cb Y0 Cr Y1 = 512 64 512 64, 10 bits each, big-endian packed.
+            let bits: u64 = (512u64 << 30) | (64 << 20) | (512 << 10) | 64;
+            bits.to_be_bytes()[3..8].to_vec()
+        }
+    };
+    let mut row = Vec::with_capacity(fmt.stride());
+    while row.len() + pg.len() <= fmt.line_bytes() {
+        row.extend_from_slice(&pg);
+    }
+    row.resize(fmt.stride(), 0);
+    let mut f = Vec::with_capacity(fmt.frame_bytes());
+    for _ in 0..fmt.height {
+        f.extend_from_slice(&row);
+    }
+    f.into()
+}
+
+fn rtp_header(out: &mut [u8], marker: bool, pt: u8, seq: u16, ts: u32, ssrc: u32) {
+    out[0] = 0x80;
+    out[1] = pt | if marker { 0x80 } else { 0 };
+    out[2..4].copy_from_slice(&seq.to_be_bytes());
+    out[4..8].copy_from_slice(&ts.to_be_bytes());
+    out[8..12].copy_from_slice(&ssrc.to_be_bytes());
+}
+
+/// One packet's slice of a line.
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    /// First pixel.
+    offset_px: u16,
+    byte_offset: usize,
+    len: usize,
+}
+
+/// ST 2110-20 packetizer (progressive, GPM, one SRD per packet, packets never
+/// cross lines) with the 2110-21 Type N schedule.
+pub struct VideoPacketizer {
+    fmt: VideoFormat,
+    ssrc: u32,
+    pt: u8,
+    segments: Vec<Segment>,
+    /// Packets per frame.
+    npackets: u32,
+    seq: u32,
+    /// Current frame index since the TAI epoch, and packet within it.
+    frame: u64,
+    pkt: u32,
+    data: Arc<[u8]>,
+    pub frames: u64,
+    pub repeated: u64,
+    pub skipped_frames: u64,
+}
+
+impl VideoPacketizer {
+    pub fn new(fmt: VideoFormat, ssrc: u32, pt: u8) -> Result<Self, String> {
+        if fmt.interlaced {
+            return Err("interlaced sending is not supported yet".into());
+        }
+        let (pg_bytes, pg_px) = fmt.pgroup();
+        let line = fmt.line_bytes();
+        let pgroups = line / pg_bytes;
+        let n = line.div_ceil(MAX_VIDEO_PAYLOAD);
+        let per = pgroups.div_ceil(n);
+        let mut segments = Vec::new();
+        let mut pg = 0;
+        while pg < pgroups {
+            let count = per.min(pgroups - pg);
+            segments.push(Segment { offset_px: (pg * pg_px) as u16, byte_offset: pg * pg_bytes, len: count * pg_bytes });
+            pg += count;
+        }
+        let npackets = segments.len() as u32 * fmt.height;
+        let data = black_frame(&fmt);
+        Ok(VideoPacketizer {
+            fmt,
+            ssrc,
+            pt,
+            segments,
+            npackets,
+            seq: 0,
+            frame: 0,
+            pkt: 0,
+            data,
+            frames: 0,
+            repeated: 0,
+            skipped_frames: 0,
+        })
+    }
+
+    pub fn packets_per_frame(&self) -> u32 {
+        self.npackets
+    }
+
+    /// Start of frame `k`, TAI ns (exact for fractional rates too).
+    fn frame_start(&self, k: u64) -> u64 {
+        (k as u128 * 1_000_000_000 * self.fmt.rate_den as u128 / self.fmt.rate_num as u128) as u64
+    }
+
+    /// Send time of packet `i` of frame `k`: frame start + TRO_default + i × TRS
+    /// (ST 2110-21 gapped; 1080-line formats: TRO = 43/1125, active 1080/1125
+    /// of the frame; 720p: 28/750 and 720/750).
+    fn packet_time(&self, k: u64, i: u32) -> u64 {
+        let (tro_num, tro_den, act_num) = match self.fmt.height {
+            720 => (28u128, 750u128, 720u128),
+            h => (43, 1125, (h as u128).min(1125)),
+        };
+        let num = self.fmt.rate_num as u128;
+        let den = self.fmt.rate_den as u128;
+        let n = self.npackets as u128;
+        // t = Tframe × (k + TRO/1 + i × act/(tro_den × N)), Tframe = 1e9·den/num
+        let x = k as u128 * tro_den * n + tro_num * n + i as u128 * act_num;
+        (x * 1_000_000_000 * den / (num * tro_den * n)) as u64
+    }
+
+    /// Start with the first frame whose first packet is after `t` (TAI ns).
+    pub fn start_after(&mut self, t: u64) {
+        let period = self.frame_start(1).max(1);
+        let mut k = t / period;
+        while self.packet_time(k, 0) <= t {
+            k += 1;
+        }
+        self.frame = k;
+        self.pkt = 0;
+    }
+
+    pub fn next_time(&self) -> u64 {
+        self.packet_time(self.frame, self.pkt)
+    }
+
+    /// Skip whole frames until the next packet is after `t` (we fell behind).
+    pub fn resync_after(&mut self, t: u64) {
+        let before = self.frame;
+        self.start_after(t);
+        self.skipped_frames += self.frame.saturating_sub(before);
+    }
+
+    /// RTP + payload of the next packet into `out` (≥ 1500 bytes); returns its
+    /// length and advances. Takes a new frame from `src` at each frame start.
+    pub fn write_next(&mut self, out: &mut [u8], src: &mut dyn VideoSource) -> usize {
+        if self.pkt == 0 {
+            match src.next_frame() {
+                Some(f) if f.len() >= self.fmt.stride() * self.fmt.height as usize => self.data = f,
+                _ => self.repeated += u64::from(self.frames > 0),
+            }
+        }
+        let per_line = self.segments.len() as u32;
+        let row = self.pkt / per_line;
+        let seg = self.segments[(self.pkt % per_line) as usize];
+        let last = self.pkt + 1 == self.npackets;
+        let ts = (self.frame as u128 * 90_000 * self.fmt.rate_den as u128 / self.fmt.rate_num as u128) as u32;
+        rtp_header(out, last, self.pt, self.seq as u16, ts, self.ssrc);
+        out[12..14].copy_from_slice(&((self.seq >> 16) as u16).to_be_bytes());
+        out[14..16].copy_from_slice(&(seg.len as u16).to_be_bytes());
+        out[16..18].copy_from_slice(&(row as u16 & 0x7fff).to_be_bytes());
+        out[18..20].copy_from_slice(&(seg.offset_px & 0x7fff).to_be_bytes());
+        let src_off = row as usize * self.fmt.stride() + seg.byte_offset;
+        out[VIDEO_RTP_HDR..VIDEO_RTP_HDR + seg.len].copy_from_slice(&self.data[src_off..src_off + seg.len]);
+
+        self.seq = self.seq.wrapping_add(1);
+        self.pkt += 1;
+        if last {
+            self.pkt = 0;
+            self.frame += 1;
+            self.frames += 1;
+        }
+        VIDEO_RTP_HDR + seg.len
+    }
+}
+
+/// ST 2110-30 packetizer: 125 µs packets, each sent once its samples exist.
+pub struct AudioPacketizer {
+    channels: usize,
+    ssrc: u32,
+    pt: u8,
+    seq: u16,
+    /// Packet index since the TAI epoch.
+    packet: u64,
+    pub packets: u64,
+    pub skipped: u64,
+}
+
+impl AudioPacketizer {
+    pub fn new(channels: u16, ssrc: u32, pt: u8) -> Self {
+        AudioPacketizer { channels: channels as usize, ssrc, pt, seq: 0, packet: 0, packets: 0, skipped: 0 }
+    }
+
+    pub fn payload_len(&self) -> usize {
+        self.channels * 3 * AUDIO_SAMPLES as usize
+    }
+
+    pub fn start_after(&mut self, t: u64) {
+        self.packet = t / AUDIO_PTIME_NS;
+    }
+
+    /// Packet p carries samples [6p, 6p+6) and leaves at the end of them.
+    pub fn next_time(&self) -> u64 {
+        (self.packet + 1) * AUDIO_PTIME_NS
+    }
+
+    pub fn resync_after(&mut self, t: u64) {
+        let before = self.packet;
+        self.start_after(t);
+        self.skipped += self.packet.saturating_sub(before);
+    }
+
+    pub fn write_next(&mut self, out: &mut [u8], src: &mut dyn AudioSource) -> usize {
+        let first = self.packet * AUDIO_SAMPLES;
+        rtp_header(out, false, self.pt, self.seq, first as u32, self.ssrc);
+        let len = self.payload_len();
+        src.fill(first, &mut out[12..12 + len]);
+        self.seq = self.seq.wrapping_add(1);
+        self.packet += 1;
+        self.packets += 1;
+        12 + len
+    }
+}
+
+/// Ethernet/IPv4/UDP header template for one leg; [`finish_header`] sets lengths.
+pub fn leg_header(src_mac: [u8; 6], src: Ipv4Addr, group: Ipv4Addr, sport: u16, dport: u16) -> [u8; HDR_LEN] {
+    let mut h = [0u8; HDR_LEN];
+    let g = group.octets();
+    h[0..6].copy_from_slice(&[0x01, 0x00, 0x5e, g[1] & 0x7f, g[2], g[3]]);
+    h[6..12].copy_from_slice(&src_mac);
+    h[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    h[14] = 0x45;
+    h[15] = DSCP << 2;
+    h[20..22].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    h[22] = 64; // TTL: the fabric routes multicast
+    h[23] = 17; // UDP
+    h[26..30].copy_from_slice(&src.octets());
+    h[30..34].copy_from_slice(&g);
+    h[34..36].copy_from_slice(&sport.to_be_bytes());
+    h[36..38].copy_from_slice(&dport.to_be_bytes());
+    h
+}
+
+/// Set IP total length + checksum and UDP length for `rtp_len` bytes of RTP.
+pub fn finish_header(h: &mut [u8], rtp_len: usize) {
+    let udp_len = (8 + rtp_len) as u16;
+    h[16..18].copy_from_slice(&(20 + udp_len).to_be_bytes());
+    h[24..26].copy_from_slice(&[0, 0]);
+    let mut sum: u32 = 0;
+    for w in h[14..34].chunks_exact(2) {
+        sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    h[24..26].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    h[38..40].copy_from_slice(&udp_len.to_be_bytes());
+    h[40..42].copy_from_slice(&[0, 0]); // UDP checksum optional over IPv4
+}
+
+/// What a sender stream sends: its packetizer and where the essence comes from.
+pub enum Media {
+    Video(VideoPacketizer, Box<dyn VideoSource>),
+    Audio(AudioPacketizer, Box<dyn AudioSource>),
+}
+
+/// One leg of a sender stream: (source IP, group, source port, destination port).
+pub type TxLegSpec = (Ipv4Addr, Ipv4Addr, u16, u16);
+
+/// Everything the transmit path needs to start a sender stream.
+pub struct TxStart {
+    pub key: crate::stream::StreamKey,
+    /// Index = leg (0 red, 1 blue); `None` = leg off.
+    pub legs: Vec<Option<TxLegSpec>>,
+    pub media: Media,
+    pub status: Arc<Mutex<SendStatus>>,
+    /// The source's own count of frames it dropped (it ran ahead).
+    pub source_dropped: Option<Box<dyn Fn() -> u64 + Send>>,
+}
+
+/// Transmit status of one sender stream, for the API.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct SendStatus {
+    pub running: bool,
+    pub error: Option<String>,
+    pub packets: u64,
+    /// Video: frames sent / sent again because the source had no new one.
+    pub frames: u64,
+    pub repeated: u64,
+    /// Frames the source made that were never sent (it ran ahead).
+    pub source_dropped: u64,
+    /// Packets (audio) or frames (video) skipped because the thread fell behind.
+    pub skipped: u64,
+    /// Packets dropped because the TX queue stayed full.
+    pub tx_dropped: u64,
+    pub mbps: f64,
+    pub legs: usize,
+}
+
+#[cfg(feature = "dpdk")]
+pub(crate) mod dpdk {
+    //! The transmit thread: busy-loops over the active streams, building
+    //! each due packet once and sending a copy on every leg, timestamped.
+
+    use std::ffi::{c_int, c_void};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::stream::StreamKey;
+
+    type Mbuf = *mut c_void;
+
+    extern "C" {
+        fn roc_dpdk_tx_mbuf(mp: *mut c_void, len: u16, ts: u64, data: *mut *mut u8) -> Mbuf;
+        fn roc_dpdk_tx(port: u16, queue: u16, bufs: *mut Mbuf, n: u16) -> u16;
+        fn roc_dpdk_read_clock(port: u16, clock: *mut u64) -> c_int;
+        fn roc_dpdk_free_bulk(bufs: *mut Mbuf, n: u32);
+    }
+
+    /// How far ahead of their send time packets are queued (hardware pacing).
+    const LEAD_NS: u64 = 500_000;
+    /// Behind by more than this: skip ahead instead of bursting late packets.
+    const LATE_NS: u64 = 2_000_000;
+    /// Packets built per stream per loop pass (fairness).
+    const BURST: usize = 64;
+    /// Pending packets per leg before giving up on a stuck queue.
+    const MAX_PENDING: usize = 4096;
+    const PUBLISH_EVERY: Duration = Duration::from_millis(500);
+
+    pub struct Leg {
+        pub port: u16,
+        pub queue: u16,
+        pub hdr: [u8; HDR_LEN],
+        pending: Vec<Mbuf>,
+    }
+
+    impl Leg {
+        pub fn new(port: u16, queue: u16, hdr: [u8; HDR_LEN]) -> Self {
+            Leg { port, queue, hdr, pending: Vec::with_capacity(256) }
+        }
+    }
+
+    pub struct Active {
+        pub key: StreamKey,
+        pub legs: Vec<Leg>,
+        pub media: Media,
+        pub status: Arc<Mutex<SendStatus>>,
+        /// Called with the source's own drop count when publishing.
+        pub source_dropped: Option<Box<dyn Fn() -> u64 + Send>>,
+        started: bool,
+        packets: u64,
+        bytes: u64,
+        tx_dropped: u64,
+        last_publish: Instant,
+        bytes_at_publish: u64,
+    }
+
+    impl Active {
+        pub fn new(
+            key: StreamKey,
+            legs: Vec<Leg>,
+            media: Media,
+            status: Arc<Mutex<SendStatus>>,
+            source_dropped: Option<Box<dyn Fn() -> u64 + Send>>,
+        ) -> Self {
+            Active {
+                key,
+                legs,
+                media,
+                status,
+                source_dropped,
+                started: false,
+                packets: 0,
+                bytes: 0,
+                tx_dropped: 0,
+                last_publish: Instant::now(),
+                bytes_at_publish: 0,
+            }
+        }
+
+        fn next_time(&self) -> u64 {
+            match &self.media {
+                Media::Video(p, _) => p.next_time(),
+                Media::Audio(p, _) => p.next_time(),
+            }
+        }
+
+        fn start_after(&mut self, t: u64) {
+            match &mut self.media {
+                Media::Video(p, _) => p.start_after(t),
+                Media::Audio(p, _) => p.start_after(t),
+            }
+        }
+
+        fn resync_after(&mut self, t: u64) {
+            match &mut self.media {
+                Media::Video(p, _) => p.resync_after(t),
+                Media::Audio(p, _) => p.resync_after(t),
+            }
+        }
+
+        fn write_next(&mut self, out: &mut [u8]) -> usize {
+            match &mut self.media {
+                Media::Video(p, s) => p.write_next(out, s.as_mut()),
+                Media::Audio(p, s) => p.write_next(out, s.as_mut()),
+            }
+        }
+
+        fn publish(&mut self) {
+            let dt = self.last_publish.elapsed().as_secs_f64();
+            self.last_publish = Instant::now();
+            let mut st = self.status.lock();
+            st.running = true;
+            st.packets = self.packets;
+            st.tx_dropped = self.tx_dropped;
+            st.legs = self.legs.len();
+            if dt > 0.0 {
+                st.mbps = ((self.bytes - self.bytes_at_publish) as f64 * 8.0 / dt / 1e6 * 10.0).round() / 10.0;
+            }
+            self.bytes_at_publish = self.bytes;
+            match &self.media {
+                Media::Video(p, _) => {
+                    st.frames = p.frames;
+                    st.repeated = p.repeated;
+                    st.skipped = p.skipped_frames;
+                }
+                Media::Audio(p, _) => st.skipped = p.skipped,
+            }
+            if let Some(f) = &self.source_dropped {
+                st.source_dropped = f();
+            }
+        }
+
+        /// Free whatever is still waiting to be queued.
+        pub fn release(&mut self) {
+            for leg in &mut self.legs {
+                if !leg.pending.is_empty() {
+                    unsafe { roc_dpdk_free_bulk(leg.pending.as_mut_ptr(), leg.pending.len() as u32) };
+                    leg.pending.clear();
+                }
+            }
+            self.status.lock().running = false;
+        }
+    }
+
+    // The transmit thread owns these exclusively.
+    unsafe impl Send for Active {}
+
+    pub enum Cmd {
+        Add(Box<Active>),
+        Remove { key: StreamKey, reply: std::sync::mpsc::Sender<Option<Box<Active>>> },
+    }
+
+    /// Mempool handle, used only from the transmit thread.
+    pub struct Pool(pub *mut c_void);
+    unsafe impl Send for Pool {}
+
+    /// The thread body. `clock_port`: the port whose clock (PTP, TAI ns) is
+    /// "now" and timestamps the packets; `hw` = the NIC paces (tx_pp).
+    pub fn run(pool: Pool, clock_port: u16, hw: bool, cmds: Receiver<Cmd>) {
+        let mut streams: Vec<Box<Active>> = Vec::new();
+        let mut scratch = vec![0u8; 2048];
+        let sys_tai = || {
+            let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            d.as_nanos() as u64 + 37_000_000_000
+        };
+        let now = || {
+            if hw {
+                let mut c = 0u64;
+                if unsafe { roc_dpdk_read_clock(clock_port, &mut c) } == 0 && c > 0 {
+                    return c;
+                }
+            }
+            sys_tai()
+        };
+        if hw {
+            let (n, s) = (now(), sys_tai());
+            tracing::info!(nic_minus_system_tai_us = (n as i64 - s as i64) / 1000, "ST 2110 transmit: NIC clock check");
+        }
+        let lead = if hw { LEAD_NS } else { 0 };
+
+        loop {
+            let cmd = if streams.is_empty() {
+                match cmds.recv_timeout(Duration::from_millis(500)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match cmds.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            };
+            match cmd {
+                Some(Cmd::Add(a)) => streams.push(a),
+                Some(Cmd::Remove { key, reply }) => {
+                    let s = streams.iter().position(|s| s.key == key).map(|i| streams.swap_remove(i));
+                    let s = s.map(|mut s| {
+                        s.release();
+                        s
+                    });
+                    let _ = reply.send(s);
+                }
+                None => {}
+            }
+
+            let t = now();
+            for s in streams.iter_mut() {
+                if !s.started {
+                    s.start_after(t + lead);
+                    s.started = true;
+                }
+                if s.next_time() + LATE_NS < t {
+                    s.resync_after(t + lead);
+                }
+                let mut built = 0;
+                while built < BURST && s.next_time() <= t + lead {
+                    let when = s.next_time();
+                    let len = s.write_next(&mut scratch);
+                    let total = HDR_LEN + len;
+                    for leg in s.legs.iter_mut() {
+                        let mut data: *mut u8 = std::ptr::null_mut();
+                        let m = unsafe { roc_dpdk_tx_mbuf(pool.0, total as u16, if hw { when } else { 0 }, &mut data) };
+                        if m.is_null() {
+                            s.tx_dropped += 1;
+                            continue;
+                        }
+                        let pkt = unsafe { std::slice::from_raw_parts_mut(data, total) };
+                        pkt[..HDR_LEN].copy_from_slice(&leg.hdr);
+                        finish_header(&mut pkt[..HDR_LEN], len);
+                        pkt[HDR_LEN..].copy_from_slice(&scratch[..len]);
+                        leg.pending.push(m);
+                    }
+                    s.packets += 1;
+                    s.bytes += total as u64;
+                    built += 1;
+                }
+                for leg in s.legs.iter_mut() {
+                    if leg.pending.is_empty() {
+                        continue;
+                    }
+                    let n = leg.pending.len().min(u16::MAX as usize) as u16;
+                    let sent = unsafe { roc_dpdk_tx(leg.port, leg.queue, leg.pending.as_mut_ptr(), n) } as usize;
+                    leg.pending.drain(..sent);
+                    if leg.pending.len() > MAX_PENDING {
+                        let drop = leg.pending.len() - MAX_PENDING;
+                        unsafe { roc_dpdk_free_bulk(leg.pending.as_mut_ptr(), drop as u32) };
+                        leg.pending.drain(..drop);
+                        s.tx_dropped += drop as u64;
+                    }
+                }
+                if s.last_publish.elapsed() >= PUBLISH_EVERY {
+                    s.publish();
+                }
+            }
+        }
+        tracing::warn!("ST 2110 transmit thread stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt1080p50() -> VideoFormat {
+        crate::format::parse_fmtp(
+            "sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=50; depth=10; TCS=SDR; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN; ",
+        )
+        .unwrap()
+    }
+
+    struct Counting(u8);
+    impl VideoSource for Counting {
+        fn next_frame(&mut self) -> Option<Arc<[u8]>> {
+            self.0 = self.0.wrapping_add(1);
+            let f = fmt1080p50();
+            Some(vec![self.0; f.frame_bytes()].into())
+        }
+    }
+
+    #[test]
+    fn video_packets_reassemble_with_the_receiver() {
+        let fmt = fmt1080p50();
+        let mut p = VideoPacketizer::new(fmt.clone(), 0x1234, 96).unwrap();
+        assert_eq!(p.packets_per_frame(), 4320);
+        p.start_after(1_765_000_000_000_000_000);
+        let mut src = Counting(0);
+        let mut asm = crate::assembler::Assembler::new(fmt.clone());
+        let mut frames = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        for _ in 0..(4320 * 2 + 1) {
+            let n = p.write_next(&mut buf, &mut src);
+            assert!(n <= 1220);
+            asm.push(0, &buf[..n], &mut |f| frames.push(f));
+        }
+        assert!(!frames.is_empty(), "assembler emitted no frame");
+        let f = &frames[0];
+        assert!(f.complete, "frame incomplete");
+        assert_eq!(f.missing_bytes, 0);
+        let d = f.buf.as_ref();
+        assert!(d[0] == 1 || d[0] == 2);
+        assert_eq!(d[fmt.frame_bytes() - fmt.stride()], d[0], "last row from the same frame");
+        // The extra packet is the first of frame k+2: its timestamp is that frame's start at 90 kHz.
+        let rtp = crate::rtp::parse_rtp(&buf[..1220]).unwrap();
+        assert_eq!(rtp.timestamp, (p.frame as u128 * 1800) as u32, "frame-aligned 90 kHz timestamp");
+    }
+
+    #[test]
+    fn type_n_schedule() {
+        let mut p = VideoPacketizer::new(fmt1080p50(), 1, 96).unwrap();
+        let k = 88_250_000_000u64; // some frame since the epoch
+        let t0 = p.packet_time(k, 0);
+        assert_eq!(t0, k * 20_000_000 + 20_000_000 * 43 / 1125);
+        let tlast = p.packet_time(k, 4319);
+        let trs = 20_000_000.0 * 1080.0 / 1125.0 / 4320.0;
+        assert!(((tlast - t0) as f64 - 4319.0 * trs).abs() < 2.0);
+        assert!(p.packet_time(k + 1, 0) > tlast);
+        p.start_after(t0);
+        assert_eq!(p.next_time(), p.packet_time(k + 1, 0));
+        p.start_after(t0 - 1);
+        assert_eq!(p.next_time(), t0);
+    }
+
+    #[test]
+    fn audio_packets_are_125us_and_tai_locked() {
+        let mut a = AudioPacketizer::new(16, 7, 97);
+        a.start_after(1_000_000_062_500);
+        assert_eq!(a.next_time(), 1_000_000_125_000);
+        let mut buf = vec![0u8; 2048];
+        let mut tone = ToneSource::new(16);
+        let n = a.write_next(&mut buf, &mut tone);
+        assert_eq!(n, 12 + 288);
+        let rtp = crate::rtp::parse_rtp(&buf[..n]).unwrap();
+        assert_eq!(rtp.timestamp, (1_000_000_000_000u64 / 125_000 * 6) as u32);
+        assert_eq!(a.next_time(), 1_000_000_250_000);
+        // Tone: sample 0 of a 48-sample period is zero, same on every channel.
+        let first = (1_000_000_000_000u64 / 125_000 * 6) % 48;
+        if first == 0 {
+            assert_eq!(&buf[12..15], &[0, 0, 0]);
+        }
+        assert_eq!(&buf[12..15], &buf[15..18]);
+    }
+
+    #[test]
+    fn header_checksum_and_multicast_mac() {
+        let mut h = leg_header([2, 0, 0, 0, 0, 1], "192.0.2.42".parse().unwrap(), "239.129.1.101".parse().unwrap(), 5004, 20000);
+        finish_header(&mut h, 1220);
+        assert_eq!(&h[0..6], &[0x01, 0x00, 0x5e, 0x01, 0x01, 101]);
+        let mut sum: u32 = 0;
+        for w in h[14..34].chunks_exact(2) {
+            sum += u16::from_be_bytes([w[0], w[1]]) as u32;
+        }
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        assert_eq!(sum, 0xffff);
+        assert_eq!(u16::from_be_bytes([h[16], h[17]]), 20 + 8 + 1220);
+        assert_eq!(crate::rtp::udp_payload(&{
+            let mut p = h.to_vec();
+            p.extend(vec![0x80u8; 1220]);
+            p
+        }).map(|r| r.len()), Some(1220));
+    }
+
+    #[test]
+    fn black_is_black() {
+        let f = black_frame(&fmt1080p50());
+        assert_eq!(&f[0..5], &[0x80, 0x04, 0x08, 0x00, 0x40]);
+        assert_eq!(f.len(), fmt1080p50().frame_bytes());
+    }
+}

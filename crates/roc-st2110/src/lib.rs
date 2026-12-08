@@ -15,8 +15,11 @@ pub mod rtp;
 pub mod rx;
 mod service;
 pub mod stream;
+pub mod tx;
 
 #[cfg(feature = "gst")]
 pub mod gst_sink;
+#[cfg(feature = "gst")]
+pub mod gst_source;
 
 pub use service::{start, Service};

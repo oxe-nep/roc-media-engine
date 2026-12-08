@@ -1,15 +1,16 @@
-//! AMWA NMOS node for ST 2110 receivers: IS-04 Node API (v1.2, v1.3) and
-//! IS-05 Connection API (v1.0, v1.1), peer-to-peer (no registry).
+//! AMWA NMOS node for ST 2110: IS-04 Node API (v1.2, v1.3) and IS-05
+//! Connection API (v1.0, v1.1), peer-to-peer (no registry).
 //!
 //! It presents itself the way a Blackmagic DeckLink IP 100G does (one node,
 //! N devices, video/audio/data receivers, two legs) so the facility
 //! controller (TFC) routes to this engine like the cards it already knows.
-//! Senders are not exposed yet.
+//! Devices listed in `nmos.senders` also get a video and an audio sender.
 
 mod clock;
 mod is05;
 mod model;
 pub mod sdp;
+pub mod senders;
 mod tai;
 
 use std::net::SocketAddr;
@@ -38,6 +39,23 @@ pub use model::Format;
 const NODE_VERSIONS: &[&str] = &["v1.2", "v1.3"];
 const CONN_VERSIONS: &[&str] = &["v1.0", "v1.1"];
 
+/// A sender's active IS-05 state, for the engine's ST 2110 output side.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActiveSender {
+    pub sender_id: String,
+    /// Device number, 1-based.
+    pub device: u32,
+    pub format: Format,
+    pub cfg: roc_config::NmosSender,
+    pub master_enable: bool,
+    /// Per leg (red, blue): (source IP, group, source port, destination port), `None` = off.
+    pub legs: Vec<Option<(std::net::Ipv4Addr, std::net::Ipv4Addr, u16, u16)>>,
+    /// What is being sent (the transport file).
+    pub sdp: String,
+    /// RTP SSRC (stable per sender).
+    pub ssrc: u32,
+}
+
 /// A receiver's active IS-05 state, for the engine's ST 2110 input side.
 #[derive(Clone, Debug)]
 pub struct ActiveReceiver {
@@ -54,6 +72,7 @@ pub struct NmosNode {
     store: Mutex<is05::Store>,
     state_file: PathBuf,
     changes: watch::Sender<u64>,
+    ptp_domain: u8,
 }
 
 struct ApiError(StatusCode, String);
@@ -109,7 +128,8 @@ pub async fn start(cfg: NmosConfig, data_dir: &Path) -> Result<Arc<NmosNode>> {
     clock::spawn_poll(cfg.ptp_uds.clone(), cfg.ptp_domain, clock.clone());
 
     let (changes, _) = watch::channel(0u64);
-    let node = Arc::new(NmosNode { model, clock, store: Mutex::new(store), state_file, changes });
+    let ptp_domain = cfg.ptp_domain;
+    let node = Arc::new(NmosNode { model, clock, store: Mutex::new(store), state_file, changes, ptp_domain });
 
     for b in &cfg.bind {
         let addr: SocketAddr = b.parse().with_context(|| format!("nmos.bind `{b}`"))?;
@@ -128,7 +148,7 @@ pub async fn start(cfg: NmosConfig, data_dir: &Path) -> Result<Arc<NmosNode>> {
             }
         });
         tracing::info!(%addr, node_id = %node.model.node_id, label = %node.model.label,
-            devices = node.model.devices.len(), "NMOS node API listening");
+            devices = node.model.devices.len(), senders = node.model.senders.len(), "NMOS node API listening");
     }
     Ok(node)
 }
@@ -155,6 +175,122 @@ impl NmosNode {
                 conn: r.active.clone(),
             })
             .collect()
+    }
+
+    pub fn active_senders(&self) -> Vec<ActiveSender> {
+        let store = self.store.lock();
+        self.model
+            .senders
+            .iter()
+            .filter_map(|d| {
+                let st = store.senders.get(&d.id)?;
+                Some(ActiveSender {
+                    sender_id: d.id.clone(),
+                    device: d.device_index,
+                    format: d.format,
+                    cfg: d.cfg.clone(),
+                    master_enable: st.active.master_enable,
+                    legs: (0..st.active.transport_params.len()).map(|i| st.active.leg(i)).collect(),
+                    sdp: self.sender_sdp(d, st),
+                    ssrc: senders::id_hash(&d.id),
+                })
+            })
+            .collect()
+    }
+
+    fn sender_sdp(&self, d: &senders::SenderDef, st: &is05::SendState) -> String {
+        let gmid = self.clock.lock().gmid.clone();
+        senders::sdp(d, &st.active, &st.version, gmid.as_deref(), self.ptp_domain)
+    }
+
+    fn sender_json(&self, d: &senders::SenderDef, st: &is05::SendState) -> Value {
+        json!({
+            "id": d.id,
+            "version": st.version,
+            "label": d.label,
+            "description": d.description,
+            "tags": d.tags,
+            "flow_id": d.flow_id,
+            "transport": "urn:x-nmos:transport:rtp.mcast",
+            "device_id": d.device_id,
+            "manifest_href": format!("{}/x-nmos/connection/v1.1/single/senders/{}/transportfile", self.model.base_url(), d.id),
+            "interface_bindings": self.model.interfaces.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
+            "subscription": {"receiver_id": st.active.receiver_id, "active": st.active.master_enable},
+        })
+    }
+
+    /// IS-05 PATCH /staged for a sender.
+    fn patch_sender(self: &Arc<Self>, id: &str, body: &Value) -> Result<(StatusCode, Value), ApiError> {
+        let legs = self.model.leg_ips();
+        let def = self.model.sender(id).ok_or_else(|| not_found("sender"))?;
+        let mut store = self.store.lock();
+        let st = store.senders.get_mut(id).ok_or_else(|| not_found("sender"))?;
+        let mut staged = st.staged.clone();
+        let req = senders::apply_patch(&mut staged, body, &legs)
+            .map_err(|e| ApiError(StatusCode::from_u16(e.code).unwrap_or(StatusCode::BAD_REQUEST), e.msg))?;
+        let pending = is05::is_scheduled(&st.staged.activation);
+        let cancels = req.as_ref().is_some_and(|a| a.mode.is_none());
+        if pending && !cancels {
+            return Err(ApiError(StatusCode::LOCKED, "a scheduled activation is pending; cancel it first".into()));
+        }
+        let (code, response) = match req {
+            None => {
+                st.staged = staged;
+                (StatusCode::OK, serde_json::to_value(&st.staged).unwrap_or_default())
+            }
+            Some(a) if a.mode.is_none() => {
+                staged.activation = is05::Activation::default();
+                st.staged = staged;
+                st.sched_gen += 1;
+                (StatusCode::OK, serde_json::to_value(&st.staged).unwrap_or_default())
+            }
+            Some(a) if a.mode.as_deref() == Some("activate_immediate") => {
+                st.staged = staged;
+                let act = is05::activate_sender(st, def, &legs, "activate_immediate", None);
+                let mut resp = st.staged.clone();
+                resp.activation = act;
+                log_sender_activation(def, st);
+                self.persist(&store);
+                self.notify();
+                return Ok((StatusCode::OK, serde_json::to_value(&resp).unwrap_or_default()));
+            }
+            Some(a) => {
+                let mode = a.mode.clone().unwrap_or_default();
+                let req_t = a.requested_time.as_deref().and_then(tai::parse).unwrap_or((0, 0));
+                let target = if mode == "activate_scheduled_relative" { tai::add(tai::now(), req_t) } else { req_t };
+                staged.activation = is05::Activation {
+                    mode: Some(mode.clone()),
+                    requested_time: a.requested_time.clone(),
+                    activation_time: Some(tai::fmt(target)),
+                };
+                st.staged = staged;
+                st.sched_gen += 1;
+                let gen = st.sched_gen;
+                let (node, sid, req_s) = (self.clone(), id.to_string(), a.requested_time.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(tai::until(target)).await;
+                    node.fire_scheduled_sender(&sid, gen, &mode, req_s);
+                });
+                (StatusCode::ACCEPTED, serde_json::to_value(&st.staged).unwrap_or_default())
+            }
+        };
+        self.persist(&store);
+        Ok((code, response))
+    }
+
+    fn fire_scheduled_sender(&self, id: &str, gen: u64, mode: &str, requested: Option<String>) {
+        let legs = self.model.leg_ips();
+        let Some(def) = self.model.sender(id) else { return };
+        let mut store = self.store.lock();
+        let Some(st) = store.senders.get_mut(id) else { return };
+        if st.sched_gen != gen {
+            return;
+        }
+        is05::activate_sender(st, def, &legs, mode, requested);
+        log_sender_activation(def, st);
+        self.persist(&store);
+        drop(store);
+        self.notify();
     }
 
     fn persist(&self, store: &is05::Store) {
@@ -283,6 +419,16 @@ impl NmosNode {
     }
 }
 
+fn log_sender_activation(def: &senders::SenderDef, st: &is05::SendState) {
+    let legs: Vec<String> = (0..st.active.transport_params.len())
+        .map(|i| match st.active.leg(i) {
+            Some((src, g, sp, dp)) => format!("{src}:{sp} -> {g}:{dp}"),
+            None => "(off)".into(),
+        })
+        .collect();
+    tracing::info!(sender = %def.description, id = %def.id, enabled = st.active.master_enable, legs = ?legs, "NMOS sender activated");
+}
+
 fn log_activation(model: &model::Model, id: &str, rec: &is05::RecState) {
     let legs: Vec<String> = rec
         .active
@@ -316,18 +462,23 @@ fn router(node: Arc<NmosNode>) -> Router {
         .route("/x-nmos/node/{v}/receivers", get(receivers))
         .route("/x-nmos/node/{v}/receivers/{id}", get(receiver))
         .route("/x-nmos/node/{v}/receivers/{id}/target", axum::routing::put(receiver_target))
-        .route("/x-nmos/node/{v}/sources", get(empty_node_list))
-        .route("/x-nmos/node/{v}/sources/{id}", get(no_node_resource))
-        .route("/x-nmos/node/{v}/flows", get(empty_node_list))
-        .route("/x-nmos/node/{v}/flows/{id}", get(no_node_resource))
-        .route("/x-nmos/node/{v}/senders", get(empty_node_list))
-        .route("/x-nmos/node/{v}/senders/{id}", get(no_node_resource))
+        .route("/x-nmos/node/{v}/sources", get(sources))
+        .route("/x-nmos/node/{v}/sources/{id}", get(source))
+        .route("/x-nmos/node/{v}/flows", get(flows))
+        .route("/x-nmos/node/{v}/flows/{id}", get(flow))
+        .route("/x-nmos/node/{v}/senders", get(senders_list))
+        .route("/x-nmos/node/{v}/senders/{id}", get(sender))
         // ---- IS-05 Connection API ----
         .route("/x-nmos/connection", get(|| async { dirs(CONN_VERSIONS) }))
         .route("/x-nmos/connection/{v}", get(conn_root))
         .route("/x-nmos/connection/{v}/single", get(conn_single))
-        .route("/x-nmos/connection/{v}/single/senders", get(conn_empty))
-        .route("/x-nmos/connection/{v}/single/senders/{id}", get(conn_no_sender))
+        .route("/x-nmos/connection/{v}/single/senders", get(conn_senders))
+        .route("/x-nmos/connection/{v}/single/senders/{id}", get(conn_sender_root))
+        .route("/x-nmos/connection/{v}/single/senders/{id}/constraints", get(conn_sender_constraints))
+        .route("/x-nmos/connection/{v}/single/senders/{id}/staged", get(conn_sender_staged).patch(conn_sender_staged_patch))
+        .route("/x-nmos/connection/{v}/single/senders/{id}/active", get(conn_sender_active))
+        .route("/x-nmos/connection/{v}/single/senders/{id}/transportfile", get(conn_sender_transportfile))
+        .route("/x-nmos/connection/{v}/single/senders/{id}/transporttype", get(conn_sender_transporttype))
         .route("/x-nmos/connection/{v}/single/receivers", get(conn_receivers))
         .route("/x-nmos/connection/{v}/single/receivers/{id}", get(conn_receiver_root))
         .route("/x-nmos/connection/{v}/single/receivers/{id}/constraints", get(conn_constraints))
@@ -390,14 +541,42 @@ async fn receiver_target(AxPath((v, _id)): AxPath<(String, String)>) -> R {
     Err(ApiError(StatusCode::NOT_IMPLEMENTED, "use IS-05 to connect receivers".into()))
 }
 
-async fn empty_node_list(AxPath(v): AxPath<String>) -> R {
+async fn senders_list(State(n): S, AxPath(v): AxPath<String>) -> R {
     check(&v, NODE_VERSIONS)?;
-    Ok(Json(json!([])).into_response())
+    let store = n.store.lock();
+    let list: Vec<Value> =
+        n.model.senders.iter().filter_map(|d| store.senders.get(&d.id).map(|st| n.sender_json(d, st))).collect();
+    Ok(Json(list).into_response())
 }
 
-async fn no_node_resource(AxPath((v, _id)): AxPath<(String, String)>) -> R {
+async fn sender(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
     check(&v, NODE_VERSIONS)?;
-    Err(not_found("resource"))
+    let d = n.model.sender(&id).ok_or_else(|| not_found("sender"))?;
+    let store = n.store.lock();
+    let st = store.senders.get(&id).ok_or_else(|| not_found("sender"))?;
+    Ok(Json(n.sender_json(d, st)).into_response())
+}
+
+async fn flows(State(n): S, AxPath(v): AxPath<String>) -> R {
+    check(&v, NODE_VERSIONS)?;
+    Ok(Json(n.model.senders.iter().map(|d| senders::flow_json(d, &n.model.version)).collect::<Vec<_>>()).into_response())
+}
+
+async fn flow(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, NODE_VERSIONS)?;
+    let d = n.model.senders.iter().find(|d| d.flow_id == id).ok_or_else(|| not_found("flow"))?;
+    Ok(Json(senders::flow_json(d, &n.model.version)).into_response())
+}
+
+async fn sources(State(n): S, AxPath(v): AxPath<String>) -> R {
+    check(&v, NODE_VERSIONS)?;
+    Ok(Json(n.model.senders.iter().map(|d| senders::source_json(d, &n.model.version)).collect::<Vec<_>>()).into_response())
+}
+
+async fn source(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, NODE_VERSIONS)?;
+    let d = n.model.senders.iter().find(|d| d.source_id == id).ok_or_else(|| not_found("source"))?;
+    Ok(Json(senders::source_json(d, &n.model.version)).into_response())
 }
 
 async fn conn_root(AxPath(v): AxPath<String>) -> R {
@@ -415,14 +594,65 @@ async fn conn_bulk(AxPath(v): AxPath<String>) -> R {
     Ok(dirs(&["senders", "receivers"]).into_response())
 }
 
-async fn conn_empty(AxPath(v): AxPath<String>) -> R {
+async fn conn_senders(State(n): S, AxPath(v): AxPath<String>) -> R {
     check(&v, CONN_VERSIONS)?;
-    Ok(Json(json!([])).into_response())
+    Ok(Json(n.model.senders.iter().map(|d| format!("{}/", d.id)).collect::<Vec<_>>()).into_response())
 }
 
-async fn conn_no_sender(AxPath((v, _id)): AxPath<(String, String)>) -> R {
+async fn conn_sender_root(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
     check(&v, CONN_VERSIONS)?;
-    Err(not_found("sender"))
+    n.model.sender(&id).ok_or_else(|| not_found("sender"))?;
+    let mut items = vec!["constraints", "staged", "active", "transportfile"];
+    if v != "v1.0" {
+        items.push("transporttype");
+    }
+    Ok(dirs(&items).into_response())
+}
+
+async fn conn_sender_constraints(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, CONN_VERSIONS)?;
+    n.model.sender(&id).ok_or_else(|| not_found("sender"))?;
+    Ok(Json(senders::constraints_json(&n.model.leg_ips())).into_response())
+}
+
+async fn conn_sender_staged(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, CONN_VERSIONS)?;
+    let store = n.store.lock();
+    let st = store.senders.get(&id).ok_or_else(|| not_found("sender"))?;
+    Ok(Json(&st.staged).into_response())
+}
+
+async fn conn_sender_staged_patch(
+    State(n): S,
+    AxPath((v, id)): AxPath<(String, String)>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> R {
+    check(&v, CONN_VERSIONS)?;
+    let Json(body) = body.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.body_text()))?;
+    let (code, resp) = n.patch_sender(&id, &body)?;
+    Ok((code, Json(resp)).into_response())
+}
+
+async fn conn_sender_active(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, CONN_VERSIONS)?;
+    let store = n.store.lock();
+    let st = store.senders.get(&id).ok_or_else(|| not_found("sender"))?;
+    Ok(Json(&st.active).into_response())
+}
+
+async fn conn_sender_transportfile(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, CONN_VERSIONS)?;
+    let d = n.model.sender(&id).ok_or_else(|| not_found("sender"))?;
+    let store = n.store.lock();
+    let st = store.senders.get(&id).ok_or_else(|| not_found("sender"))?;
+    let body = n.sender_sdp(d, st);
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/sdp")], body).into_response())
+}
+
+async fn conn_sender_transporttype(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
+    check(&v, CONN_VERSIONS)?;
+    n.model.sender(&id).ok_or_else(|| not_found("sender"))?;
+    Ok(Json(json!("urn:x-nmos:transport:rtp")).into_response())
 }
 
 async fn conn_receivers(State(n): S, AxPath(v): AxPath<String>) -> R {
@@ -495,17 +725,21 @@ async fn bulk_receivers(State(n): S, AxPath(v): AxPath<String>, body: Result<Jso
     Ok(Json(results).into_response())
 }
 
-async fn bulk_senders(AxPath(v): AxPath<String>, body: Result<Json<Value>, JsonRejection>) -> R {
+async fn bulk_senders(State(n): S, AxPath(v): AxPath<String>, body: Result<Json<Value>, JsonRejection>) -> R {
     check(&v, CONN_VERSIONS)?;
     let Json(body) = body.map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.body_text()))?;
-    let results: Vec<Value> = body
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|item| json!({"id": item.get("id"), "code": 404, "error": "sender not found"}))
-                .collect()
+    let items = body.as_array().ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "body must be an array".into()))?;
+    let results: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+            let params = item.get("params").cloned().unwrap_or(Value::Null);
+            match n.patch_sender(id, &params) {
+                Ok((code, _)) => json!({"id": id, "code": code.as_u16()}),
+                Err(ApiError(code, msg)) => json!({"id": id, "code": code.as_u16(), "error": msg}),
+            }
         })
-        .unwrap_or_default();
+        .collect();
     Ok(Json(results).into_response())
 }
 
