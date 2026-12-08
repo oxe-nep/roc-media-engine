@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
-use roc_config::{Config, EncodePreset};
+use roc_config::{ChannelConfig, Config, EncodePreset};
 use roc_devices::DeviceProbeReport;
 use roc_pipelines::{
     ChannelSnapshot, PipelineBackend, PlayoutSnapshot, RecordingRole,
@@ -71,6 +71,8 @@ pub struct Orchestrator {
     backend: Arc<dyn PipelineBackend>,
     /// Runtime encode presets (seeded from YAML; mutable via API).
     presets: Mutex<HashMap<String, EncodePreset>>,
+    /// Channels (seeded from YAML; added / changed / removed via API).
+    channels: Mutex<Vec<ChannelConfig>>,
 }
 
 impl Orchestrator {
@@ -92,8 +94,8 @@ impl Orchestrator {
                 }
             })
             .or_else(|| {
-                self.cfg.channel(id).ok().map(|c| {
-                    self.cfg.record_preset_id_for_channel(c).to_string()
+                self.channel_config(id).ok().map(|c| {
+                    self.cfg.record_preset_id_for_channel(&c).to_string()
                 })
             })
             .unwrap_or_else(|| self.cfg.default_encode_preset.clone());
@@ -117,11 +119,13 @@ impl Orchestrator {
             backend.ensure_channel(ch, encode, record)?;
         }
         let presets = Mutex::new(cfg.encode_presets.clone());
+        let channels = Mutex::new(cfg.channels.clone());
         Ok(Self {
             cfg,
             config_path,
             backend,
             presets,
+            channels,
         })
     }
 
@@ -136,6 +140,7 @@ impl Orchestrator {
             }
         };
         cfg.encode_presets = self.presets.lock().clone();
+        cfg.channels = self.channels.lock().clone();
         for snap in self.backend.list_channels() {
             if let Some(ch) = cfg.channels.iter_mut().find(|c| c.id == snap.id) {
                 ch.encode_preset = Some(snap.encode_preset.clone());
@@ -334,7 +339,7 @@ impl Orchestrator {
             p
         } else {
             // Fallback when called without Go/UI path (soak scripts / direct API).
-            let ch = self.cfg.channel(id)?;
+            let ch = self.channel_config(id)?;
             let name = crate::ui::safe_file_label(label.as_deref().unwrap_or(&ch.name));
             let stamp = stamp_now();
             let cat = sanitize_category(category.as_deref().unwrap_or("_unsorted"));
@@ -367,7 +372,7 @@ impl Orchestrator {
     }
 
     pub fn start_srt(&self, id: u32, url: Option<String>) -> Result<ChannelSnapshot> {
-        let ch = self.cfg.channel(id)?;
+        let ch = self.channel_config(id)?;
         let url = url
             .or_else(|| ch.srt_url.clone())
             .with_context(|| format!("no SRT URL for channel {id}"))?;
@@ -562,10 +567,98 @@ impl Orchestrator {
         self.backend.tc_loop_snapshot(channel_id)
     }
 
-    pub fn channel_config(&self, id: u32) -> Result<&roc_config::ChannelConfig> {
-        self.cfg
-            .channel(id)
-            .map_err(|e| anyhow::anyhow!("{e}"))
+    pub fn channel_config(&self, id: u32) -> Result<ChannelConfig> {
+        self.channels
+            .lock()
+            .iter()
+            .find(|c| c.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("channel {id} not found"))
+    }
+
+    pub fn channel_configs(&self) -> Vec<ChannelConfig> {
+        let mut v = self.channels.lock().clone();
+        v.sort_by_key(|c| c.id);
+        v
+    }
+
+    /// Add a channel (persisted in config.yaml). Capture is not started.
+    pub fn add_channel(&self, ch: ChannelConfig) -> Result<ChannelConfig> {
+        if ch.name.trim().is_empty() {
+            bail!("channel name is empty");
+        }
+        if self.channels.lock().iter().any(|c| c.id == ch.id) {
+            bail!("channel {} already exists", ch.id);
+        }
+        let encode = self.preset_or_default(ch.encode_preset.as_deref())?;
+        let record = self.preset_or_default(ch.record_preset.as_deref().or(ch.encode_preset.as_deref()))?;
+        self.backend.ensure_channel(&ch, &encode, &record)?;
+        self.channels.lock().push(ch.clone());
+        self.persist_config();
+        tracing::info!(channel = ch.id, name = %ch.name, device = %ch.device, "channel added");
+        Ok(ch)
+    }
+
+    /// Rename a channel or move it to another input. A running capture
+    /// restarts on the new input (refused while recording).
+    pub fn update_channel(&self, id: u32, name: Option<String>, device: Option<String>) -> Result<ChannelConfig> {
+        let mut ch = self.channel_config(id)?;
+        let moved = device.as_ref().is_some_and(|d| *d != ch.device);
+        if let Some(n) = name {
+            if n.trim().is_empty() {
+                bail!("channel name is empty");
+            }
+            ch.name = n.trim().to_string();
+        }
+        if let Some(d) = device {
+            ch.device = d;
+        }
+        let snap = self.backend.channel_snapshot(id)?;
+        if moved && (snap.proxy_recording || snap.hq_recording) {
+            bail!("channel {id} is recording: stop REC before changing its input");
+        }
+        let running = !matches!(snap.status, roc_pipelines::ChannelStatus::Stopped);
+        if moved && running {
+            self.backend.stop_capture(id)?;
+        }
+        let encode = self.preset_or_default(Some(&snap.encode_preset))?;
+        let record = self.preset_or_default(Some(&snap.record_preset))?;
+        let mut stored = ch.clone();
+        stored.encode_preset = Some(snap.encode_preset.clone());
+        stored.record_preset = Some(snap.record_preset.clone());
+        self.backend.ensure_channel(&stored, &encode, &record)?;
+        if let Some(c) = self.channels.lock().iter_mut().find(|c| c.id == id) {
+            *c = stored.clone();
+        }
+        if moved && running {
+            self.backend.start_capture(id)?;
+        }
+        self.persist_config();
+        tracing::info!(channel = id, name = %stored.name, device = %stored.device, "channel changed");
+        Ok(stored)
+    }
+
+    /// Remove a channel (refused while recording).
+    pub fn remove_channel(&self, id: u32) -> Result<()> {
+        let snap = self.backend.channel_snapshot(id)?;
+        if snap.proxy_recording || snap.hq_recording {
+            bail!("channel {id} is recording: stop REC before removing it");
+        }
+        self.backend.remove_channel(id)?;
+        self.channels.lock().retain(|c| c.id != id);
+        self.persist_config();
+        tracing::info!(channel = id, "channel removed");
+        Ok(())
+    }
+
+    fn preset_or_default(&self, id: Option<&str>) -> Result<EncodePreset> {
+        let presets = self.presets.lock();
+        let id = id.filter(|s| !s.is_empty()).unwrap_or(&self.cfg.default_encode_preset);
+        presets
+            .get(id)
+            .or_else(|| presets.get(&self.cfg.default_encode_preset))
+            .cloned()
+            .with_context(|| format!("encode preset `{id}` not found"))
     }
 
     pub fn playout_config(&self, client_id: &str) -> Option<&roc_config::PlayoutClientConfig> {

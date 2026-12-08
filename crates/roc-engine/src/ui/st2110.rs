@@ -189,17 +189,93 @@ pub fn outputs_json(orch: &Orchestrator) -> Value {
             })
         })
         .collect();
-    let mut channels: Vec<Value> = orch
-        .list_channel_meters()
+    let channels: Vec<Value> = orch
+        .channel_configs()
         .into_iter()
         .map(|c| {
             json!({
                 "id": c.id,
                 "name": c.name,
-                "input": crate::ui::tc::st2110_input(orch, c.id),
+                "device": c.device,
+                "input": roc_pipelines::st2110_input_number(&c.device),
             })
         })
         .collect();
-    channels.sort_by_key(|c| c["id"].as_u64());
-    json!({ "outputs": outputs, "channels": channels })
+    json!({ "outputs": outputs, "channels": channels, "inputs": s.node.video_inputs() })
+}
+
+/// Device name of ST 2110 input `n` (what the capture graph reads).
+fn input_device(n: u32) -> String {
+    format!("ST 2110 ({n})")
+}
+
+fn check_input(n: u32) -> Result<(), String> {
+    let s = store()?;
+    if s.node.video_inputs().contains(&n) {
+        Ok(())
+    } else {
+        Err(format!("there is no ST 2110 input {n}"))
+    }
+}
+
+/// Add a channel on input `input`; it starts capturing right away.
+pub fn add_channel(
+    orch: &Orchestrator,
+    ui: &crate::ui::state::UiState,
+    name: &str,
+    input: u32,
+) -> Result<u32, String> {
+    check_input(input)?;
+    let all = orch.channel_configs();
+    let id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+    // New channels take presets and mode from an existing ST 2110 channel.
+    let like = all.iter().find(|c| roc_pipelines::st2110_input_number(&c.device).is_some());
+    let ch = roc_config::ChannelConfig {
+        id,
+        name: name.trim().to_string(),
+        encode_preset: like.and_then(|c| c.encode_preset.clone()),
+        record_preset: like.and_then(|c| c.record_preset.clone()),
+        device: input_device(input),
+        connection: None,
+        mode: like.and_then(|c| c.mode.clone()),
+        udp_egress: None,
+        srt_url: None,
+        gpu: None,
+    };
+    orch.add_channel(ch).map_err(|e| format!("{e:#}"))?;
+    ui.ensure_channel(id, name.trim());
+    ui.persist();
+    if let Err(e) = orch.start_capture(id) {
+        tracing::warn!(channel = id, error = %format!("{e:#}"), "new channel: capture not started");
+    }
+    ui.set_encode_wanted(id, true);
+    Ok(id)
+}
+
+/// Rename channel `id` and/or move it to input `input`.
+pub fn update_channel(
+    orch: &Orchestrator,
+    ui: &crate::ui::state::UiState,
+    id: u32,
+    name: Option<String>,
+    input: Option<u32>,
+) -> Result<(), String> {
+    if let Some(n) = input {
+        check_input(n)?;
+    }
+    let old = orch.channel_config(id).map_err(|e| format!("{e:#}"))?;
+    let ch = orch
+        .update_channel(id, name, input.map(input_device))
+        .map_err(|e| format!("{e:#}"))?;
+    // The recording name follows the channel name unless it was changed.
+    if ch.name != old.name && ui.rec_meta(id).name == old.name {
+        ui.set_rec_name(id, ch.name.clone());
+    }
+    Ok(())
+}
+
+pub fn remove_channel(orch: &Orchestrator, ui: &crate::ui::state::UiState, id: u32) -> Result<(), String> {
+    orch.remove_channel(id).map_err(|e| format!("{e:#}"))?;
+    ui.set_encode_wanted(id, false);
+    Ok(())
 }

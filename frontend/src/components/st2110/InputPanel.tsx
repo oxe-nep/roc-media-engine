@@ -11,6 +11,8 @@ import {
   stopHqRecording,
   stopProxyRecording,
   isCaptureOn,
+  removeSt2110Channel,
+  updateSt2110Channel,
   type St2110ChannelInput,
 } from "@/lib/api";
 import { fmtDuration, inputStream, signalOf, useSt2110 } from "./useSt2110";
@@ -155,6 +157,7 @@ export default function InputPanel({ ch, onClose }: { ch: St2110ChannelInput; on
             </>
           ) : null}
         </dl>
+        <ChannelSettings ch={ch} busy={busy} recording={hq || proxy} run={run} onRemoved={onClose} />
         {error ? <div className="s2-err">{error}</div> : null}
       </div>
     </aside>
@@ -200,5 +203,76 @@ function NameField({ id, value }: { id: number; value: string }) {
         placeholder="Recording name"
       />
     </label>
+  );
+}
+
+/** Rename the channel, move it to another input, or remove it. */
+function ChannelSettings(props: {
+  ch: St2110ChannelInput;
+  busy: boolean;
+  recording: boolean;
+  run: (f: () => Promise<unknown>) => Promise<void>;
+  onRemoved: () => void;
+}) {
+  const { ch, busy, recording, run } = props;
+  const { outputs, refresh } = useSt2110();
+  const [name, setName] = useState(ch.name);
+  useEffect(() => setName(ch.name), [ch.name, ch.id]);
+  const inputs = outputs?.inputs ?? [];
+  const others = new Map(
+    (outputs?.channels ?? []).filter((c) => c.id !== ch.id && c.input != null).map((c) => [c.input as number, c.name]),
+  );
+
+  return (
+    <>
+      <h4 className="s2-h">Channel</h4>
+      <div className="s2-grid2">
+        <label className="s2-field">
+          <span>Channel name</span>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            onBlur={() => {
+              if (name.trim() && name.trim() !== ch.name) run(() => updateSt2110Channel(ch.id, { name: name.trim() }).then(refresh));
+              else setName(ch.name);
+            }}
+            onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()}
+          />
+        </label>
+        <label className="s2-field">
+          <span>Input</span>
+          <select
+            value={ch.input ?? ""}
+            disabled={busy || recording}
+            title={recording ? "Stop REC before changing the input" : undefined}
+            onChange={(e) => run(() => updateSt2110Channel(ch.id, { input: Number(e.target.value) }).then(refresh))}
+          >
+            {ch.input == null ? <option value="">{ch.device ?? "—"}</option> : null}
+            {inputs.map((n) => (
+              <option key={n} value={n}>
+                Input {n}
+                {others.has(n) ? ` (also ${others.get(n)})` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <button
+        type="button"
+        className="s2-btn danger"
+        disabled={busy || recording}
+        title={recording ? "Stop REC before removing the channel" : undefined}
+        onClick={() => {
+          if (!window.confirm(`Remove channel ${ch.id} (${ch.name})? Its recordings stay in the library.`)) return;
+          run(async () => {
+            await removeSt2110Channel(ch.id);
+            refresh();
+            props.onRemoved();
+          });
+        }}
+      >
+        <i className="fa-solid fa-trash" aria-hidden /> Remove channel
+      </button>
+    </>
   );
 }

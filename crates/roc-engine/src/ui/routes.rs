@@ -30,6 +30,8 @@ pub fn router() -> Router<AppState> {
     r
         .route("/api/st2110/outputs", get(st2110_outputs))
         .route("/api/st2110/outputs/{device}/source", put(st2110_output_source))
+        .route("/api/st2110/channels", axum::routing::post(st2110_channel_add))
+        .route("/api/st2110/channels/{id}", put(st2110_channel_update).delete(st2110_channel_remove))
         .route("/api/streams", get(list_streams))
         .route("/api/streams/{id}/start", post(start_stream))
         .route("/api/streams/{id}/stop", post(stop_stream))
@@ -1339,7 +1341,7 @@ fn input_rows(orch: &crate::orchestrator::Orchestrator) -> Vec<Value> {
         .map(|ch| {
             let device = orch
                 .channel_config(ch.id)
-                .map(|c| c.device.clone())
+                .map(|c| c.device)
                 .unwrap_or_default();
             let card = if device.trim().is_empty() {
                 None
@@ -1551,6 +1553,46 @@ async fn st2110_outputs(State(st): State<AppState>) -> Json<Value> {
         .await
         .unwrap_or_else(|_| json!({ "outputs": [], "channels": [] }));
     Json(v)
+}
+
+#[derive(Debug, Deserialize)]
+struct ChannelBody {
+    name: Option<String>,
+    /// ST 2110 input number.
+    input: Option<u32>,
+}
+
+async fn st2110_channel_add(State(st): State<AppState>, Json(body): Json<ChannelBody>) -> Result<Json<Value>, UiError> {
+    let name = body.name.filter(|n| !n.trim().is_empty()).ok_or_else(|| UiError::bad("name is required"))?;
+    let input = body.input.ok_or_else(|| UiError::bad("input is required"))?;
+    let (orch, ui) = (st.orch.clone(), st.ui.clone());
+    let id = tokio::task::spawn_blocking(move || crate::ui::st2110::add_channel(&orch, &ui, &name, input))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn st2110_channel_update(
+    State(st): State<AppState>,
+    Path(id): Path<u32>,
+    Json(body): Json<ChannelBody>,
+) -> Result<Json<Value>, UiError> {
+    let (orch, ui) = (st.orch.clone(), st.ui.clone());
+    tokio::task::spawn_blocking(move || crate::ui::st2110::update_channel(&orch, &ui, id, body.name, body.input))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+async fn st2110_channel_remove(State(st): State<AppState>, Path(id): Path<u32>) -> Result<Json<Value>, UiError> {
+    let (orch, ui) = (st.orch.clone(), st.ui.clone());
+    tokio::task::spawn_blocking(move || crate::ui::st2110::remove_channel(&orch, &ui, id))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "removed": id })))
 }
 
 #[derive(Debug, Deserialize)]

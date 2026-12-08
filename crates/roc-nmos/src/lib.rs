@@ -263,6 +263,20 @@ impl NmosNode {
         changed
     }
 
+    /// Device numbers that have a video receiver (the inputs a channel can use).
+    pub fn video_inputs(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self
+            .model
+            .receivers
+            .iter()
+            .filter(|r| r.format == Format::Video)
+            .map(|r| r.device_index)
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// The sender devices (one entry per device, from its video sender).
     pub fn sender_outputs(&self) -> Vec<SenderOutput> {
         let store = self.store.lock();

@@ -34,6 +34,11 @@ pub trait PipelineBackend: Send + Sync {
         preset: &EncodePreset,
     ) -> Result<()>;
 
+    /// Stop and forget a channel (it was removed from the config).
+    fn remove_channel(&self, channel_id: u32) -> Result<()> {
+        anyhow::bail!("channel {channel_id}: removing channels is not supported by this backend")
+    }
+
     fn start_capture(&self, channel_id: u32) -> Result<()>;
     fn stop_capture(&self, channel_id: u32) -> Result<()>;
 

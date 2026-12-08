@@ -1181,6 +1181,7 @@ export interface St2110Output {
 export interface St2110ChannelInput {
   id: number;
   name: string;
+  device?: string;
   /** ST 2110 input number (receiver device), when the channel is on one. */
   input: number | null;
 }
@@ -1188,6 +1189,23 @@ export interface St2110ChannelInput {
 export interface St2110Outputs {
   outputs: St2110Output[];
   channels: St2110ChannelInput[];
+  /** ST 2110 inputs (video receivers) a channel can use. */
+  inputs?: number[];
+}
+
+export async function addSt2110Channel(name: string, input: number): Promise<{ id: number }> {
+  const res = await apiFetch("/api/st2110/channels", { method: "POST", body: JSON.stringify({ name, input }) });
+  return jsonOrThrow(res, "add channel");
+}
+
+export async function updateSt2110Channel(id: number, body: { name?: string; input?: number }): Promise<void> {
+  const res = await apiFetch(`/api/st2110/channels/${id}`, { method: "PUT", body: JSON.stringify(body) });
+  await jsonOrThrow(res, "update channel");
+}
+
+export async function removeSt2110Channel(id: number): Promise<void> {
+  const res = await apiFetch(`/api/st2110/channels/${id}`, { method: "DELETE" });
+  await jsonOrThrow(res, "remove channel");
 }
 
 async function jsonOrThrow<T>(res: Response, what: string): Promise<T> {

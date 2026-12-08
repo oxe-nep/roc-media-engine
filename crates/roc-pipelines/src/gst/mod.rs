@@ -868,6 +868,18 @@ impl PipelineBackend for GstBackend {
         Ok(())
     }
 
+    fn remove_channel(&self, channel_id: u32) -> Result<()> {
+        // Finalizes any REC and tears the graph down first.
+        let _ = self.stop_capture(channel_id);
+        let _gst = self.gst_op.lock();
+        if let Some(mut p) = self.channels.lock().remove(&channel_id) {
+            let _ = p.stop();
+        }
+        self.configs.lock().remove(&channel_id);
+        self.presets.lock().remove(&channel_id);
+        Ok(())
+    }
+
     fn apply_encode_preset(
         &self,
         channel_id: u32,

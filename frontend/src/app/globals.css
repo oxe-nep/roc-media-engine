@@ -4712,3 +4712,7 @@ body:has(.commentator-root) .container {
   .s2-outputs { grid-template-columns: 1fr; }
   .s2-grid2 { grid-template-columns: 1fr; }
 }
+.s2-addform { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.s2-addform input, .s2-addform select { height: 2rem; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--border-radius); background: var(--bg-base); color: var(--text-primary); font: inherit; font-size: 0.875rem; }
+.s2-btn.danger { color: var(--red); border-color: rgba(231,76,60,.4); margin-top: 4px; }
+.s2-btn.danger:hover:not(:disabled) { border-color: var(--red); }

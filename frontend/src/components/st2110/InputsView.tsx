@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useDashboard, useMeterLevels } from "@/hooks/useDashboard";
 import { inputStream, signalOf, snapshotURL, useSt2110 } from "./useSt2110";
 import InputPanel from "./InputPanel";
-import type { St2110ChannelInput } from "@/lib/api";
+import { addSt2110Channel, type St2110ChannelInput } from "@/lib/api";
 
 /** All channels as live tiles (1 fps snapshots); click one for preview and controls. */
 export default function InputsView() {
@@ -27,6 +27,7 @@ export default function InputsView() {
         <span>
           {channels.length} channels · {withSignal} with signal · {recording} recording
         </span>
+        <AddChannel onAdded={(id) => setOpen(id)} />
       </div>
       {channels.length === 0 ? <div className="s2-empty">No channels.</div> : null}
       <div className="s2-tiles">
@@ -99,4 +100,68 @@ function shortFormat(f: string): string {
   const m = f.match(/(\d{3,4})x(\d{3,4})\s*([ip])\s*([\d.]+)/i);
   if (m) return `${m[2]}${m[3].toLowerCase()}${m[4]}`;
   return f.split(" ")[0] ?? "";
+}
+
+/** Add a channel on a free (or any) ST 2110 input. */
+function AddChannel({ onAdded }: { onAdded: (id: number) => void }) {
+  const { outputs, refresh } = useSt2110();
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [input, setInput] = useState<number | "">("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inputs = outputs?.inputs ?? [];
+  const used = new Map((outputs?.channels ?? []).filter((c) => c.input != null).map((c) => [c.input as number, c.name]));
+  const firstFree = inputs.find((n) => !used.has(n));
+
+  const start = () => {
+    setName("");
+    setInput(firstFree ?? inputs[0] ?? "");
+    setError(null);
+    setOpen(true);
+  };
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || input === "") return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { id } = await addSt2110Channel(name.trim(), input);
+      setOpen(false);
+      refresh();
+      onAdded(id);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!open) {
+    return (
+      <button type="button" className="s2-btn" onClick={start} disabled={!inputs.length}>
+        <i className="fa-solid fa-plus" aria-hidden /> Add channel
+      </button>
+    );
+  }
+  return (
+    <form className="s2-addform" onSubmit={submit}>
+      <input autoFocus placeholder="Channel name" value={name} onChange={(e) => setName(e.target.value)} />
+      <select value={input} onChange={(e) => setInput(Number(e.target.value))}>
+        {inputs.map((n) => (
+          <option key={n} value={n}>
+            Input {n}
+            {used.has(n) ? ` (also ${used.get(n)})` : ""}
+          </option>
+        ))}
+      </select>
+      <button type="submit" className="s2-btn primary" disabled={busy || !name.trim()}>
+        Add
+      </button>
+      <button type="button" className="s2-btn" onClick={() => setOpen(false)}>
+        Cancel
+      </button>
+      {error ? <span className="s2-err">{error}</span> : null}
+    </form>
+  );
 }
