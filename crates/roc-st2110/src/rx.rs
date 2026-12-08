@@ -38,7 +38,7 @@ pub struct RxConfig {
     pub eal_args: Vec<String>,
 }
 
-/// Handle to the receive thread.
+/// Handle to the receive path (its control thread).
 #[derive(Clone)]
 pub struct Rx {
     #[cfg_attr(not(feature = "dpdk"), allow(dead_code))]
@@ -118,6 +118,7 @@ mod dpdk {
         fn roc_dpdk_pkt(m: *const c_void, len: *mut u32, nb_segs: *mut u32) -> *const u8;
         fn roc_dpdk_free_bulk(bufs: *mut Mbuf, n: u32);
         fn roc_dpdk_port_stats(port: u16, ipackets: *mut u64, imissed: *mut u64, ierrors: *mut u64, rx_nombuf: *mut u64) -> c_int;
+        fn roc_dpdk_thread_register() -> c_int;
     }
 
     const BURST: usize = 64;
@@ -145,6 +146,10 @@ mod dpdk {
         _join: Option<UdpSocket>,
     }
 
+    // The flow handle is only used by the control thread (create/destroy);
+    // the receive thread just carries it while the stream is polled.
+    unsafe impl Send for Leg {}
+
     struct Active {
         key: StreamKey,
         queue: u16,
@@ -153,15 +158,24 @@ mod dpdk {
         last_publish: Instant,
     }
 
+    /// Control thread → receive thread. Everything that can block (flow rules,
+    /// IGMP joins) happens on the control thread, so starting or stopping one
+    /// stream never stalls the polling of the others (a 4096-entry ring holds
+    /// ~19 ms of 1080p50 video).
+    enum RxCmd {
+        Add(Active),
+        Remove { key: StreamKey, reply: std::sync::mpsc::Sender<Option<Active>> },
+    }
+
     pub fn start(cfg: RxConfig) -> Result<Rx, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let status = Arc::new(Mutex::new(RxStatus::default()));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let st = status.clone();
         std::thread::Builder::new()
-            .name("st2110-rx".into())
-            .spawn(move || run(cfg, rx, st, ready_tx))
-            .map_err(|e| format!("spawn receive thread: {e}"))?;
+            .name("st2110-ctl".into())
+            .spawn(move || control(cfg, rx, st, ready_tx))
+            .map_err(|e| format!("spawn control thread: {e}"))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Rx { tx, status }),
             Ok(Err(e)) => Err(e),
@@ -221,16 +235,91 @@ mod dpdk {
         Ok(ports)
     }
 
-    fn run(
+    /// Control thread: starts the receive thread (which initialises EAL and
+    /// is pinned to `rx_cpu` by it), then handles stream start/stop. It keeps
+    /// the process's normal CPU affinity, registered with EAL as a non-EAL
+    /// thread so it may call the (thread-safe, mlx5) flow API and free mbufs.
+    fn control(
         cfg: RxConfig,
         cmds: Receiver<Cmd>,
         status: Arc<Mutex<RxStatus>>,
         ready: std::sync::mpsc::Sender<Result<(), String>>,
     ) {
+        let igmp_join = cfg.igmp_join;
+        let queues = cfg.queues;
+        let (rx_tx, rx_cmds) = std::sync::mpsc::channel::<RxCmd>();
+        let (init_tx, init_rx) = std::sync::mpsc::channel();
+        let st = status.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("st2110-rx".into())
+            .spawn(move || run(cfg, rx_cmds, st, init_tx))
+        {
+            let _ = ready.send(Err(format!("spawn receive thread: {e}")));
+            return;
+        }
+        let ports = match init_rx.recv() {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                status.lock().error = Some(e.clone());
+                let _ = ready.send(Err(e));
+                return;
+            }
+            Err(_) => {
+                let _ = ready.send(Err("receive thread exited during init".into()));
+                return;
+            }
+        };
+        if unsafe { roc_dpdk_thread_register() } != 0 {
+            tracing::warn!("ST 2110: rte_thread_register failed for the control thread");
+        }
+        let _ = ready.send(Ok(()));
+
+        let mut free_queues: Vec<u16> = (0..queues).rev().collect();
+        let mut active: Vec<StreamKey> = Vec::new();
+        while let Ok(cmd) = cmds.recv() {
+            match cmd {
+                Cmd::Start { spec, depay, status, reply } => {
+                    let key = spec.key();
+                    let r = if active.contains(&key) {
+                        Err(format!("device {} {:?} already receiving", key.0, key.1))
+                    } else {
+                        prepare_stream(&ports, igmp_join, &mut free_queues, spec, depay).and_then(|a| {
+                            rx_tx.send(RxCmd::Add(a)).map_err(|_| "receive thread is gone".to_string())
+                        })
+                    };
+                    if r.is_ok() {
+                        active.push(key);
+                        let mut s = status.lock();
+                        s.running = true;
+                        s.error = None;
+                    }
+                    let _ = reply.send(r);
+                }
+                Cmd::Stop { key, reply } => {
+                    if let Some(i) = active.iter().position(|k| *k == key) {
+                        active.swap_remove(i);
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        if rx_tx.send(RxCmd::Remove { key, reply: tx }).is_ok() {
+                            if let Ok(Some(s)) = rx.recv() {
+                                stop_stream(s, &mut free_queues);
+                            }
+                        }
+                    }
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }
+
+    fn run(
+        cfg: RxConfig,
+        cmds: Receiver<RxCmd>,
+        status: Arc<Mutex<RxStatus>>,
+        ready: std::sync::mpsc::Sender<Result<Vec<u16>, String>>,
+    ) {
         let ports = match init(&cfg) {
             Ok(p) => p,
             Err(e) => {
-                status.lock().error = Some(e.clone());
                 let _ = ready.send(Err(e));
                 return;
             }
@@ -240,9 +329,8 @@ mod dpdk {
             s.ready = true;
             s.ports = cfg.pci.iter().map(|p| PortStatus { pci: p.clone(), ..Default::default() }).collect();
         }
-        let _ = ready.send(Ok(()));
+        let _ = ready.send(Ok(ports.clone()));
 
-        let mut free_queues: Vec<u16> = (0..cfg.queues).rev().collect();
         let mut streams: Vec<Active> = Vec::new();
         let mut bufs: [Mbuf; BURST] = [std::ptr::null_mut(); BURST];
         let mut last_port_stats = Instant::now();
@@ -263,16 +351,10 @@ mod dpdk {
                 }
             };
             match cmd {
-                Some(Cmd::Start { spec, depay, status, reply }) => {
-                    let r = start_stream(&ports, cfg.igmp_join, &mut free_queues, &mut streams, spec, depay, status);
-                    let _ = reply.send(r);
-                }
-                Some(Cmd::Stop { key, reply }) => {
-                    if let Some(i) = streams.iter().position(|s| s.key == key) {
-                        let s = streams.swap_remove(i);
-                        stop_stream(s, &mut free_queues, &mut bufs);
-                    }
-                    let _ = reply.send(());
+                Some(RxCmd::Add(a)) => streams.push(a),
+                Some(RxCmd::Remove { key, reply }) => {
+                    let s = streams.iter().position(|s| s.key == key).map(|i| streams.swap_remove(i));
+                    let _ = reply.send(s);
                 }
                 None => {}
             }
@@ -315,20 +397,17 @@ mod dpdk {
         tracing::warn!("ST 2110 receive thread stopped");
     }
 
-    fn start_stream(
+    /// Queue + flow rules (+ kernel joins) for a stream, on the control thread.
+    fn prepare_stream(
         ports: &[u16],
         igmp_join: bool,
         free_queues: &mut Vec<u16>,
-        streams: &mut Vec<Active>,
         spec: StreamSpec,
         depay: Box<dyn Depacketizer>,
-        status: Arc<Mutex<StreamStatus>>,
-    ) -> Result<(), String> {
+    ) -> Result<Active, String> {
         let key = spec.key();
-        if streams.iter().any(|s| s.key == key) {
-            return Err(format!("device {} {:?} already receiving", key.0, key.1));
-        }
         let queue = free_queues.pop().ok_or("no free RX queue (raise st2110.queues)")?;
+        let t0 = Instant::now();
         let mut legs: Vec<Leg> = Vec::new();
         for (index, l) in spec.legs.iter().enumerate() {
             let Some(l) = l else { continue };
@@ -361,15 +440,10 @@ mod dpdk {
             legs = legs.len(),
             kind = ?key.1,
             format = %spec.describe(),
+            setup_ms = t0.elapsed().as_millis() as u64,
             "ST 2110: receive started"
         );
-        {
-            let mut s = status.lock();
-            s.running = true;
-            s.error = None;
-        }
-        streams.push(Active { key, queue, legs, depay, last_publish: Instant::now() });
-        Ok(())
+        Ok(Active { key, queue, legs, depay, last_publish: Instant::now() })
     }
 
     fn destroy_flow(leg: &Leg) {
@@ -379,11 +453,13 @@ mod dpdk {
         }
     }
 
-    fn stop_stream(mut s: Active, free_queues: &mut Vec<u16>, bufs: &mut [Mbuf; BURST]) {
+    /// On the control thread, after the receive thread let go of the stream.
+    fn stop_stream(mut s: Active, free_queues: &mut Vec<u16>) {
         for leg in &s.legs {
             destroy_flow(leg);
         }
         // Drain what is still queued so the next user of this queue starts clean.
+        let mut bufs: [Mbuf; BURST] = [std::ptr::null_mut(); BURST];
         for leg in &s.legs {
             for _ in 0..1024 {
                 let n = unsafe { roc_dpdk_rx(leg.port, s.queue, bufs.as_mut_ptr(), BURST as u16) };

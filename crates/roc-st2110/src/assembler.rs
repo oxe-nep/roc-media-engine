@@ -46,6 +46,8 @@ pub struct AsmStats {
     pub frames_incomplete: u64,
     /// Whole frames never seen (gaps in the frame timestamps).
     pub frames_missing: u64,
+    /// First frame after a (re)start that began before we joined; dropped.
+    pub frames_joined_partial: u64,
     pub missing_bytes: u64,
     /// Packets the sender sent (merged sequence range) since start.
     pub packets_expected: u64,
@@ -272,6 +274,13 @@ impl Assembler {
 
     fn emit_front(&mut self, emit: &mut impl FnMut(Frame)) {
         let Some(s) = self.slots.pop_front() else { return };
+        if self.last_emitted.is_none() && s.filled < self.payload_bytes {
+            // First frame after start / source change: we joined mid-frame.
+            // Not a loss, and not worth showing (the rest is stale pool data).
+            self.stats.frames_joined_partial += 1;
+            self.last_emitted = Some(s.key);
+            return;
+        }
         if let Some(last) = self.last_emitted {
             let d = s.key.wrapping_sub(last) as i32;
             if d > 0 && (d as f64) < self.frame_ticks * 500.0 {
@@ -446,14 +455,14 @@ mod tests {
     #[test]
     fn loss_on_both_legs_emits_incomplete_frame_in_order() {
         let mut asm = Assembler::new(fmt(false));
-        let mut feed: Vec<(usize, Vec<u8>)> = Vec::new();
-        let a = frame_packets(0, 1000, 4);
+        let mut feed: Vec<(usize, Vec<u8>)> = frame_packets(0, 1000, 4).into_iter().map(|p| (0, p)).collect();
+        let a = frame_packets(4, 4600, 4);
         feed.extend(a.iter().enumerate().filter(|(i, _)| *i != 2).map(|(_, p)| (0, p.clone())));
-        feed.extend(frame_packets(4, 2800, 4).into_iter().map(|p| (0, p)));
-        feed.extend(frame_packets(8, 4600, 4).into_iter().map(|p| (0, p)));
+        feed.extend(frame_packets(8, 8200, 4).into_iter().map(|p| (0, p)));
+        feed.extend(frame_packets(12, 11800, 4).into_iter().map(|p| (0, p)));
         let out = collect(&mut asm, &feed);
         let ts: Vec<_> = out.iter().map(|f| (f.0, f.1)).collect();
-        assert_eq!(ts, vec![(1000, false), (2800, true), (4600, true)]);
+        assert_eq!(ts, vec![(1000, true), (4600, false), (8200, true), (11800, true)]);
         assert_eq!(asm.stats.frames_incomplete, 1);
         assert_eq!(asm.stats.missing_bytes, 20);
     }
@@ -475,6 +484,20 @@ mod tests {
         assert_eq!(asm.packets_expected(), 16);
         assert_eq!(asm.packets_unrecovered(), 4, "the missing frame's packets");
         assert_eq!(asm.stats.frames_incomplete, 0);
+    }
+
+    #[test]
+    fn joined_mid_frame_first_frame_is_dropped() {
+        let mut asm = Assembler::new(fmt(false));
+        let a = frame_packets(0, 1000, 4);
+        let mut feed: Vec<(usize, Vec<u8>)> = a[2..].iter().map(|p| (0, p.clone())).collect();
+        feed.extend(frame_packets(4, 4600, 4).into_iter().map(|p| (0, p)));
+        feed.extend(frame_packets(8, 8200, 4).into_iter().map(|p| (0, p)));
+        let out = collect(&mut asm, &feed);
+        assert_eq!(out.iter().map(|f| f.0).collect::<Vec<_>>(), vec![4600, 8200]);
+        assert_eq!(asm.stats.frames_joined_partial, 1);
+        assert_eq!(asm.stats.frames_incomplete, 0);
+        assert_eq!(asm.stats.frames_missing, 0);
     }
 
     #[test]
@@ -575,6 +598,9 @@ mod tests {
         }
         assert_eq!(asm.stats.resets, 1);
         assert_eq!(asm.stats.packets_dup, 0);
-        assert_eq!(out, 2, "flushed partial frame + the new complete one");
+        // The partial first frame (joined mid-frame) is dropped, not shown.
+        assert_eq!(out, 1, "only the new complete frame");
+        assert_eq!(asm.stats.frames_joined_partial, 1);
+        assert_eq!(asm.stats.frames_incomplete, 0);
     }
 }
