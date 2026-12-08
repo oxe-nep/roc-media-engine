@@ -1147,7 +1147,8 @@ impl ChannelPipeline {
         let _ = self.detach_recording(RecordingRole::Proxy, false);
         let _ = self.detach_recording(RecordingRole::Hq, false);
         if let Some(p) = self.pipeline.take() {
-            let _ = p.set_state(gstreamer::State::Null);
+            // Same device + NVENC are reopened right below (Dec 8 SEGV).
+            super::release_pipeline(p);
         }
         self.proxy_recording = false;
         self.hq_recording = false;
@@ -1314,7 +1315,8 @@ impl ChannelPipeline {
         let _ = self.detach_recording(RecordingRole::Hq, false);
         if let Some(p) = self.pipeline.take() {
             let _ = p.send_event(gstreamer::event::Eos::new());
-            let _ = p.set_state(gstreamer::State::Null);
+            // Callers often restart on the same device straight after stop().
+            super::release_pipeline(p);
         }
         self.status = ChannelStatus::Stopped;
         self.proxy_recording = false;
@@ -2704,7 +2706,8 @@ impl ChannelPipeline {
         let _ = self.detach_recording(RecordingRole::Proxy, false);
         let _ = self.detach_recording(RecordingRole::Hq, false);
         if let Some(p) = self.pipeline.take() {
-            let _ = p.set_state(gstreamer::State::Null);
+            // The caller reopens this device to probe immediately.
+            super::release_pipeline(p);
         }
         self.proxy_recording = false;
         self.hq_recording = false;

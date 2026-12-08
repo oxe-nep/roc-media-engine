@@ -196,13 +196,16 @@ fn tc_adapt_candidate(rt: &mut TcLoopRuntime) -> Option<String> {
     Some(fmt.mode)
 }
 
-/// Fully release a TC pipeline's DeckLink devices before they are reopened.
+/// Fully release a pipeline's DeckLink devices and NVENC/CUDA contexts before
+/// they are reopened.
 ///
 /// Both engine SEGVs (Dec 2 and Dec 3 2026) hit within seconds of a TC
 /// relaunch that set the old graph to NULL and immediately opened the same
-/// DeckLink input/output in a new one. Wait for NULL to complete, drop the
-/// graph, and give the driver a moment before the caller reopens the device.
-fn release_tc_pipeline(p: gstreamer::Pipeline) {
+/// DeckLink input/output in a new one. The Dec 8 SEGV (crash in a
+/// libnvcuvid thread) followed the same pattern on a *capture* format adapt.
+/// Wait for NULL to complete, drop the graph, and give the driver a moment
+/// before the caller reopens the device. Blocks for up to ~3.3 s.
+pub(super) fn release_pipeline(p: gstreamer::Pipeline) {
     use gstreamer::prelude::*;
     let _ = p.set_state(gstreamer::State::Null);
     let _ = p.state(gstreamer::ClockTime::from_seconds(3));
@@ -232,7 +235,7 @@ fn relaunch_tc_for_mode(rt: &mut TcLoopRuntime, channel_id: u32, new_mode: &str)
         flag.store(true, Ordering::SeqCst);
     }
     if let Some(p) = rt.pipeline.take() {
-        release_tc_pipeline(p);
+        release_pipeline(p);
     }
 
     rt.launch_opts.input_mode = new_mode.to_string();
@@ -1722,7 +1725,7 @@ impl PipelineBackend for GstBackend {
                     flag.store(true, Ordering::SeqCst);
                 }
                 if let Some(p) = old.pipeline.take() {
-                    release_tc_pipeline(p);
+                    release_pipeline(p);
                 }
             }
         }
