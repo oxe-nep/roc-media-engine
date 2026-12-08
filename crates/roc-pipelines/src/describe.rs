@@ -104,11 +104,16 @@ fn st2110_src(n: u32, mode: &str) -> String {
 }
 
 /// 8-channel 48 kHz audio for a capture graph: DeckLink embedded audio, or
-/// silence for ST 2110 inputs (2110-30 receive is not implemented yet).
+/// the ST 2110-30 receiver of the same device (silence while none is routed).
+/// 10 ms periods / 40 ms latency keep the audio close to the video, which
+/// reaches the graph about one frame after the wire.
 fn capture_audio_src(device: &str) -> String {
-    if crate::is_st2110_device(device) {
-        return "audiotestsrc name=st2110_audio is-live=true wave=silence samplesperbuffer=960 !                 audio/x-raw,format=S32LE,channels=8,rate=48000,layout=interleaved,channel-mask=(bitmask)0x0"
-            .to_string();
+    if let Some(n) = crate::st2110_input_number(device) {
+        return format!(
+            "interaudiosrc name=st2110_audio channel={chan} period-time=10000000 latency-time=40000000 buffer-time=500000000 ! {caps}",
+            chan = crate::st2110_audio_channel(n),
+            caps = crate::ST2110_AUDIO_CAPS,
+        );
     }
     format!("decklinkaudiosrc device-number={} channels=8", decklink_device_number(device))
 }
@@ -1052,7 +1057,7 @@ mod tests {
         assert!(!launch.contains("decklink"), "{launch}");
         assert!(launch.contains("intervideosrc name=dlsrc channel=st2110-rx3"));
         assert!(launch.contains("width=1920,height=1080,framerate=25/1"));
-        assert!(launch.contains("audiotestsrc name=st2110_audio"));
+        assert!(launch.contains("interaudiosrc name=st2110_audio channel=st2110-rx3-audio"));
         assert!(launch.contains("tee name=a"));
     }
 

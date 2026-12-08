@@ -1,9 +1,11 @@
-//! Frames → GStreamer. One small pipeline per receiver:
+//! Receive path → GStreamer. One small pipeline per receiver:
 //!
-//! `appsrc (UYVP/UYVY) → tee → intervideosink channel=st2110-rx{N}`
-//!                           `└→ 1 fps JPEG snapshot (optional)`
+//! video: `appsrc (UYVP/UYVY) → tee → intervideosink channel=st2110-rx{N}`
+//!                                  `└→ 1 fps JPEG snapshot (optional)`
+//! audio: `appsrc (S32LE 8 ch) → interaudiosink channel=st2110-rx{N}-audio`
 //!
-//! Channel pipelines pick the video up with `intervideosrc channel=st2110-rx{N}`.
+//! Channel pipelines (`device: ST 2110 (N)`) read them with `intervideosrc` /
+//! `interaudiosrc`.
 
 use std::path::Path;
 
@@ -14,10 +16,30 @@ use gstreamer_app::AppSrc;
 
 use crate::assembler::Frame;
 use crate::format::VideoFormat;
-use crate::rx::FrameSink;
+use crate::stream::{AudioSink, FrameSink};
 
 pub fn inter_channel(device: u32) -> String {
-    format!("st2110-rx{device}")
+    roc_pipelines::st2110_inter_channel(device)
+}
+
+fn watch_bus(pipeline: &gst::Pipeline, device: u32, what: &'static str) -> Result<()> {
+    let bus = pipeline.bus().ok_or_else(|| anyhow!("pipeline has no bus"))?;
+    bus.set_sync_handler(move |_, msg| {
+        match msg.view() {
+            gst::MessageView::Error(e) => tracing::error!(
+                device,
+                what,
+                src = ?e.src().map(|s| s.path_string()),
+                error = %e.error(),
+                debug = ?e.debug(),
+                "ST 2110 sink pipeline error"
+            ),
+            gst::MessageView::Warning(w) => tracing::warn!(device, what, error = %w.error(), "ST 2110 sink pipeline warning"),
+            _ => {}
+        }
+        gst::BusSyncReply::Drop
+    });
+    Ok(())
 }
 
 pub struct GstSink {
@@ -83,21 +105,7 @@ impl GstSink {
             .downcast::<AppSrc>()
             .map_err(|_| anyhow!("src is not an appsrc"))?;
 
-        let bus = pipeline.bus().ok_or_else(|| anyhow!("pipeline has no bus"))?;
-        bus.set_sync_handler(move |_, msg| {
-            match msg.view() {
-                gst::MessageView::Error(e) => tracing::error!(
-                    device,
-                    src = ?e.src().map(|s| s.path_string()),
-                    error = %e.error(),
-                    debug = ?e.debug(),
-                    "ST 2110 sink pipeline error"
-                ),
-                gst::MessageView::Warning(w) => tracing::warn!(device, error = %w.error(), "ST 2110 sink pipeline warning"),
-                _ => {}
-            }
-            gst::BusSyncReply::Drop
-        });
+        watch_bus(&pipeline, device, "video")?;
 
         pipeline.set_state(gst::State::Playing).context("st2110 sink → PLAYING")?;
         tracing::info!(device, channel = %inter_channel(device), caps = %caps_string(fmt), "ST 2110: GStreamer sink running");
@@ -118,6 +126,55 @@ impl FrameSink for GstSink {
 }
 
 impl Drop for GstSink {
+    fn drop(&mut self) {
+        let _ = self.appsrc.end_of_stream();
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+pub struct GstAudioSink {
+    pipeline: gst::Pipeline,
+    appsrc: AppSrc,
+    device: u32,
+    push_errors: u64,
+}
+
+impl GstAudioSink {
+    pub fn new(device: u32) -> Result<Self> {
+        gst::init().context("gstreamer::init")?;
+        let desc = format!(
+            "appsrc name=src is-live=true format=time do-timestamp=true block=false max-buffers=40 leaky-type=downstream caps=\"{caps}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 leaky=downstream ! interaudiosink channel={chan} sync=false",
+            caps = roc_pipelines::ST2110_AUDIO_CAPS,
+            chan = roc_pipelines::st2110_audio_channel(device),
+        );
+        let pipeline = gst::parse::launch(&desc)
+            .with_context(|| format!("parse st2110 audio sink pipeline: {desc}"))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("st2110 audio sink is not a pipeline"))?;
+        let appsrc = pipeline
+            .by_name("src")
+            .ok_or_else(|| anyhow!("appsrc missing"))?
+            .downcast::<AppSrc>()
+            .map_err(|_| anyhow!("src is not an appsrc"))?;
+        watch_bus(&pipeline, device, "audio")?;
+        pipeline.set_state(gst::State::Playing).context("st2110 audio sink → PLAYING")?;
+        tracing::info!(device, channel = %roc_pipelines::st2110_audio_channel(device), "ST 2110: GStreamer audio sink running");
+        Ok(GstAudioSink { pipeline, appsrc, device, push_errors: 0 })
+    }
+}
+
+impl AudioSink for GstAudioSink {
+    fn chunk(&mut self, samples: Vec<u8>) {
+        if let Err(e) = self.appsrc.push_buffer(gst::Buffer::from_mut_slice(samples)) {
+            self.push_errors += 1;
+            if self.push_errors == 1 || self.push_errors % 1000 == 0 {
+                tracing::warn!(device = self.device, error = ?e, count = self.push_errors, "ST 2110: audio appsrc push failed");
+            }
+        }
+    }
+}
+
+impl Drop for GstAudioSink {
     fn drop(&mut self) {
         let _ = self.appsrc.end_of_stream();
         let _ = self.pipeline.set_state(gst::State::Null);

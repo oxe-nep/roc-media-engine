@@ -91,6 +91,17 @@ pub fn st2110_inter_channel(n: u32) -> String {
     format!("st2110-rx{n}")
 }
 
+/// `interaudiosink`/`interaudiosrc` channel name for receiver `n`'s audio.
+pub fn st2110_audio_channel(n: u32) -> String {
+    format!("st2110-rx{n}-audio")
+}
+
+/// Audio handed from the receive path to the capture graph: the first 8
+/// channels of the 2110-30 stream as S32LE 48 kHz (both sides use exactly
+/// these caps, so `interaudiosrc` never renegotiates).
+pub const ST2110_AUDIO_CAPS: &str =
+    "audio/x-raw,format=S32LE,channels=8,rate=48000,layout=interleaved,channel-mask=(bitmask)0x0";
+
 /// Geometry + rate for a capture mode name: (width, height, rate_num, rate_den,
 /// interlaced). Rate is frames per second (1080i50 → 25/1).
 pub fn mode_geometry(mode: &str) -> Option<(u32, u32, u32, u32, bool)> {

@@ -1,54 +1,14 @@
 //! Receive thread. With the `dpdk` feature it owns EAL and both ports: one
 //! queue per stream on each port, one flow rule per leg steering that leg's
-//! group/source/port into the queue, and a busy-poll loop feeding the
-//! assemblers. Without the feature, starting it returns an error.
+//! group/source/port into the queue, and a busy-poll loop feeding each
+//! stream's depacketizer. Without the feature, starting it returns an error.
 
-use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Instant;
 
 use parking_lot::Mutex;
 use serde::Serialize;
 
-use crate::assembler::{AsmStats, Frame, LEGS};
-use crate::format::VideoFormat;
-
-/// Where frames go (GStreamer bridge, or nothing).
-pub trait FrameSink: Send {
-    fn frame(&mut self, frame: Frame);
-}
-
-pub struct NullSink;
-
-impl FrameSink for NullSink {
-    fn frame(&mut self, _frame: Frame) {}
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct LegSpec {
-    pub group: Ipv4Addr,
-    pub source: Option<Ipv4Addr>,
-    pub port: u16,
-    pub interface_ip: Ipv4Addr,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct StreamSpec {
-    /// Device number (receiver `DeckLink IP 100G (N)`).
-    pub device: u32,
-    pub receiver_id: String,
-    /// Index = leg (0 red, 1 blue); `None` = leg not routed.
-    pub legs: [Option<LegSpec>; LEGS],
-    pub format: VideoFormat,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct StreamStatus {
-    pub running: bool,
-    pub error: Option<String>,
-    pub frames_per_sec: f64,
-    pub stats: AsmStats,
-}
+use crate::stream::{Depacketizer, StreamKey, StreamSpec, StreamStatus};
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PortStatus {
@@ -90,12 +50,12 @@ pub struct Rx {
 enum Cmd {
     Start {
         spec: StreamSpec,
-        sink: Box<dyn FrameSink>,
+        depay: Box<dyn Depacketizer>,
         status: Arc<Mutex<StreamStatus>>,
         reply: std::sync::mpsc::Sender<Result<(), String>>,
     },
     Stop {
-        device: u32,
+        key: StreamKey,
         reply: std::sync::mpsc::Sender<()>,
     },
 }
@@ -105,73 +65,27 @@ impl Rx {
     pub fn start_stream(
         &self,
         spec: StreamSpec,
-        sink: Box<dyn FrameSink>,
+        depay: Box<dyn Depacketizer>,
         status: Arc<Mutex<StreamStatus>>,
     ) -> Result<(), String> {
         let (reply, rx) = std::sync::mpsc::channel();
         self.tx
-            .send(Cmd::Start { spec, sink, status, reply })
+            .send(Cmd::Start { spec, depay, status, reply })
             .map_err(|_| "receive thread is gone".to_string())?;
         rx.recv().map_err(|_| "receive thread is gone".to_string())?
     }
 
-    pub fn stop_stream(&self, device: u32) {
+    pub fn stop_stream(&self, key: StreamKey) {
         let (reply, rx) = std::sync::mpsc::channel();
-        if self.tx.send(Cmd::Stop { device, reply }).is_ok() {
+        if self.tx.send(Cmd::Stop { key, reply }).is_ok() {
             let _ = rx.recv();
         }
     }
 }
 
-/// Fraction of a second between status publications.
+/// Interval between status publications.
 #[cfg_attr(not(feature = "dpdk"), allow(dead_code))]
 const PUBLISH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
-
-#[cfg_attr(not(feature = "dpdk"), allow(dead_code))]
-fn publish(
-    device: u32,
-    fmt: &VideoFormat,
-    status: &Mutex<StreamStatus>,
-    stats: &AsmStats,
-    last: &mut (Instant, u64),
-) {
-    let now = Instant::now();
-    let dt = now.duration_since(last.0).as_secs_f64();
-    let receiving = stats.frames > last.1;
-    {
-        let mut s = status.lock();
-        if dt > 0.0 {
-            s.frames_per_sec = (stats.frames - last.1) as f64 / dt;
-        }
-        s.stats = stats.clone();
-    }
-    *last = (now, stats.frames);
-    publish_input(device, fmt, receiving);
-}
-
-/// Report format + liveness to the capture side (channel `device: ST 2110 (N)`).
-pub(crate) fn publish_input(device: u32, fmt: &VideoFormat, receiving: bool) {
-    let mode = roc_pipelines::mode_from_geometry(
-        fmt.width as i32,
-        fmt.height as i32,
-        fmt.rate_num as i32,
-        fmt.rate_den as i32,
-        fmt.interlaced,
-    );
-    roc_pipelines::publish_st2110_input(
-        device,
-        Some(roc_pipelines::St2110Input {
-            mode,
-            gst_format: fmt.gst_format(),
-            width: fmt.width,
-            height: fmt.height,
-            rate_num: fmt.rate_num,
-            rate_den: fmt.rate_den,
-            receiving,
-            updated: Instant::now(),
-        }),
-    );
-}
 
 #[cfg(not(feature = "dpdk"))]
 pub fn start(_cfg: RxConfig) -> Result<Rx, String> {
@@ -186,11 +100,11 @@ mod dpdk {
     use std::ffi::{c_char, c_int, c_void, CStr, CString};
     use std::net::UdpSocket;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::assembler::Assembler;
     use crate::rtp::udp_payload;
+    use crate::stream::LegSpec;
 
     type Mbuf = *mut c_void;
 
@@ -232,13 +146,11 @@ mod dpdk {
     }
 
     struct Active {
-        device: u32,
+        key: StreamKey,
         queue: u16,
         legs: Vec<Leg>,
-        asm: Assembler,
-        sink: Box<dyn FrameSink>,
-        status: Arc<Mutex<StreamStatus>>,
-        last: (Instant, u64),
+        depay: Box<dyn Depacketizer>,
+        last_publish: Instant,
     }
 
     pub fn start(cfg: RxConfig) -> Result<Rx, String> {
@@ -351,12 +263,12 @@ mod dpdk {
                 }
             };
             match cmd {
-                Some(Cmd::Start { spec, sink, status, reply }) => {
-                    let r = start_stream(&ports, cfg.igmp_join, &mut free_queues, &mut streams, spec, sink, status);
+                Some(Cmd::Start { spec, depay, status, reply }) => {
+                    let r = start_stream(&ports, cfg.igmp_join, &mut free_queues, &mut streams, spec, depay, status);
                     let _ = reply.send(r);
                 }
-                Some(Cmd::Stop { device, reply }) => {
-                    if let Some(i) = streams.iter().position(|s| s.device == device) {
+                Some(Cmd::Stop { key, reply }) => {
+                    if let Some(i) = streams.iter().position(|s| s.key == key) {
                         let s = streams.swap_remove(i);
                         stop_stream(s, &mut free_queues, &mut bufs);
                     }
@@ -372,20 +284,20 @@ mod dpdk {
                     if n == 0 {
                         continue;
                     }
-                    let sink = &mut s.sink;
                     for &m in &bufs[..n] {
                         let (mut len, mut segs) = (0u32, 0u32);
                         let p = unsafe { roc_dpdk_pkt(m, &mut len, &mut segs) };
                         let frame = unsafe { std::slice::from_raw_parts(p, len as usize) };
                         match udp_payload(frame) {
-                            Some(rtp) if segs == 1 => s.asm.push(leg, rtp, &mut |f| sink.frame(f)),
-                            _ => s.asm.stats.packets_bad += 1,
+                            Some(rtp) if segs == 1 => s.depay.push(leg, rtp),
+                            _ => s.depay.bad_packet(),
                         }
                     }
                     unsafe { roc_dpdk_free_bulk(bufs.as_mut_ptr(), n as u32) };
                 }
-                if s.last.0.elapsed() >= PUBLISH_EVERY {
-                    publish(s.device, s.asm.format(), &s.status, &s.asm.stats, &mut s.last);
+                if s.last_publish.elapsed() >= PUBLISH_EVERY {
+                    s.last_publish = Instant::now();
+                    s.depay.publish();
                 }
             }
 
@@ -409,18 +321,19 @@ mod dpdk {
         free_queues: &mut Vec<u16>,
         streams: &mut Vec<Active>,
         spec: StreamSpec,
-        sink: Box<dyn FrameSink>,
+        depay: Box<dyn Depacketizer>,
         status: Arc<Mutex<StreamStatus>>,
     ) -> Result<(), String> {
-        if streams.iter().any(|s| s.device == spec.device) {
-            return Err(format!("device {} already receiving", spec.device));
+        let key = spec.key();
+        if streams.iter().any(|s| s.key == key) {
+            return Err(format!("device {} {:?} already receiving", key.0, key.1));
         }
         let queue = free_queues.pop().ok_or("no free RX queue (raise st2110.queues)")?;
         let mut legs: Vec<Leg> = Vec::new();
         for (index, l) in spec.legs.iter().enumerate() {
             let Some(l) = l else { continue };
             let Some(&port) = ports.get(index) else {
-                tracing::warn!(device = spec.device, leg = index, "ST 2110: no port for leg; ignored");
+                tracing::warn!(device = key.0, leg = index, "ST 2110: no port for leg; ignored");
                 continue;
             };
             let mut err = ErrBuf::new();
@@ -443,27 +356,19 @@ mod dpdk {
             return Err("no routed legs".into());
         }
         tracing::info!(
-            device = spec.device,
+            device = key.0,
             queue,
             legs = legs.len(),
-            format = %spec.format.describe(),
-            "ST 2110: video receive started"
+            kind = ?key.1,
+            format = %spec.describe(),
+            "ST 2110: receive started"
         );
         {
             let mut s = status.lock();
             s.running = true;
             s.error = None;
         }
-        publish_input(spec.device, &spec.format, false);
-        streams.push(Active {
-            device: spec.device,
-            queue,
-            legs,
-            asm: Assembler::new(spec.format),
-            sink,
-            status,
-            last: (Instant::now(), 0),
-        });
+        streams.push(Active { key, queue, legs, depay, last_publish: Instant::now() });
         Ok(())
     }
 
@@ -474,7 +379,7 @@ mod dpdk {
         }
     }
 
-    fn stop_stream(s: Active, free_queues: &mut Vec<u16>, bufs: &mut [Mbuf; BURST]) {
+    fn stop_stream(mut s: Active, free_queues: &mut Vec<u16>, bufs: &mut [Mbuf; BURST]) {
         for leg in &s.legs {
             destroy_flow(leg);
         }
@@ -488,14 +393,8 @@ mod dpdk {
                 unsafe { roc_dpdk_free_bulk(bufs.as_mut_ptr(), n as u32) };
             }
         }
-        {
-            let mut st = s.status.lock();
-            st.running = false;
-            st.frames_per_sec = 0.0;
-            st.stats = s.asm.stats.clone();
-        }
-        roc_pipelines::publish_st2110_input(s.device, None);
-        tracing::info!(device = s.device, frames = s.asm.stats.frames, "ST 2110: video receive stopped");
+        s.depay.stopped();
+        tracing::info!(device = s.key.0, kind = ?s.key.1, "ST 2110: receive stopped");
         free_queues.push(s.queue);
     }
 

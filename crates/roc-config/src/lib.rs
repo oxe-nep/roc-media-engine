@@ -50,7 +50,7 @@ pub struct St2110Config {
     /// Hugepage memory to reserve on the NIC's NUMA node, MB.
     #[serde(default = "default_st2110_socket_mem")]
     pub socket_mem_mb: u32,
-    /// RX queues per port = max concurrent streams.
+    /// RX queues per port = max concurrent streams (video and audio each take one).
     #[serde(default = "default_st2110_queues")]
     pub queues: u16,
     /// Also join the groups on the kernel netdev (registers the multicast MAC;
@@ -69,7 +69,7 @@ fn default_st2110_socket_mem() -> u32 {
     2048
 }
 fn default_st2110_queues() -> u16 {
-    8
+    16
 }
 fn default_true() -> bool {
     true
