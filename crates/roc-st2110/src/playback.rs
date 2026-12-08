@@ -200,6 +200,9 @@ fn stereo_to_8ch(stereo: &[u8]) -> Vec<u8> {
 /// A pipeline playing one file.
 struct Playing {
     pipeline: gst::Pipeline,
+    /// The picture ended: the item is done (a file without sound never
+    /// brings the pipeline to EOS, its audio branch stays unlinked).
+    video_eos: Arc<AtomicBool>,
     /// Set before tearing down, so sinks blocked on back-pressure let go.
     flushing: Arc<AtomicBool>,
 }
@@ -227,10 +230,13 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
         .and_then(|e| e.downcast::<AppSink>().ok())
         .ok_or_else(|| anyhow!("no audio sink"))?;
     let need = fmt.frame_bytes();
+    let video_eos = Arc::new(AtomicBool::new(false));
     {
         let (q, fl) = (queue.clone(), flushing.clone());
+        let eos = video_eos.clone();
         vsink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
+                .eos(move |_| eos.store(true, Ordering::Relaxed))
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let Some(buf) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
@@ -286,7 +292,7 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
     pipeline
         .set_state(gst::State::Playing)
         .map_err(|e| anyhow!("{}: won't start: {e}", item.name))?;
-    Ok(Playing { pipeline, flushing })
+    Ok(Playing { pipeline, video_eos, flushing })
 }
 
 fn control(
@@ -397,7 +403,7 @@ fn control(
         }
 
         // End of file / errors.
-        let mut ended = false;
+        let mut ended = playing.as_ref().is_some_and(|p| p.video_eos.load(Ordering::Relaxed));
         if let Some(p) = playing.as_ref() {
             if let Some(bus) = p.pipeline.bus() {
                 while let Some(msg) = bus.pop() {
