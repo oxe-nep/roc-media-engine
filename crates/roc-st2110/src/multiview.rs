@@ -20,7 +20,7 @@ use crate::format::VideoFormat;
 use crate::tx::{FrameQueue, FrameRef};
 
 /// Scaler threads per multiviewer.
-const SCALERS: usize = 4;
+const SCALERS: usize = 8;
 
 pub const COLS: usize = 4;
 pub const ROWS: usize = 4;
@@ -230,8 +230,9 @@ impl Picture {
     }
 }
 
-/// Shrink a source frame into `tile` (any 4:2:2 size → tile size): one
-/// source row per tile row, four source pgroups averaged per tile pgroup.
+/// Shrink a source frame into `tile` (any 4:2:2 size → tile size). Each
+/// output pixel averages two source rows × two pgroups (8 luma samples), so
+/// fine detail doesn't alias into noise.
 fn scale_into(tile: &mut Picture, fmt: &VideoFormat, src: &[u8]) {
     let (pg_bytes, _) = fmt.pgroup();
     let src_pg = fmt.width as usize / 2;
@@ -239,23 +240,40 @@ fn scale_into(tile: &mut Picture, fmt: &VideoFormat, src: &[u8]) {
     let (tw, th) = (tile.w_pg, tile.h);
     let tstride = tile.stride();
     let rows = fmt.height as usize;
-    // Two source pgroups per tile pgroup: one for each output pixel.
-    let cols: Vec<[usize; 2]> = (0..tw)
-        .map(|tx| std::array::from_fn(|k| ((tx * 2 + k) * src_pg / (tw * 2)).min(src_pg - 1) * pg_bytes))
+    // Per output pixel (2 per tile pgroup): source pgroups at 1/4 and 3/4 of its span.
+    let out_px = tw * 2;
+    let cols: Vec<[usize; 4]> = (0..tw)
+        .map(|tx| {
+            std::array::from_fn(|k| {
+                let px = tx * 2 + k / 2;
+                ((4 * px + 1 + 2 * (k % 2)) * src_pg / (4 * out_px)).min(src_pg - 1) * pg_bytes
+            })
+        })
         .collect();
     for ty in 0..th {
-        // Middle of the band of source rows this tile row covers.
-        let sy = ((2 * ty + 1) * rows / (2 * th)).min(rows - 1);
-        let line = &src[sy * stride..sy * stride + src_pg * pg_bytes];
+        let sy0 = ((4 * ty + 1) * rows / (4 * th)).min(rows - 1);
+        let sy1 = ((4 * ty + 3) * rows / (4 * th)).min(rows - 1);
+        let l0 = &src[sy0 * stride..sy0 * stride + src_pg * pg_bytes];
+        let l1 = &src[sy1 * stride..sy1 * stride + src_pg * pg_bytes];
         let out = &mut tile.data[ty * tstride..(ty + 1) * tstride];
         for (tx, c) in cols.iter().enumerate() {
-            let a = read_pg(&line[c[0]..], fmt.depth);
-            let d = read_pg(&line[c[1]..], fmt.depth);
-            let y0 = (a[1] + a[3] + 1) / 2;
-            let y1 = (d[1] + d[3] + 1) / 2;
-            let cb = (a[0] + d[0] + 1) / 2;
-            let cr = (a[2] + d[2] + 1) / 2;
-            write_pg(&mut out[tx * 5..tx * 5 + 5], cb, y0, cr, y1);
+            let mut y = [0u32; 2];
+            let (mut cb, mut cr) = (0u32, 0u32);
+            for (k, &off) in c.iter().enumerate() {
+                for line in [l0, l1] {
+                    let p = read_pg(&line[off..], fmt.depth);
+                    y[k / 2] += p[1] as u32 + p[3] as u32;
+                    cb += p[0] as u32;
+                    cr += p[2] as u32;
+                }
+            }
+            write_pg(
+                &mut out[tx * 5..tx * 5 + 5],
+                ((cb + 4) / 8) as u16,
+                ((y[0] + 4) / 8) as u16,
+                ((cr + 4) / 8) as u16,
+                ((y[1] + 4) / 8) as u16,
+            );
         }
     }
 }
@@ -468,8 +486,10 @@ fn meter_rows(peak: f32, h: usize) -> usize {
 
 /// Audio meters shown per tile, and their width in pgroups (bar 4 + gap 2).
 pub const METERS: usize = 8;
-const METER_PG: usize = 6;
-const BAR_PG: usize = 4;
+const METER_PG: usize = 4;
+const BAR_PG: usize = 2;
+/// Rows under the meters for the channel numbers.
+const METER_LABEL_H: usize = 18;
 
 /// Cell layout: picture (16:9) top-left, UMD under it, meters to the right.
 struct Layout {
@@ -486,9 +506,10 @@ impl Layout {
     fn new(fmt: &VideoFormat) -> Layout {
         let tile_w_pg = fmt.width as usize / 2 / COLS;
         let tile_h = fmt.height as usize / ROWS;
-        let pic_w_pg = tile_w_pg - METERS * METER_PG - 6;
-        let pic_h = (pic_w_pg * 2 * 9 / 16).min(tile_h - 50);
-        Layout { tile_w_pg, tile_h, pic_x: 2, pic_y: 6, pic_w_pg, pic_h, meter_x: 2 + pic_w_pg + 2 }
+        // Picture as large as the UMD (≥ 30 rows) and the meters allow.
+        let pic_w_pg = (tile_w_pg - METERS * METER_PG - 6).min((tile_h - 4 - 34) * 16 / 9 / 2);
+        let pic_h = pic_w_pg * 2 * 9 / 16;
+        Layout { tile_w_pg, tile_h, pic_x: 2, pic_y: 4, pic_w_pg, pic_h, meter_x: 2 + pic_w_pg + 3 }
     }
 }
 
@@ -498,7 +519,7 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
     let l = Layout::new(&fmt);
     let (tw, th) = (l.tile_w_pg, l.tile_h);
     let frame_bytes = fmt.frame_bytes();
-    let mh = th - 12; // meter height
+    let mh = th - 8 - METER_LABEL_H; // meter height
     let mut fonts = Fonts::load();
     while !stop.load(Ordering::Relaxed) {
         // Keep one frame ready: compose only when the transmit side has taken it.
@@ -536,11 +557,11 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
             }
             let tally = tallies.get(&device).cloned().unwrap_or_default();
             // UMD under the picture: channel name, format, REC.
-            let umd_y = py + l.pic_h + 6;
-            let umd_h = th - l.pic_h - l.pic_y - 10;
+            let umd_y = py + l.pic_h + 4;
+            let umd_h = th - l.pic_h - l.pic_y - 8;
             canvas.fill(px, umd_y, l.pic_w_pg, umd_h, PANEL);
             let label = tally.name.clone().unwrap_or_else(|| format!("RX {device}"));
-            let name = fonts.mask(&label, 28.0, true);
+            let name = fonts.mask(&label, 26.0, true);
             canvas.draw_mask(px * 2 + 10, umd_y + umd_h.saturating_sub(name.h) / 2, name, WHITE);
             let mut right = (px + l.pic_w_pg) * 2 - 8;
             if tally.recording {
@@ -556,10 +577,10 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
                 let f = fonts.mask(&format, 22.0, false);
                 canvas.draw_mask(right.saturating_sub(f.w), umd_y + umd_h.saturating_sub(f.h) / 2, f, Color(700, 512, 512));
             }
-            // 16 meters to the right of the picture.
+            // Meters to the right of the picture, channel number under each.
             for ch in 0..METERS {
                 let mx = x0 + l.meter_x + ch * METER_PG;
-                let my = y0 + 6;
+                let my = y0 + 4;
                 let active = ch < channels;
                 canvas.fill(mx, my, BAR_PG, mh, if active { Color(90, 512, 512) } else { Color(72, 512, 512) });
                 let n = meter_rows(shown[i][ch], mh);
@@ -570,6 +591,9 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
                 }
                 // -18 dBFS reference tick.
                 canvas.fill(mx, my + mh - 1 - (mh * 42 / 60), BAR_PG, 1, WHITE);
+                let num = fonts.mask(&(ch + 1).to_string(), 13.0, false);
+                let cx = mx * 2 + BAR_PG; // bar centre in pixels
+                canvas.draw_mask(cx.saturating_sub(num.w / 2), my + mh + 3, num, Color(640, 512, 512));
             }
         }
         queue.push(Arc::new(canvas.data[..frame_bytes].to_vec()));

@@ -1324,7 +1324,19 @@ impl ChannelPipeline {
         let _ = self.detach_recording(RecordingRole::Hq, false);
         self.st2110_feeds_down();
         if let Some(p) = self.pipeline.take() {
-            let _ = p.send_event(gstreamer::event::Eos::new());
+            if crate::st2110_input_number(&self.device).is_some() {
+                // ST 2110 graph: its appsrcs no longer get data and sit in
+                // `create` holding the base-src live lock, so a pipeline EOS
+                // event would block forever (and with it the global lock).
+                // End them through the appsrc API instead.
+                for el in p.iterate_sources().into_iter().flatten() {
+                    if let Ok(src) = el.downcast::<gstreamer_app::AppSrc>() {
+                        let _ = src.end_of_stream();
+                    }
+                }
+            } else {
+                let _ = p.send_event(gstreamer::event::Eos::new());
+            }
             // Callers often restart on the same device straight after stop().
             super::release_pipeline(p);
         }
@@ -2927,6 +2939,20 @@ impl ChannelPipeline {
             use gstreamer::MessageView;
             match msg.view() {
                 MessageView::Error(err) => {
+                    // A record branch that was just detached can still post
+                    // its streaming thread's error (e.g. not-linked); it is no
+                    // longer part of the live graph, so it must not fail it.
+                    if let Some(src) = msg.src() {
+                        if !src.has_as_ancestor(p) {
+                            tracing::warn!(
+                                channel = self.id,
+                                element = %src.name(),
+                                error = %err.error(),
+                                "error from a detached element (ignored)"
+                            );
+                            continue;
+                        }
+                    }
                     self.status = ChannelStatus::Error;
                     self.last_error = Some(format!(
                         "{} ({})",
