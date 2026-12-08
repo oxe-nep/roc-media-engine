@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import SystemStatus from "@/components/SystemStatus";
+import LibraryModal from "@/components/LibraryModal";
 import St2110Panel from "@/components/St2110Panel";
 import { St2110Provider, useSt2110 } from "./useSt2110";
 import InputsView from "./InputsView";
@@ -34,6 +35,13 @@ export default function St2110Home() {
 function Shell() {
   const [tab, setTab] = useState<Tab>("inputs");
   const { error } = useSt2110();
+  const [library, setLibrary] = useState(false);
+
+  useEffect(() => {
+    const open = () => setLibrary(true);
+    window.addEventListener("roc-open-library", open);
+    return () => window.removeEventListener("roc-open-library", open);
+  }, []);
 
   useEffect(() => {
     setTab(tabFromHash());
@@ -59,6 +67,9 @@ function Shell() {
                 <i className={`fa-solid ${t.icon}`} aria-hidden /> {t.label}
               </button>
             ))}
+            <button type="button" className="s2-tab" onClick={() => setLibrary(true)}>
+              <i className="fa-solid fa-folder-open" aria-hidden /> Recordings
+            </button>
           </nav>
         </div>
         <div className="header-actions">
@@ -74,6 +85,13 @@ function Shell() {
           <St2110Panel open />
         </div>
       ) : null}
+      <LibraryModal
+        open={library}
+        onClose={() => {
+          setLibrary(false);
+          window.dispatchEvent(new Event("roc-library-changed"));
+        }}
+      />
     </>
   );
 }

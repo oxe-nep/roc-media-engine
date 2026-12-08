@@ -116,6 +116,9 @@ export default function InputPanel({ ch, onClose }: { ch: St2110ChannelInput; on
         </div>
         {rec?.hq?.file_path && hq ? <div className="s2-muted s2-path">{rec.hq.file_path}</div> : null}
         {rec?.proxy?.file_path && proxy ? <div className="s2-muted s2-path">{rec.proxy.file_path}</div> : null}
+        <button type="button" className="s2-link s2-small" onClick={() => window.dispatchEvent(new Event("roc-open-library"))}>
+          <i className="fa-solid fa-folder-open" aria-hidden /> Browse recordings
+        </button>
 
         <h4 className="s2-h">Signal</h4>
         <dl className="s2-dl">
