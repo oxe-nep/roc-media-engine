@@ -79,6 +79,8 @@ pub struct Service {
     running: Mutex<BTreeMap<StreamKey, Running>>,
     failed: Mutex<BTreeMap<StreamKey, Failed>>,
     node_label: String,
+    /// Busy-polling receive/transmit cores other threads must stay off.
+    busy_cpus: Vec<u32>,
     sending: Mutex<BTreeMap<StreamKey, Sending>>,
     send_failed: Mutex<BTreeMap<StreamKey, Failed>>,
 }
@@ -209,6 +211,11 @@ impl Service {
             running: Mutex::new(BTreeMap::new()),
             failed: Mutex::new(BTreeMap::new()),
             node_label: nmos.node_label.clone(),
+            busy_cpus: {
+                let mut c = if cfg.rx_cpus.is_empty() { vec![cfg.rx_cpu] } else { cfg.rx_cpus.clone() };
+                c.extend(cfg.tx_cpu);
+                c
+            },
             sending: Mutex::new(BTreeMap::new()),
             send_failed: Mutex::new(BTreeMap::new()),
         }
@@ -324,7 +331,7 @@ impl Service {
                 let pk = crate::tx::VideoPacketizer::new(fmt.clone(), s.ssrc, roc_nmos::senders::VIDEO_PT)?;
                 if let SenderSource::Multiview(first) = source {
                     let devices: Vec<u32> = (first..first + 16).collect();
-                    let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.node_label.clone())?;
+                    let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.node_label.clone(), self.busy_cpus.clone())?;
                     mv = Some(m);
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));

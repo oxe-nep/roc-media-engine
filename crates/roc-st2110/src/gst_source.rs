@@ -81,7 +81,7 @@ impl PictureSource {
                         }
                         return Ok(gst::FlowSuccess::Ok);
                     }
-                    q.push(Arc::from(&map[..need]));
+                    q.push(Arc::new(map[..need].to_vec()));
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),

@@ -265,11 +265,15 @@ impl Depacketizer for VideoDepay {
         let sink = &mut self.sink;
         let latency = &mut self.latency;
         let (device, fmt) = (self.device, &self.fmt);
-        self.asm.push(leg, rtp, &mut |f| {
+        self.asm.push(leg, rtp, &mut |mut f| {
             if let Some(age) = media_age_ns(f.rtp_ts, 90_000) {
                 latency.add(age);
             }
-            crate::tap::offer_video(device, fmt, f.buf.as_ref());
+            // A sender uses this input: share the frame (no copy, no work here).
+            if crate::tap::wants_video(device) {
+                let shared = f.buf.share();
+                crate::tap::offer_video(device, fmt, shared);
+            }
             sink.frame(f)
         });
     }

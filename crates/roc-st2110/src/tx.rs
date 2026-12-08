@@ -29,11 +29,14 @@ pub const AUDIO_SAMPLES: u64 = 6;
 /// DSCP for media (AF41).
 const DSCP: u8 = 34;
 
+/// A frame's bytes (rows at the format's stride), shared without copying.
+pub type FrameRef = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// Where a stream's video frames come from. `next_frame` is called once per
 /// frame period from the transmit thread and must not block.
 pub trait VideoSource: Send {
     /// The next frame (rows at the format's stride), or `None` to repeat the last.
-    fn next_frame(&mut self) -> Option<Arc<[u8]>>;
+    fn next_frame(&mut self) -> Option<FrameRef>;
 }
 
 /// Where a stream's audio comes from: fill `out` (interleaved L24 big-endian)
@@ -51,7 +54,7 @@ pub struct FrameQueue {
 
 #[derive(Default)]
 struct FrameQueueInner {
-    frames: VecDeque<Arc<[u8]>>,
+    frames: VecDeque<FrameRef>,
     dropped: u64,
     pushed: u64,
 }
@@ -59,7 +62,7 @@ struct FrameQueueInner {
 impl FrameQueue {
     const DEPTH: usize = 3;
 
-    pub fn push(&self, f: Arc<[u8]>) {
+    pub fn push(&self, f: FrameRef) {
         let mut q = self.inner.lock();
         q.pushed += 1;
         if q.frames.len() >= Self::DEPTH {
@@ -91,7 +94,7 @@ impl FrameQueue {
 }
 
 impl VideoSource for FrameQueue {
-    fn next_frame(&mut self) -> Option<Arc<[u8]>> {
+    fn next_frame(&mut self) -> Option<FrameRef> {
         self.inner.lock().frames.pop_front()
     }
 }
@@ -127,7 +130,7 @@ impl AudioSource for ToneSource {
 }
 
 /// UYVP (10-bit) or UYVY (8-bit) black frame at the format's stride.
-pub fn black_frame(fmt: &VideoFormat) -> Arc<[u8]> {
+pub fn black_frame(fmt: &VideoFormat) -> FrameRef {
     let pg: Vec<u8> = match fmt.depth {
         8 => vec![0x80, 0x10, 0x80, 0x10],
         _ => {
@@ -145,7 +148,7 @@ pub fn black_frame(fmt: &VideoFormat) -> Arc<[u8]> {
     for _ in 0..fmt.height {
         f.extend_from_slice(&row);
     }
-    f.into()
+    Arc::new(f)
 }
 
 fn rtp_header(out: &mut [u8], marker: bool, pt: u8, seq: u16, ts: u32, ssrc: u32) {
@@ -178,7 +181,7 @@ pub struct VideoPacketizer {
     /// Current frame index since the TAI epoch, and packet within it.
     frame: u64,
     pkt: u32,
-    data: Arc<[u8]>,
+    data: FrameRef,
     pub frames: u64,
     pub repeated: u64,
     pub skipped_frames: u64,
@@ -271,7 +274,7 @@ impl VideoPacketizer {
     pub fn write_next(&mut self, out: &mut [u8], src: &mut dyn VideoSource) -> usize {
         if self.pkt == 0 {
             match src.next_frame() {
-                Some(f) if f.len() >= self.fmt.stride() * self.fmt.height as usize => self.data = f,
+                Some(f) if (*f).as_ref().len() >= self.fmt.stride() * self.fmt.height as usize => self.data = f,
                 _ => self.repeated += u64::from(self.frames > 0),
             }
         }
@@ -286,7 +289,8 @@ impl VideoPacketizer {
         out[16..18].copy_from_slice(&(row as u16 & 0x7fff).to_be_bytes());
         out[18..20].copy_from_slice(&(seg.offset_px & 0x7fff).to_be_bytes());
         let src_off = row as usize * self.fmt.stride() + seg.byte_offset;
-        out[VIDEO_RTP_HDR..VIDEO_RTP_HDR + seg.len].copy_from_slice(&self.data[src_off..src_off + seg.len]);
+        let data: &[u8] = (*self.data).as_ref();
+        out[VIDEO_RTP_HDR..VIDEO_RTP_HDR + seg.len].copy_from_slice(&data[src_off..src_off + seg.len]);
 
         self.seq = self.seq.wrapping_add(1);
         self.pkt += 1;
@@ -700,10 +704,10 @@ mod tests {
 
     struct Counting(u8);
     impl VideoSource for Counting {
-        fn next_frame(&mut self) -> Option<Arc<[u8]>> {
+        fn next_frame(&mut self) -> Option<FrameRef> {
             self.0 = self.0.wrapping_add(1);
             let f = fmt1080p50();
-            Some(vec![self.0; f.frame_bytes()].into())
+            Some(Arc::new(vec![self.0; f.frame_bytes()]))
         }
     }
 
@@ -794,6 +798,7 @@ mod tests {
     #[test]
     fn black_is_black() {
         let f = black_frame(&fmt1080p50());
+        let f: &[u8] = (*f).as_ref();
         assert_eq!(&f[0..5], &[0x80, 0x04, 0x08, 0x00, 0x40]);
         assert_eq!(f.len(), fmt1080p50().frame_bytes());
     }

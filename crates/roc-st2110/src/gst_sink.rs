@@ -167,7 +167,10 @@ impl FrameSink for GstSink {
                 "ST 2110 video timestamps are not PTP-aligned; using arrival time (A/V sync not guaranteed)"
             );
         }
-        let buf = gst::Buffer::from_mut_slice(frame.buf);
+        let buf = match frame.buf {
+            crate::pool::FrameData::Owned(b) => gst::Buffer::from_mut_slice(b),
+            crate::pool::FrameData::Shared(a) => gst::Buffer::from_slice(crate::pool::SharedFrame(a)),
+        };
 
         if let Some(s) = &mut self.snapshot {
             if s.last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {

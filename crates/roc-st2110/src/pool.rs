@@ -47,6 +47,53 @@ pub struct FrameBuf {
     home: Weak<FreeList>,
 }
 
+impl FrameBuf {
+    fn empty() -> Self {
+        FrameBuf { data: Vec::new(), home: Weak::new() }
+    }
+}
+
+/// A received frame's memory: owned by one consumer, or shared (read-only)
+/// when a sender also uses it (pass-through, multiviewer). Either way it goes
+/// back to its pool when the last user drops it.
+pub enum FrameData {
+    Owned(FrameBuf),
+    Shared(Arc<FrameBuf>),
+}
+
+impl FrameData {
+    /// Switch to shared ownership and return a reference to hand out.
+    pub fn share(&mut self) -> Arc<FrameBuf> {
+        if let FrameData::Shared(a) = self {
+            return a.clone();
+        }
+        let FrameData::Owned(b) = std::mem::replace(self, FrameData::Shared(Arc::new(FrameBuf::empty()))) else {
+            unreachable!()
+        };
+        let a = Arc::new(b);
+        *self = FrameData::Shared(a.clone());
+        a
+    }
+}
+
+impl AsRef<[u8]> for FrameData {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            FrameData::Owned(b) => b.as_ref(),
+            FrameData::Shared(a) => a.as_ref().as_ref(),
+        }
+    }
+}
+
+/// Shared frame as GStreamer buffer memory.
+pub struct SharedFrame(pub Arc<FrameBuf>);
+
+impl AsRef<[u8]> for SharedFrame {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref().as_ref()
+    }
+}
+
 impl AsRef<[u8]> for FrameBuf {
     fn as_ref(&self) -> &[u8] {
         &self.data

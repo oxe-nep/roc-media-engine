@@ -21,7 +21,7 @@ pub const LEGS: usize = 2;
 const MAX_SLOTS: usize = 2;
 
 pub struct Frame {
-    pub buf: FrameBuf,
+    pub buf: crate::pool::FrameData,
     /// RTP timestamp of the frame (first field for interlaced).
     pub rtp_ts: u32,
     pub complete: bool,
@@ -308,7 +308,7 @@ impl Assembler {
             self.stats.missing_bytes += missing as u64;
         }
         self.last_emitted = Some(s.key);
-        emit(Frame { buf: s.buf, rtp_ts: s.key, complete, missing_bytes: missing });
+        emit(Frame { buf: crate::pool::FrameData::Owned(s.buf), rtp_ts: s.key, complete, missing_bytes: missing });
     }
 
     /// Drop everything in flight (source change).

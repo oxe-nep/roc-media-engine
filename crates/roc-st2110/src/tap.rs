@@ -67,18 +67,21 @@ pub fn tap_audio(device: u32, channels: u16) -> (AudioRing, TapGuard) {
 }
 
 /// From a receive worker: a frame of `device` was assembled.
-pub fn offer_video(device: u32, fmt: &VideoFormat, data: &[u8]) {
-    crate::multiview::offer_video(device, fmt, data);
-    let taps = VIDEO.lock();
-    let mut copy: Option<Arc<[u8]>> = None;
-    for t in taps.iter().filter(|t| t.device == device && t.fmt == *fmt) {
-        let need = fmt.frame_bytes();
-        if data.len() < need {
-            return;
-        }
-        let f = copy.get_or_insert_with(|| Arc::from(&data[..need])).clone();
-        t.queue.push(f);
+pub fn offer_video(device: u32, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
+    if (*frame).as_ref().len() < fmt.frame_bytes() {
+        return;
     }
+    crate::multiview::offer_video(device, fmt, &frame);
+    let taps = VIDEO.lock();
+    for t in taps.iter().filter(|t| t.device == device && t.fmt == *fmt) {
+        t.queue.push(frame.clone());
+    }
+}
+
+/// Does any sender use `device`'s video? (Checked per frame on the receive
+/// worker, so the frame is only shared when needed.)
+pub fn wants_video(device: u32) -> bool {
+    VIDEO.lock().iter().any(|t| t.device == device) || crate::multiview::wants(device)
 }
 
 /// From a receive worker: an audio chunk of `device` (interleaved S32LE, 8 channels).
@@ -215,15 +218,17 @@ mod tests {
         )
         .unwrap();
         let (mut q, guard) = tap_video(901, &fmt);
-        let data = vec![7u8; fmt.frame_bytes()];
-        offer_video(902, &fmt, &data);
-        offer_video(901, &other, &data);
+        let data: crate::tx::FrameRef = Arc::new(vec![7u8; fmt.frame_bytes()]);
+        assert!(wants_video(901) && !wants_video(902));
+        offer_video(902, &fmt, data.clone());
+        offer_video(901, &other, data.clone());
         use crate::tx::VideoSource;
         assert!(q.next_frame().is_none());
-        offer_video(901, &fmt, &data);
-        assert_eq!(q.next_frame().map(|f| f[0]), Some(7));
+        offer_video(901, &fmt, data.clone());
+        assert_eq!(q.next_frame().map(|f| (*f).as_ref()[0]), Some(7));
         drop(guard);
-        offer_video(901, &fmt, &data);
+        assert!(!wants_video(901));
+        offer_video(901, &fmt, data);
         assert!(
             q.next_frame().is_none(),
             "untapped after the guard is dropped"

@@ -1,9 +1,11 @@
 //! Multiviewer: a 4×4 mosaic of ST 2110 inputs as a sender source.
 //!
-//! Each input is shrunk straight into its tile by the receive worker that
-//! assembled the frame (reading one source row per tile row and averaging
-//! across, ~0.3 MB written per frame), so there is no GStreamer, GPU upload
-//! or full-frame copy. A compositor thread assembles the tiles, draws labels,
+//! The receive worker that assembled a frame only drops a reference to it
+//! into its tile's in-box (the frame memory is shared, never copied). Scaler
+//! threads, kept off the receive/transmit cores, shrink the newest frame of
+//! each tile (one source row per tile row, two pgroups averaged per tile
+//! pgroup); if they fall behind, a tile simply skips to the newest frame. A
+//! compositor thread assembles the tiles, draws labels,
 //! audio meters, "NO SIGNAL" and a clock with a built-in bitmap font, and
 //! hands a frame over whenever the transmit thread is about to need one —
 //! production follows consumption, so nothing is repeated or dropped.
@@ -15,7 +17,10 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::format::VideoFormat;
-use crate::tx::FrameQueue;
+use crate::tx::{FrameQueue, FrameRef};
+
+/// Scaler threads per multiviewer.
+const SCALERS: usize = 4;
 
 pub const COLS: usize = 4;
 pub const ROWS: usize = 4;
@@ -120,9 +125,9 @@ fn scale_into(tile: &mut Picture, fmt: &VideoFormat, src: &[u8]) {
     let (tw, th) = (tile.w_pg, tile.h);
     let tstride = tile.stride();
     let rows = fmt.height as usize;
-    // Precompute the four source pgroups for each tile pgroup.
-    let cols: Vec<[usize; 4]> = (0..tw)
-        .map(|tx| std::array::from_fn(|k| ((tx * 4 + k) * src_pg / (tw * 4)).min(src_pg - 1) * pg_bytes))
+    // Two source pgroups per tile pgroup: one for each output pixel.
+    let cols: Vec<[usize; 2]> = (0..tw)
+        .map(|tx| std::array::from_fn(|k| ((tx * 2 + k) * src_pg / (tw * 2)).min(src_pg - 1) * pg_bytes))
         .collect();
     for ty in 0..th {
         // Middle of the band of source rows this tile row covers.
@@ -131,13 +136,11 @@ fn scale_into(tile: &mut Picture, fmt: &VideoFormat, src: &[u8]) {
         let out = &mut tile.data[ty * tstride..(ty + 1) * tstride];
         for (tx, c) in cols.iter().enumerate() {
             let a = read_pg(&line[c[0]..], fmt.depth);
-            let b = read_pg(&line[c[1]..], fmt.depth);
-            let d = read_pg(&line[c[2]..], fmt.depth);
-            let e = read_pg(&line[c[3]..], fmt.depth);
-            let y0 = (a[1] + a[3] + b[1] + b[3] + 2) / 4;
-            let y1 = (d[1] + d[3] + e[1] + e[3] + 2) / 4;
-            let cb = (a[0] + b[0] + d[0] + e[0] + 2) / 4;
-            let cr = (a[2] + b[2] + d[2] + e[2] + 2) / 4;
+            let d = read_pg(&line[c[1]..], fmt.depth);
+            let y0 = (a[1] + a[3] + 1) / 2;
+            let y1 = (d[1] + d[3] + 1) / 2;
+            let cb = (a[0] + d[0] + 1) / 2;
+            let cr = (a[2] + d[2] + 1) / 2;
             write_pg(&mut out[tx * 5..tx * 5 + 5], cb, y0, cr, y1);
         }
     }
@@ -145,6 +148,8 @@ fn scale_into(tile: &mut Picture, fmt: &VideoFormat, src: &[u8]) {
 
 struct Tile {
     device: u32,
+    /// Newest frame not yet scaled.
+    pending: Option<(VideoFormat, FrameRef)>,
     pic: Picture,
     last: Option<Instant>,
     format: String,
@@ -153,6 +158,7 @@ struct Tile {
 }
 
 struct Shared {
+    devices: Vec<u32>,
     tiles: Vec<Mutex<Tile>>,
     tile_w_pg: usize,
     tile_h: usize,
@@ -160,23 +166,61 @@ struct Shared {
 
 static ACTIVE: LazyLock<Mutex<Vec<Arc<Shared>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// From a receive worker: draw this frame of `device` into every multiviewer showing it.
-pub fn offer_video(device: u32, fmt: &VideoFormat, data: &[u8]) {
-    let mvs = ACTIVE.lock().clone();
-    for mv in mvs {
-        for t in mv.tiles.iter() {
-            let mut t = t.lock();
-            if t.device != device || data.len() < fmt.frame_bytes() {
-                continue;
-            }
-            scale_into(&mut t.pic, fmt, data);
-            t.last = Some(Instant::now());
-            if t.format.is_empty() {
-                t.format = fmt.describe().split(' ').next().unwrap_or("").to_ascii_uppercase();
-            }
+/// Is `device` on any multiviewer?
+pub fn wants(device: u32) -> bool {
+    ACTIVE.lock().iter().any(|m| m.devices.contains(&device))
+}
+
+/// From a receive worker: the newest frame of `device` (a reference; the
+/// scaler threads do the work).
+pub fn offer_video(device: u32, fmt: &VideoFormat, frame: &FrameRef) {
+    let mvs = ACTIVE.lock();
+    for mv in mvs.iter() {
+        for (i, _) in mv.devices.iter().enumerate().filter(|(_, d)| **d == device) {
+            mv.tiles[i].lock().pending = Some((fmt.clone(), frame.clone()));
         }
     }
 }
+
+/// Scaler thread `idx`: tiles idx, idx+SCALERS, ...
+fn scaler(sh: Arc<Shared>, idx: usize, stop: Arc<AtomicBool>) {
+    let mine: Vec<usize> = (idx..sh.tiles.len()).step_by(SCALERS).collect();
+    let mut scratch: Vec<Picture> = mine.iter().map(|_| Picture::new(sh.tile_w_pg, sh.tile_h)).collect();
+    while !stop.load(Ordering::Relaxed) {
+        let mut did = false;
+        for (k, &i) in mine.iter().enumerate() {
+            let Some((fmt, frame)) = sh.tiles[i].lock().pending.take() else { continue };
+            scale_into(&mut scratch[k], &fmt, (*frame).as_ref());
+            drop(frame); // back to the receive pool as soon as possible
+            let mut t = sh.tiles[i].lock();
+            std::mem::swap(&mut t.pic, &mut scratch[k]);
+            t.last = Some(Instant::now());
+            t.format = fmt.describe().split(' ').next().unwrap_or("").to_ascii_uppercase();
+            did = true;
+        }
+        if !did {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+/// Keep the calling thread off `cpus` (the busy-polling receive/transmit cores).
+#[cfg(feature = "dpdk")]
+fn avoid_cpus(cpus: &[u32]) {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return;
+        }
+        for &c in cpus {
+            libc::CPU_CLR(c as usize, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(not(feature = "dpdk"))]
+fn avoid_cpus(_cpus: &[u32]) {}
 
 /// From a receive worker: audio of `device` (interleaved S32LE, 8 channels) for the meters.
 pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
@@ -205,33 +249,42 @@ pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
 pub struct Multiview {
     shared: Arc<Shared>,
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Multiview {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         ACTIVE.lock().retain(|m| !Arc::ptr_eq(m, &self.shared));
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
 }
 
 impl Multiview {
-    /// Mosaic of `devices` (row by row, up to 16) in output format `out` (10-bit).
-    pub fn start(devices: Vec<u32>, out: &VideoFormat, title: String) -> Result<(Multiview, FrameQueue), String> {
+    /// Mosaic of `devices` (row by row, up to 16) in output format `out`
+    /// (10-bit). Its threads stay off `avoid` (receive/transmit cores).
+    pub fn start(devices: Vec<u32>, out: &VideoFormat, title: String, avoid: Vec<u32>) -> Result<(Multiview, FrameQueue), String> {
         if out.depth != 10 || out.interlaced || out.width % (COLS as u32 * 2) != 0 {
             return Err("multiviewer output must be progressive 10-bit".into());
         }
         let tile_w_pg = out.width as usize / 2 / COLS;
         let tile_h = out.height as usize / ROWS;
+        let devices: Vec<u32> = devices.into_iter().take(COLS * ROWS).collect();
         let shared = Arc::new(Shared {
+            devices: devices.clone(),
             tiles: devices
                 .iter()
-                .take(COLS * ROWS)
                 .map(|&device| {
-                    Mutex::new(Tile { device, pic: Picture::new(tile_w_pg, tile_h), last: None, format: String::new(), peak: [0.0; 2] })
+                    Mutex::new(Tile {
+                        device,
+                        pending: None,
+                        pic: Picture::new(tile_w_pg, tile_h),
+                        last: None,
+                        format: String::new(),
+                        peak: [0.0; 2],
+                    })
                 })
                 .collect(),
             tile_w_pg,
@@ -240,12 +293,30 @@ impl Multiview {
         ACTIVE.lock().push(shared.clone());
         let queue = FrameQueue::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let (sh, q, st, fmt) = (shared.clone(), queue.clone(), stop.clone(), out.clone());
-        let thread = std::thread::Builder::new()
-            .name("st2110-mv".into())
-            .spawn(move || compositor(sh, fmt, q, st, title))
-            .map_err(|e| format!("spawn multiviewer: {e}"))?;
-        Ok((Multiview { shared, stop, thread: Some(thread) }, queue))
+        let mut threads = Vec::new();
+        let (sh, q, st, fmt, av) = (shared.clone(), queue.clone(), stop.clone(), out.clone(), avoid.clone());
+        threads.push(
+            std::thread::Builder::new()
+                .name("st2110-mv".into())
+                .spawn(move || {
+                    avoid_cpus(&av);
+                    compositor(sh, fmt, q, st, title)
+                })
+                .map_err(|e| format!("spawn multiviewer: {e}"))?,
+        );
+        for idx in 0..SCALERS {
+            let (sh, st, av) = (shared.clone(), stop.clone(), avoid.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("st2110-mvs{idx}"))
+                    .spawn(move || {
+                        avoid_cpus(&av);
+                        scaler(sh, idx, st)
+                    })
+                    .map_err(|e| format!("spawn multiviewer scaler: {e}"))?,
+            );
+        }
+        Ok((Multiview { shared, stop, threads }, queue))
     }
 }
 
@@ -321,7 +392,7 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
         let bw = banner.chars().count() * 12 + 4;
         canvas.label(canvas.w_pg.saturating_sub(bw) / 2, canvas.h / 2 - 18, 2, &banner, WHITE, BLACK);
 
-        queue.push(Arc::from(&canvas.data[..frame_bytes]));
+        queue.push(Arc::new(canvas.data[..frame_bytes].to_vec()));
     }
 }
 
@@ -411,7 +482,7 @@ mod tests {
     #[test]
     fn composes_on_demand_with_no_signal_tiles() {
         let out = fmt(1920, 1080);
-        let (mv, mut q) = Multiview::start(vec![9101, 9102], &out, "test".into()).unwrap();
+        let (mv, mut q) = Multiview::start(vec![9101, 9102], &out, "test".into(), vec![]).unwrap();
         use crate::tx::VideoSource;
         let t0 = Instant::now();
         let first = loop {
@@ -421,6 +492,7 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(2));
             std::thread::sleep(Duration::from_millis(1));
         };
+        let first: &[u8] = (*first).as_ref();
         assert_eq!(first.len(), out.frame_bytes());
         // Tile 0 has no input: grey background at its top-left.
         assert_eq!(read_pg(&first[0..5], 10)[1], GREY.0);
@@ -429,15 +501,40 @@ mod tests {
         for pg in src.chunks_exact_mut(5) {
             write_pg(pg, 512, 940, 512, 940);
         }
+        assert!(wants(9101) && !wants(9103));
+        let src: FrameRef = Arc::new(src);
         offer_video(9101, &out, &src);
-        let _ = q.next_frame();
-        let f = loop {
+        let t0 = Instant::now();
+        loop {
+            let _ = q.next_frame();
+            std::thread::sleep(Duration::from_millis(3));
             if let Some(f) = q.next_frame() {
-                break f;
+                let f: &[u8] = (*f).as_ref();
+                if read_pg(&f[10 * out.stride() + 50..], 10)[1] == 940 {
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(1));
-        };
-        assert_eq!(read_pg(&f[10 * out.stride() + 50..], 10)[1], 940);
+            assert!(t0.elapsed() < Duration::from_secs(2), "tile never turned white");
+        }
         drop(mv);
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn scale_cost() {
+        let f = crate::format::parse_fmtp("sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=50; depth=10").unwrap();
+        let src = vec![0x5au8; f.frame_bytes()];
+        let mut tile = Picture::new(240, 270);
+        let t = Instant::now();
+        for _ in 0..200 {
+            scale_into(&mut tile, &f, &src);
+        }
+        eprintln!("scale_into: {:?} per frame", t.elapsed() / 200);
+
     }
 }
