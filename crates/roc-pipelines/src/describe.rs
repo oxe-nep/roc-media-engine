@@ -18,6 +18,8 @@ pub struct CaptureLaunchOpts {
     pub with_tee_preview: bool,
     /// CUDA device for the NVENC encode (see [`crate::gpu_for_channel`]).
     pub gpu: u32,
+    /// ST 2110: SRT gets its own encode with this preset (else `preset`).
+    pub srt_preset: Option<EncodePreset>,
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +504,107 @@ fn gst_mode_is_interlaced(mode: &str) -> bool {
 /// leaky queue then drops frames that are not actually late.
 /// Valve ahead of the live encode chain (ST 2110 channels only).
 pub const LIVE_GATE: &str = "live_gate";
+/// Valve ahead of the proxy encode (tee `e`: proxy REC, encoded HQ).
+pub const PROXY_GATE: &str = "proxy_gate";
+/// Valve ahead of the SRT encode.
+pub const SRT_GATE: &str = "srt_gate";
+
+/// Appsink the SRT publish path pulls MPEG-TS from (see `arm_srt_appsink_gate`).
+const SRT_APPSINK: &str = "queue name=q_srt max-size-buffers=120 max-size-time=500000000 \
+     max-size-bytes=0 ! \
+     appsink name=srt_in emit-signals=true sync=false async=false \
+     max-buffers=30 drop=true";
+
+/// NVENC fed with NV12 frames already in CUDA memory (no CPU convert).
+fn nvenc_cuda_chain(preset: &EncodePreset, gpu: u32) -> String {
+    let codec = live_nvenc_codec(preset);
+    let family = encode_family(codec);
+    let enc = if gpu == 0 {
+        family.encoder_element().to_string()
+    } else {
+        format!("{} cuda-device-id={gpu}", family.auto_gpu_encoder_element())
+    };
+    let bframes = match family {
+        EncodeFamily::H264 => " bframes=0",
+        EncodeFamily::Hevc => "",
+    };
+    format!(
+        "{enc} preset={p} bitrate={b} gop-size={g} zerolatency=true aud=true repeat-sequence-header=true{bframes} ! \
+         {caps} ! {parse} config-interval=-1",
+        p = live_nvenc_preset(preset),
+        b = live_nvenc_bitrate_kbit(preset),
+        g = live_nvenc_gop(preset),
+        caps = family.byte_stream_caps(),
+        parse = family.parse_element(),
+    )
+}
+
+/// ST 2110 capture: one shared picture path, one encode per consumer.
+///
+/// NVENC (Ada) takes NV12 but not 4:2:2 or packed 10-bit, so the picture
+/// must become 4:2:0. The CPU only unpacks the pgroups to planar 4:2:2 (and
+/// deinterlaces interlaced input); the GPU converts to NV12 once and every
+/// encode reads the same CUDA frames. Each encode sits behind its own valve
+/// and runs only while used: proxy (tee `e`: proxy REC, encoded HQ) and SRT
+/// (own preset). The whole live path sits behind `live_gate`; mezz HQ
+/// records from `raw` and needs none of it.
+fn build_st2110_capture_launch(opts: &CaptureLaunchOpts) -> String {
+    let src = decklink_src(&opts.device, &opts.mode);
+    let gpu = opts.gpu;
+    let upload = if gpu == 0 {
+        "cudaupload".to_string()
+    } else {
+        format!("cudaupload cuda-device-id={gpu}")
+    };
+    let proxy_enc = nvenc_cuda_chain(&opts.preset, gpu);
+    let mut parts = vec![format!(
+        "{src} ! tee name=raw allow-not-linked=true \
+         raw. ! valve name={LIVE_GATE} drop=true ! {CAPTURE_RAW_QUEUE} ! \
+           videoconvert ! video/x-raw,format=Y42B ! deinterlace mode=auto ! \
+           tee name=t allow-not-linked=true \
+         t. ! queue name=cuq max-size-buffers=2 leaky=downstream ! {upload} ! cudaconvertscale ! \
+           video/x-raw(memory:CUDAMemory),format=NV12 ! tee name=tc allow-not-linked=true \
+         tc. ! queue name=proxyq max-size-buffers=4 leaky=downstream ! valve name={PROXY_GATE} drop=true ! \
+           {proxy_enc} ! tee name=e allow-not-linked=true"
+    )];
+    let pairs = aac_stereo_pairs(opts.preset.audio_channels);
+    if opts.srt_url.is_some() {
+        let sp = opts.srt_preset.as_ref().unwrap_or(&opts.preset);
+        let family = encode_family(live_nvenc_codec(sp));
+        parts.push(format!(
+            "tc. ! queue name=srtq max-size-buffers=4 leaky=downstream ! valve name={SRT_GATE} drop=true ! \
+             {enc} ! {bs} ! mpegtsmux name=tsmux alignment=7 ! {SRT_APPSINK}",
+            enc = nvenc_cuda_chain(sp, gpu),
+            bs = family.byte_stream_caps(),
+        ));
+        let aac_bps = parse_bitrate(&sp.audio_bitrate).unwrap_or(192_000).clamp(64_000, 320_000);
+        parts.push(mpegts_program_aac(
+            "prog",
+            aac_bps,
+            pairs,
+            &[AacMuxOut { mux_name: "tsmux", valve_prefix: None }],
+            false,
+        ));
+    }
+    // Standing WebRTC video tap (the preview attaches its own encode here).
+    parts.push(
+        "t. ! queue name=wpv_vq max-size-buffers=2 leaky=downstream ! \
+         valve name=wpv_vv drop=true ! \
+         fakesink name=wpv_vs sync=false async=false"
+            .into(),
+    );
+    if opts.with_tee_preview || opts.preview_path.is_some() {
+        let playlist = opts.preview_path.clone().unwrap_or_else(|| "/tmp/roc-preview/preview.m3u8".into());
+        parts.push(thumb_jpeg_branch(&hls_dir_from_playlist(&playlist)));
+    }
+    parts.push(format!(
+        "{asrc} ! audioconvert ! audio/x-raw,channels=8,rate=48000,layout=interleaved ! \
+         tee name=a allow-not-linked=true",
+        asrc = capture_audio_src(&opts.device),
+    ));
+    parts.push(meter_branch().to_string());
+    parts.join(" ")
+}
 
 pub(crate) const CAPTURE_RAW_QUEUE: &str =
     "queue name=rawq max-size-buffers=50 max-size-bytes=0 max-size-time=0 leaky=downstream";
@@ -590,6 +693,9 @@ pub fn build_spike_tee_launch_codec_mode(
 /// Mezz REC (DNxHD) attaches on **`raw`** so interlaced sources keep fields.
 /// Proxy/SRT/JPEG use progressive **`t`**.
 pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
+    if crate::st2110_input_number(&opts.device).is_some() {
+        return build_st2110_capture_launch(opts);
+    }
     let live_codec = live_nvenc_codec(&opts.preset);
     let bitrate_kbit = live_nvenc_bitrate_kbit(&opts.preset);
     let gop = live_nvenc_gop(&opts.preset);
@@ -711,18 +817,11 @@ pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
     } else {
         ""
     };
-    // ST 2110 channels encode on demand: the live chain (deinterlace, NV12
-    // convert, NVENC, tee `t`/`e`) starts closed and opens while a preview,
-    // proxy REC, SRT or encoded HQ uses it. Mezz HQ records from `raw`.
-    let live_gate = if crate::st2110_input_number(&opts.device).is_some() {
-        format!("valve name={LIVE_GATE} drop=true ! ")
-    } else {
-        String::new()
-    };
+
     format!(
         "{src} ! \
          tee name=raw allow-not-linked=true \
-         raw. ! {live_gate}{live_q} ! \
+         raw. ! {live_q} ! \
            {pre_deint}deinterlace mode=auto ! tee name=t \
          {audio_src} \
          t. ! queue ! {enc} ! \
@@ -1109,6 +1208,7 @@ mod tests {
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: true,
             gpu: 0,
+            srt_preset: None,
         });
         assert!(!launch.contains("decklink"), "{launch}");
         assert!(launch.contains("appsrc name=dlsrc is-live=true"));
@@ -1117,6 +1217,10 @@ mod tests {
         assert!(launch.contains("appsrc name=st2110_audio"));
         assert!(launch.contains("audiomixer name=st2110_mix"));
         assert!(launch.contains("raw. ! valve name=live_gate drop=true ! queue name=rawq"));
+        // One shared GPU picture, one encode per consumer.
+        assert!(launch.contains("cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=NV12 ! tee name=tc"));
+        assert!(launch.contains("valve name=proxy_gate drop=true"));
+        assert!(!launch.contains("videoconvert ! video/x-raw,format=NV12"));
         assert!(launch.contains("tee name=a"));
         // deinterlace passes UYVP through untouched; convert first.
         assert!(launch.contains("videoconvert ! video/x-raw,format=UYVY ! deinterlace"), "{launch}");
@@ -1146,6 +1250,7 @@ mod tests {
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: false,
             gpu: 0,
+            srt_preset: None,
         });
         assert_eq!(aac_stereo_pairs(8), 4);
         // Hydra model: one tsmux + tee; 4×AAC program only (no second SRT remux).
@@ -1183,6 +1288,7 @@ mod tests {
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: true,
             gpu: 0,
+            srt_preset: None,
         });
         // Program AAC only (no always-on listen HLS); JPEG thumb for grid.
         assert!(with_thumb.matches("voaacenc").count() >= 4);
@@ -1223,6 +1329,7 @@ mod tests {
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: false,
             gpu: 0,
+            srt_preset: None,
         });
         assert!(udp_only.contains("appsink name=srt_in"), "{udp_only}");
         assert!(udp_only.contains("tee name=ts_out"), "{udp_only}");

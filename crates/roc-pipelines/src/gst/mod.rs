@@ -868,6 +868,15 @@ impl PipelineBackend for GstBackend {
         Ok(())
     }
 
+    fn apply_srt_preset(&self, channel_id: u32, preset_id: Option<&str>, preset: Option<&EncodePreset>) -> Result<()> {
+        let _gst = self.gst_op.lock();
+        let mut map = self.channels.lock();
+        let pipe = map
+            .get_mut(&channel_id)
+            .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
+        pipe.apply_srt_preset(preset_id, preset)
+    }
+
     fn remove_channel(&self, channel_id: u32) -> Result<()> {
         // Finalizes any REC and tears the graph down first.
         let _ = self.stop_capture(channel_id);

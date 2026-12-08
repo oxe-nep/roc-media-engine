@@ -32,6 +32,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/st2110/outputs/{device}/source", put(st2110_output_source))
         .route("/api/st2110/channels", axum::routing::post(st2110_channel_add))
         .route("/api/st2110/channels/{id}", put(st2110_channel_update).delete(st2110_channel_remove))
+        .route("/api/st2110/channels/{id}/srt-preset", put(st2110_channel_srt_preset))
         .route("/api/streams", get(list_streams))
         .route("/api/streams/{id}/start", post(start_stream))
         .route("/api/streams/{id}/stop", post(stop_stream))
@@ -1584,6 +1585,27 @@ async fn st2110_channel_update(
         .map_err(|e| UiError::bad(e.to_string()))?
         .map_err(UiError::bad)?;
     Ok(Json(json!({ "id": id })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SrtPresetBody {
+    /// Encode preset id, or null for the channel's encode preset.
+    preset: Option<String>,
+}
+
+async fn st2110_channel_srt_preset(
+    State(st): State<AppState>,
+    Path(id): Path<u32>,
+    Json(body): Json<SrtPresetBody>,
+) -> Result<Json<Value>, UiError> {
+    let st2 = st.clone();
+    run_blocking(move || {
+        st2.orch.set_srt_preset(id, body.preset).map_err(UiError::from)?;
+        snapshot::stream_json(st2.orch.as_ref(), st2.ui.as_ref(), id)
+            .map(Json)
+            .ok_or_else(|| UiError::not_found("channel not found"))
+    })
+    .await
 }
 
 async fn st2110_channel_remove(State(st): State<AppState>, Path(id): Path<u32>) -> Result<Json<Value>, UiError> {

@@ -905,6 +905,9 @@ pub struct ChannelPipeline {
     srt_bitrate: Option<BitrateMeter>,
     /// Incremented on each successful `launch_locked` (SRT/preset/adapt relaunch).
     preview_epoch: u64,
+    /// ST 2110: SRT's own encode preset (`None` = the encode preset).
+    srt_preset: Option<EncodePreset>,
+    srt_preset_id: Option<String>,
     /// Live encode gate (ST 2110): open now, and when it was last needed.
     live_open: bool,
     live_needed_at: Option<std::time::Instant>,
@@ -1035,6 +1038,8 @@ impl ChannelPipeline {
             pipeline: None,
             proxy_branch: None,
             hq_branch: None,
+            srt_preset: None,
+            srt_preset_id: None,
             live_open: false,
             live_needed_at: None,
             webrtc_preview: None,
@@ -1126,6 +1131,33 @@ impl ChannelPipeline {
     /// Apply REC preset. No graph relaunch; used on next HQ start. Only an active
     /// HQ recording blocks the change — proxy REC follows the encode preset and
     /// can keep running.
+    /// SRT's own encode preset (ST 2110 graphs); `None` = the encode preset.
+    /// Relaunches a running capture (refused while recording).
+    pub fn apply_srt_preset(&mut self, preset_id: Option<&str>, preset: Option<&EncodePreset>) -> Result<()> {
+        if preset.is_some_and(|p| roc_config::is_mezz_codec(&p.video_codec)) {
+            bail!("SRT needs an NVENC preset (H.264 / HEVC), not a mezz codec");
+        }
+        if self.srt_preset_id.as_deref() == preset_id {
+            return Ok(());
+        }
+        let live = matches!(self.status, ChannelStatus::Running | ChannelStatus::Waiting);
+        if live && (self.proxy_recording || self.hq_recording) {
+            bail!("stop recording before changing the SRT preset");
+        }
+        self.srt_preset_id = preset_id.map(str::to_string);
+        self.srt_preset = preset.cloned();
+        if !live || self.pipeline.is_none() {
+            return Ok(());
+        }
+        let mode = if self.locked_mode.is_empty() {
+            self.configured_mode.clone()
+        } else {
+            self.locked_mode.clone()
+        };
+        tracing::info!(channel = self.id, preset = ?preset_id, "SRT preset changed — relaunching capture");
+        self.relaunch_preserving_branches(&mode)
+    }
+
     pub fn apply_record_preset(&mut self, preset_id: &str, preset: &EncodePreset) -> Result<()> {
         if self.hq_recording {
             bail!("stop recording before changing record preset");
@@ -1269,6 +1301,7 @@ impl ChannelPipeline {
             udp_egress: self.udp_egress.clone(),
             with_tee_preview: true,
             gpu: crate::gpu_for_channel(self.id, self.gpu),
+            srt_preset: self.srt_preset.clone(),
         });
         tracing::info!(channel = self.id, mode = %locked, %launch, "capture pipeline");
         let pipeline = gstreamer::parse::launch(&launch)
@@ -1395,6 +1428,7 @@ impl ChannelPipeline {
             );
         }
         self.open_live_gate();
+        self.set_valve(crate::describe::PROXY_GATE, true);
         let branch = self.attach_encoded_recording(RecordingRole::Proxy, path)?;
         self.proxy_branch = Some(branch);
         self.proxy_recording = true;
@@ -1433,6 +1467,9 @@ impl ChannelPipeline {
         }
         // Mezz from `raw` (DNxHD) does not need the live chain; closes again later.
         self.open_live_gate();
+        if !mezz {
+            self.set_valve(crate::describe::PROXY_GATE, true);
+        }
         let branch = if mezz {
             self.attach_mezz_recording(RecordingRole::Hq, path)?
         } else {
@@ -1467,6 +1504,7 @@ impl ChannelPipeline {
         let gst_url = normalize_srt_uri_for_gst(url);
         self.srt_url = Some(url.to_string());
         self.open_live_gate();
+        self.set_valve(crate::describe::SRT_GATE, true);
         if self.srt {
             if let Some(sink) = pipeline.by_name(&format!("srt_sink_{}", self.id)) {
                 sink.set_property("uri", &gst_url);
@@ -1625,8 +1663,23 @@ impl ChannelPipeline {
         self.set_live_gate(true);
     }
 
+    /// Open or close one of the graph's valves (absent valve: nothing to do).
+    fn set_valve(&self, name: &str, open: bool) {
+        let Some(v) = self.pipeline.as_ref().and_then(|p| p.by_name(name)) else {
+            return;
+        };
+        if v.property::<bool>("drop") == open {
+            v.set_property("drop", !open);
+            tracing::info!(channel = self.id, valve = name, open, "encode {}", if open { "started" } else { "stopped" });
+        }
+    }
+
     /// Open while used; close `LIVE_LINGER` after the last user went.
     fn update_live_gate(&mut self) {
+        // Per-consumer encodes (ST 2110): on exactly while their user is.
+        let proxy = self.proxy_recording || self.hq_branch.as_ref().is_some_and(|b| b.video_tee == "e");
+        self.set_valve(crate::describe::PROXY_GATE, proxy);
+        self.set_valve(crate::describe::SRT_GATE, self.srt);
         if self.live_needed() {
             self.open_live_gate();
         } else if self.live_open && self.live_needed_at.is_none_or(|t| t.elapsed() >= LIVE_LINGER) {
@@ -3133,6 +3186,7 @@ impl ChannelPipeline {
             audio_peaks: Some(self.audio_peaks.to_vec()),
             preview_epoch: self.preview_epoch,
             live_encode: self.live_encoding(),
+            srt_preset: self.srt_preset_id.clone(),
         }
     }
 }

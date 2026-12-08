@@ -117,6 +117,12 @@ impl Orchestrator {
             let encode = cfg.preset_for_channel(ch)?;
             let record = cfg.record_preset_for_channel(ch)?;
             backend.ensure_channel(ch, encode, record)?;
+            if let Some(id) = ch.srt_preset.as_deref() {
+                match cfg.encode_presets.get(id) {
+                    Some(p) => backend.apply_srt_preset(ch.id, Some(id), Some(p))?,
+                    None => tracing::warn!(channel = ch.id, preset = id, "SRT preset not found — using the encode preset"),
+                }
+            }
         }
         let presets = Mutex::new(cfg.encode_presets.clone());
         let channels = Mutex::new(cfg.channels.clone());
@@ -649,6 +655,21 @@ impl Orchestrator {
         self.persist_config();
         tracing::info!(channel = id, "channel removed");
         Ok(())
+    }
+
+    /// SRT's own encode preset for channel `id` (`None` = the encode preset).
+    pub fn set_srt_preset(&self, id: u32, preset_id: Option<String>) -> Result<ChannelSnapshot> {
+        let preset_id = preset_id.filter(|s| !s.trim().is_empty());
+        let preset = match &preset_id {
+            Some(p) => Some(self.presets.lock().get(p).cloned().with_context(|| format!("preset `{p}` not found"))?),
+            None => None,
+        };
+        self.backend.apply_srt_preset(id, preset_id.as_deref(), preset.as_ref())?;
+        if let Some(c) = self.channels.lock().iter_mut().find(|c| c.id == id) {
+            c.srt_preset = preset_id;
+        }
+        self.persist_config();
+        self.backend.channel_snapshot(id)
     }
 
     fn preset_or_default(&self, id: Option<&str>) -> Result<EncodePreset> {

@@ -12,6 +12,11 @@ import {
   stopProxyRecording,
   isCaptureOn,
   removeSt2110Channel,
+  fetchEncodePresets,
+  setSt2110SrtPreset,
+  startSrt,
+  stopSrt,
+  type EncodePreset,
   updateSt2110Channel,
   type St2110ChannelInput,
 } from "@/lib/api";
@@ -127,6 +132,8 @@ export default function InputPanel({ ch, onClose }: { ch: St2110ChannelInput; on
         <button type="button" className="s2-link s2-small" onClick={() => window.dispatchEvent(new Event("roc-open-library"))}>
           <i className="fa-solid fa-folder-open" aria-hidden /> Browse recordings
         </button>
+
+        <SrtSection id={ch.id} encodeOn={encodeOn} recording={hq || proxy} run={run} />
 
         <h4 className="s2-h">Signal</h4>
         <dl className="s2-dl">
@@ -273,6 +280,65 @@ function ChannelSettings(props: {
       >
         <i className="fa-solid fa-trash" aria-hidden /> Remove channel
       </button>
+    </>
+  );
+}
+
+const isMezz = (codec: string) => /dnx|prores|mezz|avc-?intra/i.test(codec);
+
+/** SRT publish: its own encode with its own preset, running only while on. */
+function SrtSection(props: { id: number; encodeOn: boolean; recording: boolean; run: (f: () => Promise<unknown>) => Promise<void> }) {
+  const { id, encodeOn, recording, run } = props;
+  const { srtById, streams } = useDashboard();
+  const srt = srtById[id];
+  const stream = streams.find((s) => s.id === id);
+  const [presets, setPresets] = useState<EncodePreset[]>([]);
+  useEffect(() => {
+    fetchEncodePresets()
+      .then((p) => setPresets(p.filter((x) => !isMezz(x.video_codec))))
+      .catch(() => {});
+  }, []);
+  const on = srt?.status === "streaming";
+  const proxyLabel = presets.find((p) => p.id === stream?.encode_preset)?.label ?? stream?.encode_preset ?? "proxy";
+
+  return (
+    <>
+      <h4 className="s2-h">SRT</h4>
+      <div className="s2-grid2">
+        <label className="s2-field">
+          <span>Encode</span>
+          <select
+            value={stream?.srt_preset ?? ""}
+            disabled={recording}
+            title={recording ? "Stop REC before changing the SRT encode" : undefined}
+            onChange={(e) => run(() => setSt2110SrtPreset(id, e.target.value || null))}
+          >
+            <option value="">Same as proxy ({proxyLabel})</option>
+            {presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="s2-field">
+          <span>Publish</span>
+          <button
+            type="button"
+            className={`s2-btn${on ? " primary" : ""}`}
+            disabled={!encodeOn}
+            onClick={() => run(() => (on ? stopSrt(id) : startSrt(id)))}
+          >
+            <i className={`fa-solid ${on ? "fa-stop" : "fa-tower-broadcast"}`} aria-hidden /> {on ? "Stop SRT" : "Start SRT"}
+          </button>
+        </div>
+      </div>
+      {srt ? (
+        <div className="s2-muted s2-small s2-path">
+          {srt.publish_url}
+          {on ? ` · ${srt.sending ? `${Math.round((srt.bitrate_kbps ?? 0) / 1000)} Mb/s` : "waiting for a receiver"}` : ""}
+        </div>
+      ) : null}
     </>
   );
 }

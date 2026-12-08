@@ -70,6 +70,7 @@ pub fn stream_json_from(ch: &roc_pipelines::ChannelSnapshot) -> Value {
         "hls_url": format!("/hls/{}/preview.m3u8", ch.id),
         "preview_epoch": ch.preview_epoch,
         "live_encode": ch.live_encode,
+        "srt_preset": ch.srt_preset.clone(),
         "backend": "media_engine",
     })
 }

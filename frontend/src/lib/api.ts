@@ -26,6 +26,8 @@ export interface Stream {
   preview_epoch?: number;
   /** Live encode chain running (ST 2110 channels start it on demand). */
   live_encode?: boolean;
+  /** SRT's own encode preset (ST 2110); null = the encode preset. */
+  srt_preset?: string | null;
   tsl_index?: number;
   tsl_text?: string;
 }
@@ -1201,6 +1203,11 @@ export async function addSt2110Channel(name: string, input: number): Promise<{ i
 export async function updateSt2110Channel(id: number, body: { name?: string; input?: number }): Promise<void> {
   const res = await apiFetch(`/api/st2110/channels/${id}`, { method: "PUT", body: JSON.stringify(body) });
   await jsonOrThrow(res, "update channel");
+}
+
+export async function setSt2110SrtPreset(id: number, preset: string | null): Promise<Stream> {
+  const res = await apiFetch(`/api/st2110/channels/${id}/srt-preset`, { method: "PUT", body: JSON.stringify({ preset }) });
+  return jsonOrThrow(res, "SRT preset");
 }
 
 export async function removeSt2110Channel(id: number): Promise<void> {

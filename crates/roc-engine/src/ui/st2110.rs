@@ -198,6 +198,7 @@ pub fn outputs_json(orch: &Orchestrator) -> Value {
                 "name": c.name,
                 "device": c.device,
                 "input": roc_pipelines::st2110_input_number(&c.device),
+                "srt_preset": c.srt_preset,
             })
         })
         .collect();
@@ -240,6 +241,7 @@ pub fn add_channel(
         mode: like.and_then(|c| c.mode.clone()),
         udp_egress: None,
         srt_url: None,
+        srt_preset: None,
         gpu: None,
     };
     orch.add_channel(ch).map_err(|e| format!("{e:#}"))?;

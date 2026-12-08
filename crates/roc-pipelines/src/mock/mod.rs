@@ -158,6 +158,7 @@ impl MockBackend {
             audio_peaks: Some(vec![-90.0; 8]),
             preview_epoch: 0,
             live_encode: false,
+            srt_preset: None,
         }
     }
 }

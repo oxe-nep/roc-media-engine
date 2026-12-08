@@ -34,6 +34,12 @@ pub trait PipelineBackend: Send + Sync {
         preset: &EncodePreset,
     ) -> Result<()>;
 
+    /// SRT's own encode preset (`None` = the encode preset). Backends without
+    /// a separate SRT encode ignore it.
+    fn apply_srt_preset(&self, _channel_id: u32, _preset_id: Option<&str>, _preset: Option<&EncodePreset>) -> Result<()> {
+        Ok(())
+    }
+
     /// Stop and forget a channel (it was removed from the config).
     fn remove_channel(&self, channel_id: u32) -> Result<()> {
         anyhow::bail!("channel {channel_id}: removing channels is not supported by this backend")

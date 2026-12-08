@@ -96,6 +96,9 @@ pub struct ChannelSnapshot {
     /// Live encode chain running (ST 2110 channels start it on demand).
     #[serde(default)]
     pub live_encode: bool,
+    /// SRT's own encode preset (ST 2110); `None` = the encode preset.
+    #[serde(default)]
+    pub srt_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

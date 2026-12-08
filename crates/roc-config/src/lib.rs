@@ -390,6 +390,9 @@ pub struct ChannelConfig {
     /// Default SRT URL when STREAM is enabled (listener or caller).
     #[serde(default)]
     pub srt_url: Option<String>,
+    /// ST 2110: SRT's own encode preset (default: `encode_preset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srt_preset: Option<String>,
     /// GPU (CUDA device index) for this channel's NVENC encode. Unset =
     /// spread by channel id over the GPUs: `(id - 1) % gpus`.
     #[serde(default)]
@@ -487,6 +490,7 @@ impl Config {
                         21000 + id
                     )),
                     srt_url: Some(format!("srt://0.0.0.0:{}?mode=listener", 9100 + id)),
+                    srt_preset: None,
                     gpu: None,
                 })
                 .collect(),
