@@ -186,7 +186,127 @@ pub fn build_launch_opts(
     })
 }
 
+/// ST 2110 input number of channel `id`, if it is an ST 2110 channel.
+pub fn st2110_input(orch: &Orchestrator, id: u32) -> Option<u32> {
+    roc_pipelines::st2110_input_number(&orch.channel_config(id).ok()?.device)
+}
+
+fn st2110_style(meta: &TcMeta) -> roc_st2110::tc_burn::TcStyle {
+    let (x, y) = meta.resolved_xy();
+    roc_st2110::tc_burn::TcStyle {
+        x: x as f32,
+        y: y as f32,
+        // `fontsize` is in points (DeckLink burn-in uses Pango): ~4/3 px.
+        px: meta.fontsize as f32 * 4.0 / 3.0,
+        opacity: meta.opacity as f32,
+    }
+}
+
+/// ST 2110 channel: the timecode goes out on the ST 2110 timecode sender
+/// (there is one: starting TC on a channel moves it there). The channel's
+/// encode / recording keep running.
+fn apply_st2110(orch: &Orchestrator, ui: &UiState, id: u32, n: u32, enabled: bool) -> Value {
+    let mut meta = ui.tc(id);
+    meta.enabled = enabled;
+    ui.set_tc(id, meta.clone());
+    let current = roc_st2110::tc_burn::control();
+    if enabled {
+        for c in orch.list_channel_meters() {
+            if c.id != id && st2110_input(orch, c.id).is_some() {
+                let mut other = ui.tc(c.id);
+                if other.enabled {
+                    other.enabled = false;
+                    ui.set_tc(c.id, other);
+                }
+            }
+        }
+        roc_st2110::tc_burn::set_control(roc_st2110::tc_burn::TcControl {
+            input: Some(n),
+            enabled: true,
+            style: st2110_style(&meta),
+        });
+    } else if current.input.is_none_or(|i| i == n) {
+        // Off: the output keeps playing this input, clean.
+        roc_st2110::tc_burn::set_control(roc_st2110::tc_burn::TcControl {
+            input: Some(n),
+            enabled: false,
+            style: st2110_style(&meta),
+        });
+    }
+    tc_st2110_json(id, &meta, n)
+}
+
+/// TC state of an ST 2110 channel, in the same shape as [`tc_info_json`].
+pub fn tc_st2110_json(id: u32, meta: &TcMeta, n: u32) -> Value {
+    let out = roc_st2110::tc_burn::output().filter(|o| o.input == n);
+    let live = out.as_ref().is_some_and(|o| o.enabled);
+    let (x, y) = meta.resolved_xy();
+    let status = match (meta.enabled, live) {
+        (false, _) => "off",
+        (true, true) => "running",
+        (true, false) => "error",
+    };
+    let error = (meta.enabled && !live).then_some(
+        "the ST 2110 timecode sender is not running (activate it in the controller)",
+    );
+    json!({
+        "id": id,
+        "enabled": meta.enabled,
+        "status": status,
+        "source": "tod",
+        "udp_port": effective_udp_port(meta, id),
+        "fontsize": meta.fontsize,
+        "opacity": meta.opacity,
+        "position": meta.position,
+        "x": x,
+        "y": y,
+        "error": error,
+        "timecode": out.as_ref().and_then(|o| o.timecode.clone()),
+        "format": out.as_ref().map(|o| o.format.clone()),
+        "mode": out.as_ref().and_then(|o| o.format.split_whitespace().next().map(str::to_string)),
+        "st2110_sender": out.as_ref().map(|o| o.sender),
+    })
+}
+
+/// TC state for the UI, DeckLink or ST 2110.
+pub fn tc_json(orch: &Orchestrator, ui: &UiState, id: u32, live: Option<&TcLoopSnapshot>) -> Value {
+    let meta = ui.tc(id);
+    match st2110_input(orch, id) {
+        Some(n) => tc_st2110_json(id, &meta, n),
+        None => tc_info_json(id, &meta, live),
+    }
+}
+
+/// At start-up: point the ST 2110 timecode output at the channel whose TC is
+/// on (or leave it clean on its configured input).
+pub fn restore_st2110(orch: &Orchestrator, ui: &UiState) {
+    let on = orch
+        .list_channel_meters()
+        .into_iter()
+        .filter_map(|c| Some((c.id, st2110_input(orch, c.id)?)))
+        .find(|(id, _)| ui.tc(*id).enabled);
+    match on {
+        Some((id, n)) => {
+            let meta = ui.tc(id);
+            roc_st2110::tc_burn::set_control(roc_st2110::tc_burn::TcControl {
+                input: Some(n),
+                enabled: true,
+                style: st2110_style(&meta),
+            });
+        }
+        None => roc_st2110::tc_burn::set_control(roc_st2110::tc_burn::TcControl {
+            input: None,
+            enabled: false,
+            style: Default::default(),
+        }),
+    }
+}
+
 pub fn start_tc(orch: &Orchestrator, ui: &UiState, id: u32, hls_base: &str) -> Result<Value> {
+    if let Some(n) = st2110_input(orch, id) {
+        ui.set_workflow_mode(id, "tc");
+        return Ok(apply_st2110(orch, ui, id, n, true));
+    }
     release_channel_pair(orch, ui, id);
     let mut meta = ui.tc(id);
     meta.enabled = true;
@@ -233,6 +353,9 @@ pub fn start_tc(orch: &Orchestrator, ui: &UiState, id: u32, hls_base: &str) -> R
 }
 
 pub fn stop_tc(orch: &Orchestrator, ui: &UiState, id: u32) -> Result<Value> {
+    if let Some(n) = st2110_input(orch, id) {
+        return Ok(apply_st2110(orch, ui, id, n, false));
+    }
     let _ = orch.stop_tc_loop(id);
     let mut meta = ui.tc(id);
     meta.enabled = false;

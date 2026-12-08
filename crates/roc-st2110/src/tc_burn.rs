@@ -5,17 +5,72 @@
 //! the timecode box is drawn straight into the 10-bit picture, and the
 //! result goes to the sender's frame queue. No GStreamer, no format
 //! conversion: one copy and a small text box per frame.
+//!
+//! The engine steers it through [`set_control`] (which input, timecode on or
+//! off, where and how big): read every frame, so changes need no restart.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use serde::Serialize;
 
 use crate::format::VideoFormat;
 use crate::multiview::{Fonts, Picture, WHITE};
 use crate::tap::TapGuard;
 use crate::tx::{FrameQueue, FrameRef, VideoSource};
+
+/// What the timecode output should do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TcControl {
+    /// Input to play out; `None` = the sender's configured `tc:N`.
+    pub input: Option<u32>,
+    /// Burn the timecode in (off = the clean input).
+    pub enabled: bool,
+    pub style: TcStyle,
+}
+
+impl Default for TcControl {
+    fn default() -> Self {
+        TcControl { input: None, enabled: true, style: TcStyle::default() }
+    }
+}
+
+/// What the timecode output is doing.
+#[derive(Clone, Debug, Serialize)]
+pub struct TcOutput {
+    /// Sender device.
+    pub sender: u32,
+    /// Input played out.
+    pub input: u32,
+    pub enabled: bool,
+    /// Last timecode drawn.
+    pub timecode: Option<String>,
+    /// Sender format, e.g. `1080i50 10-bit 4:2:2`.
+    pub format: String,
+}
+
+static CONTROL: LazyLock<Mutex<TcControl>> = LazyLock::new(Default::default);
+static OUTPUT: LazyLock<Mutex<Option<TcOutput>>> = LazyLock::new(Default::default);
+
+pub fn set_control(c: TcControl) {
+    *CONTROL.lock() = c;
+}
+
+pub fn control() -> TcControl {
+    CONTROL.lock().clone()
+}
+
+/// The input the timecode output plays, given its configured default.
+pub fn input_or(default: u32) -> u32 {
+    CONTROL.lock().input.unwrap_or(default)
+}
+
+/// The running timecode output, if any.
+pub fn output() -> Option<TcOutput> {
+    OUTPUT.lock().clone()
+}
 
 /// Where and how the timecode is drawn.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +94,6 @@ impl Default for TcStyle {
 pub struct TcBurn {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    pub style: Arc<Mutex<TcStyle>>,
     /// Last timecode drawn ("HH:MM:SS:FF").
     pub timecode: Arc<Mutex<Option<String>>>,
 }
@@ -50,25 +104,25 @@ impl Drop for TcBurn {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        *OUTPUT.lock() = None;
     }
 }
 
 impl TcBurn {
-    /// Insert timecode into input `device`'s video (`fmt` must be the
-    /// sender's format; other input formats are ignored → black / frozen).
-    pub fn start(device: u32, fmt: &VideoFormat, style: TcStyle) -> std::io::Result<(TcBurn, FrameQueue)> {
+    /// Timecode output of sender `sender`: plays input `default_input` (or
+    /// the one [`set_control`] names). `fmt` is the sender's format; input
+    /// frames in another format are ignored (→ black / frozen).
+    pub fn start(sender: u32, default_input: u32, fmt: &VideoFormat) -> std::io::Result<(TcBurn, FrameQueue)> {
         let out = FrameQueue::default();
-        let (input, guard) = crate::tap::tap_video(device, fmt);
         let stop = Arc::new(AtomicBool::new(false));
-        let style = Arc::new(Mutex::new(style));
         let timecode = Arc::new(Mutex::new(None));
         let thread = {
-            let (out, stop, style, timecode, fmt) = (out.clone(), stop.clone(), style.clone(), timecode.clone(), fmt.clone());
+            let (out, stop, timecode, fmt) = (out.clone(), stop.clone(), timecode.clone(), fmt.clone());
             std::thread::Builder::new()
-                .name(format!("st2110-tc{device}"))
-                .spawn(move || run(input, guard, out, fmt, style, timecode, stop))?
+                .name(format!("st2110-tc{sender}"))
+                .spawn(move || run(sender, default_input, out, fmt, timecode, stop))?
         };
-        Ok((TcBurn { stop, thread: Some(thread), style, timecode }, out))
+        Ok((TcBurn { stop, thread: Some(thread), timecode }, out))
     }
 }
 
@@ -115,11 +169,10 @@ impl TcCounter {
 }
 
 fn run(
-    mut input: FrameQueue,
-    _guard: TapGuard,
+    sender: u32,
+    default_input: u32,
     out: FrameQueue,
     fmt: VideoFormat,
-    style: Arc<Mutex<TcStyle>>,
     timecode: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -128,7 +181,16 @@ fn run(
     let mut counter = TcCounter { fps, last: None };
     let need = fmt.frame_bytes();
     let (w_pg, h) = (fmt.width as usize / 2, fmt.height as usize);
+    let mut tapped: Option<(u32, FrameQueue, TapGuard)> = None;
     while !stop.load(Ordering::Relaxed) {
+        let ctl = control();
+        let want = ctl.input.unwrap_or(default_input);
+        if tapped.as_ref().map(|t| t.0) != Some(want) {
+            drop(tapped.take()); // untap the old input first
+            let (q, g) = crate::tap::tap_video(want, &fmt);
+            tapped = Some((want, q, g));
+        }
+        let Some((_, input, _)) = tapped.as_mut() else { continue };
         let Some(frame) = input.next_frame() else {
             std::thread::sleep(Duration::from_millis(2));
             continue;
@@ -139,8 +201,17 @@ fn run(
         }
         let mut pic = Picture { w_pg, h, data: src[..need].to_vec() };
         let tc = format_tc(counter.next(clock_frames(fps)), fps);
-        draw_tc(&mut pic, &mut fonts, &tc, &style.lock());
-        *timecode.lock() = Some(tc);
+        if ctl.enabled {
+            draw_tc(&mut pic, &mut fonts, &tc, &ctl.style);
+        }
+        *timecode.lock() = Some(tc.clone());
+        *OUTPUT.lock() = Some(TcOutput {
+            sender,
+            input: want,
+            enabled: ctl.enabled,
+            timecode: ctl.enabled.then_some(tc),
+            format: fmt.describe(),
+        });
         out.push(Arc::new(pic.data) as FrameRef);
     }
 }

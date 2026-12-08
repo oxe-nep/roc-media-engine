@@ -21,6 +21,8 @@ struct VideoTap {
 
 struct AudioTap {
     device: u32,
+    /// Follow the timecode output's input (`device` is its default).
+    follow_tc: bool,
     ring: AudioRing,
 }
 
@@ -61,6 +63,18 @@ pub fn tap_audio(device: u32, channels: u16) -> (AudioRing, TapGuard) {
     let ring = AudioRing::new(channels);
     AUDIO.lock().push(AudioTap {
         device,
+        follow_tc: false,
+        ring: ring.clone(),
+    });
+    (ring.clone(), TapGuard::Audio(ring))
+}
+
+/// Audio of whichever input the timecode output plays (default `device`).
+pub fn tap_audio_following_tc(device: u32, channels: u16) -> (AudioRing, TapGuard) {
+    let ring = AudioRing::new(channels);
+    AUDIO.lock().push(AudioTap {
+        device,
+        follow_tc: true,
         ring: ring.clone(),
     });
     (ring.clone(), TapGuard::Audio(ring))
@@ -88,7 +102,11 @@ pub fn wants_video(device: u32) -> bool {
 pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
     crate::multiview::offer_audio(device, s32le_8ch);
     let taps = AUDIO.lock();
-    for t in taps.iter().filter(|t| t.device == device) {
+    let tc_input = taps.iter().any(|t| t.follow_tc).then(|| crate::tc_burn::control().input);
+    for t in taps.iter().filter(|t| {
+        let want = if t.follow_tc { tc_input.flatten().unwrap_or(t.device) } else { t.device };
+        want == device
+    }) {
         t.ring.push_s32le_8ch(s32le_8ch);
     }
 }

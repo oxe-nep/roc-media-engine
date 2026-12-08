@@ -148,6 +148,11 @@ async fn main() -> Result<()> {
     let mut extra = axum::Router::new();
     if let (Some(node), Some(nmos_cfg), Some(st)) = (&_nmos, cfg.nmos.clone(), cfg.st2110.clone()) {
         let svc = roc_st2110::start(node.clone(), nmos_cfg, st, cfg.hls_dir.clone()).await;
+        // The ST 2110 timecode output follows the channels' TC settings.
+        {
+            let (o, u) = (orch.clone(), ui.clone());
+            let _ = tokio::task::spawn_blocking(move || ui::tc::restore_st2110(&o, &u)).await;
+        }
         // Multiviewer UMD / REC tally from the channels on `ST 2110 (N)`.
         let o = orch.clone();
         tokio::spawn(async move {

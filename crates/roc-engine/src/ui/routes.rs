@@ -110,7 +110,9 @@ async fn start_stream(
     State(st): State<AppState>,
     Path(id): Path<u32>,
 ) -> Result<Json<Value>, UiError> {
-    if st.ui.workflow_mode(id) == "tc" || st.ui.tc(id).enabled {
+    // ST 2110 TC uses its own sender; encode can run alongside it.
+    let st2110 = tc::st2110_input(st.orch.as_ref(), id).is_some();
+    if !st2110 && (st.ui.workflow_mode(id) == "tc" || st.ui.tc(id).enabled) {
         return Err(UiError::bad("stop TC burn-in before starting encode"));
     }
     let st2 = st.clone();
@@ -1572,9 +1574,8 @@ async fn get_tc_loop(
     if st.orch.channel_config(id).is_err() {
         return Err(UiError::not_found("channel not found"));
     }
-    let meta = st.ui.tc(id);
     let live = st.orch.tc_loop_snapshot(id);
-    Ok(Json(tc::tc_info_json(id, &meta, live.as_ref())))
+    Ok(Json(tc::tc_json(st.orch.as_ref(), st.ui.as_ref(), id, live.as_ref())))
 }
 
 async fn put_tc_loop(
@@ -1645,6 +1646,15 @@ fn put_tc_loop_blocking(st: AppState, id: u32, body: TcLoopBody) -> Result<Json<
     st.ui.set_tc(id, meta);
 
     let hls = st.hls_dir.to_string_lossy().to_string();
+    // ST 2110: the timecode sender takes the new settings at once.
+    if tc::st2110_input(st.orch.as_ref(), id).is_some() {
+        let out = if want {
+            tc::start_tc(st.orch.as_ref(), st.ui.as_ref(), id, &hls)
+        } else {
+            tc::stop_tc(st.orch.as_ref(), st.ui.as_ref(), id)
+        };
+        return Ok(Json(out.map_err(UiError::from)?));
+    }
     let live_running = st
         .orch
         .tc_loop_snapshot(id)
@@ -1702,6 +1712,20 @@ async fn thumb_playout(
     State(st): State<AppState>,
     Path(id): Path<u32>,
 ) -> Result<Response, UiError> {
+    // ST 2110 TC: the timecode sender's own snapshot.
+    if let Some(n) = tc::st2110_input(st.orch.as_ref(), id) {
+        if let Some(o) = roc_st2110::tc_burn::output().filter(|o| o.input == n) {
+            let path = st.hls_dir.join("st2110").join(format!("tx{}.jpg", o.sender));
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                return Ok((
+                    [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")],
+                    bytes,
+                )
+                    .into_response());
+            }
+        }
+        return Err(UiError::not_found("thumb not found"));
+    }
     let dir = st.hls_dir.join("playout").join(id.to_string());
     let bytes = read_complete_thumb(&dir).await.ok_or_else(|| UiError::not_found("thumb not found"))?;
     Ok((

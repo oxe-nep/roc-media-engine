@@ -349,7 +349,7 @@ impl Service {
                     source_dropped = Some(Box::new(move || qd.counts()));
                     crate::tx::Media::Video(pk, Box::new(q))
                 } else if let SenderSource::Tc(n) = source {
-                    let (burn, q) = crate::tc_burn::TcBurn::start(n, &fmt, crate::tc_burn::TcStyle::default())
+                    let (burn, q) = crate::tc_burn::TcBurn::start(s.device, n, &fmt)
                         .map_err(|e| format!("timecode inserter: {e}"))?;
                     tc = Some(burn);
                     snap_queue = Some((fmt.clone(), q.clone()));
@@ -391,7 +391,12 @@ impl Service {
                 }
                 let pk = crate::tx::AudioPacketizer::new(fmt.channels as u16, s.ssrc, roc_nmos::senders::AUDIO_PT);
                 let src: Box<dyn crate::tx::AudioSource> = match source {
-                    SenderSource::Input(n) | SenderSource::Multiview(n) | SenderSource::Tc(n) => {
+                    SenderSource::Tc(n) => {
+                        let (ring, guard) = crate::tap::tap_audio_following_tc(n, fmt.channels as u16);
+                        tap = Some(guard);
+                        Box::new(ring)
+                    }
+                    SenderSource::Input(n) | SenderSource::Multiview(n) => {
                         let (ring, guard) = crate::tap::tap_audio(n, fmt.channels as u16);
                         tap = Some(guard);
                         Box::new(ring)
@@ -496,7 +501,8 @@ impl Service {
         let inputs = self.input_formats();
         for s in senders.iter().filter(|s| s.format == Format::Video) {
             let n = match parse_source(&s.cfg.source) {
-                Ok(SenderSource::Input(n) | SenderSource::Tc(n)) => n,
+                Ok(SenderSource::Input(n)) => n,
+                Ok(SenderSource::Tc(n)) => crate::tc_burn::input_or(n),
                 _ => continue,
             };
             let Some(f) = inputs.get(&n).filter(|f| f.depth == 10) else { continue };

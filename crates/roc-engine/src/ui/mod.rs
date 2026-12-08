@@ -7,7 +7,7 @@ pub mod state;
 mod sysmetrics;
 
 pub use library::safe_file_label;
-mod tc;
+pub(crate) mod tc;
 mod ws;
 
 use std::path::PathBuf;

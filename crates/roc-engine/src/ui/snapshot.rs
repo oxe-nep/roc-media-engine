@@ -415,9 +415,7 @@ pub fn dashboard_snapshot(orch: &Orchestrator, ui: &UiState) -> Value {
             ch.id.to_string(),
             json!({ "mode": ui.workflow_mode(ch.id) }),
         );
-        let meta = ui.tc(ch.id);
-        let live = tc_by_id.get(&ch.id);
-        tc.push(crate::ui::tc::tc_info_json(ch.id, &meta, live));
+        tc.push(crate::ui::tc::tc_json(orch, ui, ch.id, tc_by_id.get(&ch.id)));
     }
     streams.sort_by_key(|v| v.get("id").and_then(|x| x.as_u64()).unwrap_or(0));
     recordings.sort_by_key(|v| v.get("id").and_then(|x| x.as_u64()).unwrap_or(0));
