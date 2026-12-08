@@ -366,6 +366,7 @@ pub(crate) mod tests {
             audio_multicast: vec!["239.0.1.101".into(), "239.1.1.101".into()],
             audio_port: 30000,
             audio_channels: 16,
+                video_format: None,
             enabled: true,
         }];
         let m = Model::build(&c, "test", "1:0".into());

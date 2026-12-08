@@ -39,6 +39,57 @@ impl Default for VideoMode {
 }
 
 impl VideoMode {
+    /// `1080p50`, `1080i50`, `1080p25`, `720p50`, `1080p5994`, `1080i5994`,
+    /// `1080p2997`, `720p5994`, `1080p60`, `1080i60`.
+    pub fn parse(name: &str) -> Option<VideoMode> {
+        let n = name.trim().to_ascii_lowercase();
+        let (h, rest, interlaced) = if let Some(r) = n.strip_prefix("1080i") {
+            (1080, r, true)
+        } else if let Some(r) = n.strip_prefix("1080p") {
+            (1080, r, false)
+        } else if let Some(r) = n.strip_prefix("720p") {
+            (720, r, false)
+        } else {
+            return None;
+        };
+        // Interlaced names give the field rate; the mode keeps the frame rate.
+        let (num, den) = match rest {
+            "50" => (50, 1),
+            "25" => (25, 1),
+            "60" => (60, 1),
+            "30" => (30, 1),
+            "5994" | "59.94" => (60000, 1001),
+            "2997" | "29.97" => (30000, 1001),
+            _ => return None,
+        };
+        let (num, den) = if interlaced {
+            if (num, den) == (50, 1) {
+                (25, 1)
+            } else if (num, den) == (60000, 1001) {
+                (30000, 1001)
+            } else if (num, den) == (60, 1) {
+                (30, 1)
+            } else {
+                return None;
+            }
+        } else {
+            (num, den)
+        };
+        let width = if h == 720 { 1280 } else { 1920 };
+        Some(VideoMode { width, height: h, rate_num: num, rate_den: den, interlaced })
+    }
+
+    /// Short name: `1080i50`, `1080p5994`, …
+    pub fn name(&self) -> String {
+        let field_or_frame = if self.interlaced { 2 } else { 1 };
+        let r = match (self.rate_num * field_or_frame, self.rate_den) {
+            (n, 1) => n.to_string(),
+            (n, 1001) => format!("{}", n * 100 / 1001),
+            (n, d) => format!("{n}/{d}"),
+        };
+        format!("{}{}{}", self.height, if self.interlaced { "i" } else { "p" }, r)
+    }
+
     fn rate(&self) -> String {
         if self.rate_den == 1 { self.rate_num.to_string() } else { format!("{}/{}", self.rate_num, self.rate_den) }
     }
@@ -403,6 +454,7 @@ mod tests {
                 audio_multicast: vec!["239.0.1.101".into(), "239.1.1.101".into()],
                 audio_port: 30000,
                 audio_channels: 16,
+                video_format: None,
                 enabled: true,
             },
             video: VideoMode::default(),
@@ -442,6 +494,19 @@ mod tests {
         let at = sdp(&da, &aa, "1:0", None, false, 127);
         assert!(at.contains("L24/48000/16") && at.contains("SMPTE2110.(ST,ST,ST,ST,ST,ST,ST,ST)"));
         assert!(crate::sdp::check_format(&crate::sdp::parse(&at).unwrap(), Format::Audio).is_ok());
+    }
+
+    #[test]
+    fn video_mode_names() {
+        let i = VideoMode::parse("1080i50").unwrap();
+        assert_eq!((i.rate_num, i.rate_den, i.interlaced), (25, 1, true));
+        assert_eq!(i.name(), "1080i50");
+        assert_eq!(VideoMode::parse("1080p50").unwrap(), VideoMode::default());
+        assert_eq!(VideoMode::parse("1080p5994").unwrap().name(), "1080p5994");
+        assert_eq!(VideoMode::parse("1080i5994").unwrap().name(), "1080i5994");
+        assert_eq!(VideoMode::parse("720p50").unwrap().width, 1280);
+        assert!(VideoMode::parse("1080i25").is_none());
+        assert!(VideoMode::parse("4k").is_none());
     }
 
     #[test]

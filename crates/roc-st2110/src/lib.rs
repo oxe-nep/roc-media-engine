@@ -24,5 +24,7 @@ pub mod tx;
 pub mod gst_sink;
 #[cfg(feature = "gst")]
 pub mod gst_source;
+#[cfg(feature = "gst")]
+pub mod playback;
 
-pub use service::{start, Service};
+pub use service::{set_sender_format, start, Service};

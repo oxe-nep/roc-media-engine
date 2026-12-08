@@ -21,7 +21,13 @@ use crate::ui::tc;
 use crate::ui::AppState;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
+    let r = Router::new();
+    #[cfg(feature = "gst")]
+    let r = r
+        .route("/api/st2110/playback", get(st2110_playback_list))
+        .route("/api/st2110/playback/{sender}", get(st2110_playback_get).post(st2110_playback_cmd))
+        .route("/api/st2110/senders/{device}/format", put(st2110_sender_format));
+    r
         .route("/api/streams", get(list_streams))
         .route("/api/streams/{id}/start", post(start_stream))
         .route("/api/streams/{id}/stop", post(stop_stream))
@@ -1456,6 +1462,93 @@ async fn upload_playout_media(
         })));
     }
     Err(UiError::bad("file field required"))
+}
+
+#[cfg(feature = "gst")]
+#[derive(Debug, Deserialize)]
+struct PlaybackCmdBody {
+    /// `play`, `pause`, `resume`, `stop`, `next` or `jump`.
+    cmd: String,
+    /// Media library ids to play (for `play`).
+    #[serde(default)]
+    media: Vec<String>,
+    /// Item to start at (`play`) or jump to (`jump`).
+    #[serde(default)]
+    index: usize,
+    #[serde(default, rename = "loop")]
+    looping: bool,
+}
+
+#[cfg(feature = "gst")]
+async fn st2110_playback_list() -> Json<Value> {
+    let v: Vec<Value> = roc_st2110::playback::senders()
+        .into_iter()
+        .map(|s| json!({ "sender": s, "status": roc_st2110::playback::status(s) }))
+        .collect();
+    Json(json!({ "senders": v }))
+}
+
+#[cfg(feature = "gst")]
+async fn st2110_playback_get(Path(sender): Path<u32>) -> Result<Json<Value>, UiError> {
+    let st = roc_st2110::playback::status(sender)
+        .ok_or_else(|| UiError::not_found("not a running playback sender"))?;
+    Ok(Json(json!({ "sender": sender, "status": st })))
+}
+
+#[cfg(feature = "gst")]
+async fn st2110_playback_cmd(
+    State(st): State<AppState>,
+    Path(sender): Path<u32>,
+    Json(body): Json<PlaybackCmdBody>,
+) -> Result<Json<Value>, UiError> {
+    use roc_st2110::playback::{Cmd, Item};
+    let cmd = match body.cmd.as_str() {
+        "play" => {
+            let mut items = Vec::new();
+            for id in &body.media {
+                let m = st.playout_media.get(id).ok_or_else(|| UiError::not_found(format!("media {id} not found")))?;
+                let path = st.playout_media.path_for(id).ok_or_else(|| UiError::not_found(format!("media {id} not found")))?;
+                items.push(Item { id: m.id.clone(), name: m.name.clone(), path });
+            }
+            if items.is_empty() {
+                return Err(UiError::bad("play needs at least one media id"));
+            }
+            Cmd::Play { items, index: body.index, looping: body.looping }
+        }
+        "pause" => Cmd::Pause,
+        "resume" => Cmd::Resume,
+        "stop" => Cmd::Stop,
+        "next" => Cmd::Next,
+        "jump" => Cmd::Jump(body.index),
+        other => return Err(UiError::bad(format!("unknown cmd `{other}`"))),
+    };
+    roc_st2110::playback::command(sender, cmd).map_err(UiError::bad)?;
+    // Let the player act before reporting.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    Ok(Json(json!({ "sender": sender, "status": roc_st2110::playback::status(sender) })))
+}
+
+#[cfg(feature = "gst")]
+#[derive(Debug, Deserialize)]
+struct SenderFormatBody {
+    /// `1080i50`, `1080p50`, … or null for the configured format.
+    format: Option<String>,
+}
+
+#[cfg(feature = "gst")]
+async fn st2110_sender_format(
+    Path(device): Path<u32>,
+    Json(body): Json<SenderFormatBody>,
+) -> Result<Json<Value>, UiError> {
+    let mode = match body.format.as_deref() {
+        None | Some("") => None,
+        Some(f) => Some(
+            roc_nmos::senders::VideoMode::parse(f)
+                .ok_or_else(|| UiError::bad(format!("unknown format `{f}` (e.g. 1080i50, 1080p50)")))?,
+        ),
+    };
+    roc_st2110::set_sender_format(device, mode);
+    Ok(Json(json!({ "device": device, "format": mode.map(|m| m.name()) })))
 }
 
 async fn delete_playout_media(

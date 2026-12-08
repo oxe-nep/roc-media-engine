@@ -152,7 +152,12 @@ impl AudioRing {
         self.inner.lock().underruns
     }
 
-    fn push_s32le_8ch(&self, chunk: &[u8]) {
+    /// Frames buffered and not yet played.
+    pub fn buffered_frames(&self) -> usize {
+        self.inner.lock().bytes.len() / self.frame_bytes()
+    }
+
+    pub(crate) fn push_s32le_8ch(&self, chunk: &[u8]) {
         let fb = self.frame_bytes();
         let mut out = Vec::with_capacity(chunk.len() / FRAME_S32_8CH * fb);
         for frame in chunk.chunks_exact(FRAME_S32_8CH) {

@@ -141,7 +141,8 @@ pub struct NmosSender {
     /// Device number (1-based) the senders appear on.
     pub device: u32,
     /// `test` (bars, tone, ident + time), `channel:N` (channel N's picture
-    /// and sound) or `multiview`.
+    /// and sound), `tc:N` (channel N with timecode), `multiview` or
+    /// `playback` (files from the media library).
     #[serde(default = "default_sender_source")]
     pub source: String,
     /// Text on the test signal; default `"{node_label} TX {device}"`.
@@ -158,6 +159,10 @@ pub struct NmosSender {
     /// Audio channels (L24, 48 kHz, 125 µs packets).
     #[serde(default = "default_sender_audio_channels")]
     pub audio_channels: u16,
+    /// Video format, e.g. `1080i50` or `1080p50` (default 1080p50). Senders
+    /// that play out an input (`channel:N`, `tc:N`) follow the input instead.
+    #[serde(default)]
+    pub video_format: Option<String>,
     /// Send from start-up until a controller says otherwise (IS-05 master_enable).
     #[serde(default = "default_true")]
     pub enabled: bool,

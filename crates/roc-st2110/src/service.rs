@@ -31,6 +31,10 @@ struct Sending {
     /// Owns the source pipeline, if any; dropped after the stream stops.
     #[cfg(feature = "gst")]
     _picture: Option<crate::gst_source::PictureSource>,
+    #[cfg(feature = "gst")]
+    _player: Option<crate::playback::Player>,
+    #[cfg(feature = "gst")]
+    _player_audio: Option<crate::playback::AudioGuard>,
     /// Pass-through tap on a receiver, removed when the stream stops.
     _tap: Option<crate::tap::TapGuard>,
     /// Multiviewer compositor, stopped when the stream stops.
@@ -39,6 +43,24 @@ struct Sending {
     /// 1 fps JPEG of the output.
     #[cfg(feature = "gst")]
     _snapshot: Option<crate::gst_sink::TxSnapshot>,
+}
+
+static SENDER_FORMATS: std::sync::LazyLock<Mutex<std::collections::HashMap<u32, roc_nmos::senders::VideoMode>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Set the video format of sender device `device` (one with a fixed format:
+/// test, multiview, playback); `None` = back to the configured one. Applied
+/// within a second (the stream restarts with the new SDP).
+pub fn set_sender_format(device: u32, mode: Option<roc_nmos::senders::VideoMode>) {
+    let mut m = SENDER_FORMATS.lock();
+    match mode {
+        Some(v) => m.insert(device, v),
+        None => m.remove(&device),
+    };
+}
+
+fn sender_format(device: u32) -> Option<roc_nmos::senders::VideoMode> {
+    SENDER_FORMATS.lock().get(&device).copied()
 }
 
 /// What a sender plays out.
@@ -51,6 +73,8 @@ enum SenderSource {
     Multiview(u32),
     /// Input N with time-of-day timecode burnt in.
     Tc(u32),
+    /// Files from the media library.
+    Playback,
 }
 
 fn parse_source(s: &str) -> Result<SenderSource, String> {
@@ -64,6 +88,9 @@ fn parse_source(s: &str) -> Result<SenderSource, String> {
     if let Some(n) = s.strip_prefix("multiview:") {
         return n.trim().parse().map(SenderSource::Multiview).map_err(|_| format!("bad source `{s}`"));
     }
+    if s == "playback" {
+        return Ok(SenderSource::Playback);
+    }
     if let Some(n) = s.strip_prefix("tc:") {
         return n.trim().parse().map(SenderSource::Tc).map_err(|_| format!("bad source `{s}`"));
     }
@@ -72,7 +99,7 @@ fn parse_source(s: &str) -> Result<SenderSource, String> {
             return n.trim().parse().map(SenderSource::Input).map_err(|_| format!("bad source `{s}`"));
         }
     }
-    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N` or `multiview[:N]`)"))
+    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N`, `multiview[:N]` or `playback`)"))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -331,6 +358,10 @@ impl Service {
         let source = parse_source(&s.cfg.source)?;
         #[cfg(feature = "gst")]
         let mut picture = None;
+        #[cfg(feature = "gst")]
+        let mut player = None;
+        #[cfg(feature = "gst")]
+        let mut player_audio = None;
         let mut tap = None;
         let mut mv = None;
         let mut tc = None;
@@ -348,6 +379,18 @@ impl Service {
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
                     crate::tx::Media::Video(pk, Box::new(q))
+                } else if source == SenderSource::Playback {
+                    #[cfg(feature = "gst")]
+                    {
+                        let (p, q) = crate::playback::Player::start(s.device, &fmt).map_err(|e| format!("{e:#}"))?;
+                        player = Some(p);
+                        snap_queue = Some((fmt.clone(), q.clone()));
+                        let qd = q.clone();
+                        source_dropped = Some(Box::new(move || qd.counts()));
+                        crate::tx::Media::Video(pk, Box::new(q))
+                    }
+                    #[cfg(not(feature = "gst"))]
+                    return Err("playback needs the gst feature".into());
                 } else if let SenderSource::Tc(n) = source {
                     let (burn, q) = crate::tc_burn::TcBurn::start(s.device, n, &fmt)
                         .map_err(|e| format!("timecode inserter: {e}"))?;
@@ -402,6 +445,14 @@ impl Service {
                         Box::new(ring)
                     }
                     SenderSource::Test => Box::new(crate::tx::ToneSource::new(fmt.channels as u16)),
+                    #[cfg(feature = "gst")]
+                    SenderSource::Playback => {
+                        let (ring, guard) = crate::playback::audio(s.device, fmt.channels as u16);
+                        player_audio = Some(guard);
+                        Box::new(ring)
+                    }
+                    #[cfg(not(feature = "gst"))]
+                    SenderSource::Playback => Box::new(crate::tx::ToneSource::new(fmt.channels as u16)),
                 };
                 crate::tx::Media::Audio(pk, src)
             }
@@ -428,6 +479,10 @@ impl Service {
             status,
             #[cfg(feature = "gst")]
             _picture: picture,
+            #[cfg(feature = "gst")]
+            _player: player,
+            #[cfg(feature = "gst")]
+            _player_audio: player_audio,
             _tap: tap,
             _mv: mv,
             tc,
@@ -503,7 +558,16 @@ impl Service {
             let n = match parse_source(&s.cfg.source) {
                 Ok(SenderSource::Input(n)) => n,
                 Ok(SenderSource::Tc(n)) => crate::tc_burn::input_or(n),
-                _ => continue,
+                _ => {
+                    // Fixed format: set through the API, else the config, else 1080p50.
+                    let mode = sender_format(s.device)
+                        .or_else(|| s.cfg.video_format.as_deref().and_then(roc_nmos::senders::VideoMode::parse))
+                        .unwrap_or_default();
+                    if node.set_sender_video(s.device, mode) {
+                        tracing::info!(sender = s.device, format = %mode.name(), "ST 2110 sender format set");
+                    }
+                    continue;
+                }
             };
             let Some(f) = inputs.get(&n).filter(|f| f.depth == 10) else { continue };
             let mode = roc_nmos::senders::VideoMode {
