@@ -215,6 +215,9 @@ impl IpSenderArm {
 
 /// Status for a configured device name (`"DeckLink IP 100G (5)"` / `"5"`).
 pub fn card_status_for_device(device: &str) -> Option<CardStatus> {
+    if let Some(n) = crate::st2110_input_number(device) {
+        return Some(crate::st2110_card_status(n));
+    }
     card_status(crate::describe::decklink_device_number(device))
 }
 

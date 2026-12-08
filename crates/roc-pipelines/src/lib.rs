@@ -7,6 +7,7 @@ mod launch_safe;
 mod preview_sig;
 mod signal_format;
 mod state;
+mod st2110_input;
 mod traits;
 
 pub use card_status::*;
@@ -15,6 +16,7 @@ pub use dnxhd::*;
 pub use launch_safe::*;
 pub use preview_sig::*;
 pub use signal_format::*;
+pub use st2110_input::*;
 pub use state::*;
 pub use traits::*;
 

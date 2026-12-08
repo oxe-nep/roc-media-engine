@@ -128,15 +128,49 @@ impl Rx {
 const PUBLISH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[cfg_attr(not(feature = "dpdk"), allow(dead_code))]
-fn publish(status: &Mutex<StreamStatus>, stats: &AsmStats, last: &mut (Instant, u64)) {
+fn publish(
+    device: u32,
+    fmt: &VideoFormat,
+    status: &Mutex<StreamStatus>,
+    stats: &AsmStats,
+    last: &mut (Instant, u64),
+) {
     let now = Instant::now();
     let dt = now.duration_since(last.0).as_secs_f64();
-    let mut s = status.lock();
-    if dt > 0.0 {
-        s.frames_per_sec = (stats.frames - last.1) as f64 / dt;
+    let receiving = stats.frames > last.1;
+    {
+        let mut s = status.lock();
+        if dt > 0.0 {
+            s.frames_per_sec = (stats.frames - last.1) as f64 / dt;
+        }
+        s.stats = stats.clone();
     }
-    s.stats = stats.clone();
     *last = (now, stats.frames);
+    publish_input(device, fmt, receiving);
+}
+
+/// Report format + liveness to the capture side (channel `device: ST 2110 (N)`).
+pub(crate) fn publish_input(device: u32, fmt: &VideoFormat, receiving: bool) {
+    let mode = roc_pipelines::mode_from_geometry(
+        fmt.width as i32,
+        fmt.height as i32,
+        fmt.rate_num as i32,
+        fmt.rate_den as i32,
+        fmt.interlaced,
+    );
+    roc_pipelines::publish_st2110_input(
+        device,
+        Some(roc_pipelines::St2110Input {
+            mode,
+            gst_format: fmt.gst_format(),
+            width: fmt.width,
+            height: fmt.height,
+            rate_num: fmt.rate_num,
+            rate_den: fmt.rate_den,
+            receiving,
+            updated: Instant::now(),
+        }),
+    );
 }
 
 #[cfg(not(feature = "dpdk"))]
@@ -351,7 +385,7 @@ mod dpdk {
                     unsafe { roc_dpdk_free_bulk(bufs.as_mut_ptr(), n as u32) };
                 }
                 if s.last.0.elapsed() >= PUBLISH_EVERY {
-                    publish(&s.status, &s.asm.stats, &mut s.last);
+                    publish(s.device, s.asm.format(), &s.status, &s.asm.stats, &mut s.last);
                 }
             }
 
@@ -420,6 +454,7 @@ mod dpdk {
             s.running = true;
             s.error = None;
         }
+        publish_input(spec.device, &spec.format, false);
         streams.push(Active {
             device: spec.device,
             queue,
@@ -459,6 +494,7 @@ mod dpdk {
             st.frames_per_sec = 0.0;
             st.stats = s.asm.stats.clone();
         }
+        roc_pipelines::publish_st2110_input(s.device, None);
         tracing::info!(device = s.device, frames = s.asm.stats.frames, "ST 2110: video receive stopped");
         free_queues.push(s.queue);
     }

@@ -77,7 +77,40 @@ pub fn decklink_device_number(device: &str) -> u32 {
 }
 
 fn decklink_src(device: &str, mode: &str) -> String {
+    if let Some(n) = crate::st2110_input_number(device) {
+        return st2110_src(n, mode);
+    }
     decklink_src_opts(device, mode, true)
+}
+
+/// ST 2110 receiver `n` as capture source (frames from roc-st2110 via
+/// `intervideosink`). Named `dlsrc` so format/bit-depth readers work as for
+/// DeckLink. The caps pin the locked mode; `videoconvert ! videoscale` absorb a
+/// format change on the wire until the card-status follower relaunches in the
+/// new mode. Without frames for 1 s `intervideosrc` sends black.
+fn st2110_src(n: u32, mode: &str) -> String {
+    let live = crate::st2110_input(n);
+    let (w, h, num, den, format) = match (&live, crate::mode_geometry(mode)) {
+        (Some(i), _) if i.mode == Some(mode) => (i.width, i.height, i.rate_num, i.rate_den, i.gst_format),
+        (live, Some((w, h, num, den, _))) => {
+            (w, h, num, den, live.as_ref().map(|i| i.gst_format).unwrap_or("UYVP"))
+        }
+        (_, None) => (1920, 1080, 50, 1, "UYVP"),
+    };
+    format!(
+        "intervideosrc name=dlsrc channel={chan} timeout=1000000000 !          videoconvert ! videoscale !          video/x-raw,format={format},width={w},height={h},framerate={num}/{den}",
+        chan = crate::st2110_inter_channel(n),
+    )
+}
+
+/// 8-channel 48 kHz audio for a capture graph: DeckLink embedded audio, or
+/// silence for ST 2110 inputs (2110-30 receive is not implemented yet).
+fn capture_audio_src(device: &str) -> String {
+    if crate::is_st2110_device(device) {
+        return "audiotestsrc name=st2110_audio is-live=true wave=silence samplesperbuffer=960 !                 audio/x-raw,format=S32LE,channels=8,rate=48000,layout=interleaved,channel-mask=(bitmask)0x0"
+            .to_string();
+    }
+    format!("decklinkaudiosrc device-number={} channels=8", decklink_device_number(device))
 }
 
 /// `drop_no_signal`: when true the source delivers nothing while the input
@@ -613,12 +646,12 @@ pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
         || opts.udp_egress.is_some()
         || opts.srt_url.is_some();
     let (audio_src, meter) = if need_audio {
-        let num = decklink_device_number(&opts.device);
         (
             format!(
-                "decklinkaudiosrc device-number={num} channels=8 ! \
+                "{asrc} ! \
                  audioconvert ! audio/x-raw,channels=8,rate=48000,layout=interleaved ! \
-                 tee name=a allow-not-linked=true"
+                 tee name=a allow-not-linked=true",
+                asrc = capture_audio_src(&opts.device),
             ),
             meter_branch().to_string(),
         )
@@ -990,6 +1023,37 @@ mod tests {
         assert!(m0.starts_with("<<1.0, 0.0>, <0.0, 1.0>, <0.0, 0.0>"));
         let m2 = stereo_into_8ch_matrix(2);
         assert!(m2.contains("<0.0, 0.0>, <0.0, 0.0>, <1.0, 0.0>, <0.0, 1.0>"));
+    }
+
+    #[test]
+    fn st2110_channel_reads_receiver_not_decklink() {
+        let mut preset = EncodePreset {
+            label: "HQ".into(),
+            video_codec: "nvh264enc".into(),
+            video_bitrate: "12M".into(),
+            video_maxrate: None,
+            video_bufsize: None,
+            video_preset: "low-latency-hq".into(),
+            video_gop: 50,
+            audio_bitrate: "192k".into(),
+            audio_channels: 8,
+        };
+        preset.normalize_for_gst();
+        let launch = build_capture_encode_once_launch(&CaptureLaunchOpts {
+            device: "ST 2110 (3)".into(),
+            mode: "1080i50".into(),
+            preset,
+            preview_path: Some("/tmp/hls/3/preview.m3u8".into()),
+            record_path: None,
+            srt_url: None,
+            udp_egress: Some("udp://239.255.28.1:21001".into()),
+            with_tee_preview: true,
+        });
+        assert!(!launch.contains("decklink"), "{launch}");
+        assert!(launch.contains("intervideosrc name=dlsrc channel=st2110-rx3"));
+        assert!(launch.contains("width=1920,height=1080,framerate=25/1"));
+        assert!(launch.contains("audiotestsrc name=st2110_audio"));
+        assert!(launch.contains("tee name=a"));
     }
 
     #[test]

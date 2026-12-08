@@ -952,7 +952,7 @@ impl PipelineBackend for GstBackend {
         }
 
         let card = if is_auto_mode(&configured) {
-            crate::card_status(crate::describe::decklink_device_number(&device))
+            crate::card_status_for_device(&device)
         } else {
             None
         };

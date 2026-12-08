@@ -264,6 +264,7 @@ mod gst_probe {
             } else if let Ok(fmt) = s.get::<&str>("format") {
                 let f = fmt.to_ascii_uppercase();
                 if f.contains("V210")
+                    || f.contains("UYVP")
                     || f.contains("R210")
                     || f.contains("P010")
                     || f.contains("Y210")

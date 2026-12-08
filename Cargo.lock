@@ -1299,6 +1299,7 @@ dependencies = [
  "parking_lot",
  "roc-config",
  "roc-nmos",
+ "roc-pipelines",
  "serde",
  "serde_json",
  "tokio",

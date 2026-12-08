@@ -2489,6 +2489,11 @@ impl ChannelPipeline {
     /// DeckLink `signal` property: true when a valid input is present.
     /// `None` if the source has no such property (non-DeckLink graph).
     fn decklink_signal_present(&self) -> Option<bool> {
+        if let Some(n) = crate::st2110_input_number(&self.device) {
+            // ST 2110 input: "signal" = frames arriving from the receiver.
+            self.pipeline.as_ref()?;
+            return Some(crate::st2110_card_status(n).locked);
+        }
         let dl = self.pipeline.as_ref()?.by_name("dlsrc")?;
         if dl.find_property("signal").is_none() {
             return None;
