@@ -17,6 +17,7 @@ pub mod rx;
 mod service;
 pub mod stream;
 pub mod tap;
+pub mod tc_burn;
 pub mod tx;
 
 #[cfg(feature = "gst")]

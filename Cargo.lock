@@ -1319,6 +1319,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "cc",
+ "chrono",
  "gstreamer",
  "gstreamer-app",
  "libc",

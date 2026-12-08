@@ -28,6 +28,7 @@ tracing.workspace = true
 libc = { version = "0.2", optional = true }
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
+chrono.workspace = true
 ab_glyph = "0.2"
 
 [build-dependencies]

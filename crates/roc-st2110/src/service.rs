@@ -35,6 +35,7 @@ struct Sending {
     _tap: Option<crate::tap::TapGuard>,
     /// Multiviewer compositor, stopped when the stream stops.
     _mv: Option<crate::multiview::Multiview>,
+    tc: Option<crate::tc_burn::TcBurn>,
     /// 1 fps JPEG of the output.
     #[cfg(feature = "gst")]
     _snapshot: Option<crate::gst_sink::TxSnapshot>,
@@ -48,6 +49,8 @@ enum SenderSource {
     Input(u32),
     /// 4×4 mosaic of inputs N..N+15 (sound from input N).
     Multiview(u32),
+    /// Input N with time-of-day timecode burnt in.
+    Tc(u32),
 }
 
 fn parse_source(s: &str) -> Result<SenderSource, String> {
@@ -61,12 +64,15 @@ fn parse_source(s: &str) -> Result<SenderSource, String> {
     if let Some(n) = s.strip_prefix("multiview:") {
         return n.trim().parse().map(SenderSource::Multiview).map_err(|_| format!("bad source `{s}`"));
     }
+    if let Some(n) = s.strip_prefix("tc:") {
+        return n.trim().parse().map(SenderSource::Tc).map_err(|_| format!("bad source `{s}`"));
+    }
     for prefix in ["channel:", "rx:", "input:"] {
         if let Some(n) = s.strip_prefix(prefix) {
             return n.trim().parse().map(SenderSource::Input).map_err(|_| format!("bad source `{s}`"));
         }
     }
-    Err(format!("source `{s}` is not available (use `test`, `channel:N` or `multiview[:N]`)"))
+    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N` or `multiview[:N]`)"))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -327,6 +333,7 @@ impl Service {
         let mut picture = None;
         let mut tap = None;
         let mut mv = None;
+        let mut tc = None;
         let mut snap_queue: Option<(crate::format::VideoFormat, crate::tx::FrameQueue)> = None;
         let mut source_dropped: Option<Box<dyn Fn() -> (u64, u64) + Send>> = None;
         let media = match kind {
@@ -337,6 +344,14 @@ impl Service {
                     let devices: Vec<u32> = (first..first + 16).collect();
                     let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.busy_cpus.clone())?;
                     mv = Some(m);
+                    snap_queue = Some((fmt.clone(), q.clone()));
+                    let qd = q.clone();
+                    source_dropped = Some(Box::new(move || qd.counts()));
+                    crate::tx::Media::Video(pk, Box::new(q))
+                } else if let SenderSource::Tc(n) = source {
+                    let (burn, q) = crate::tc_burn::TcBurn::start(n, &fmt, crate::tc_burn::TcStyle::default())
+                        .map_err(|e| format!("timecode inserter: {e}"))?;
+                    tc = Some(burn);
                     snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
@@ -376,7 +391,7 @@ impl Service {
                 }
                 let pk = crate::tx::AudioPacketizer::new(fmt.channels as u16, s.ssrc, roc_nmos::senders::AUDIO_PT);
                 let src: Box<dyn crate::tx::AudioSource> = match source {
-                    SenderSource::Input(n) | SenderSource::Multiview(n) => {
+                    SenderSource::Input(n) | SenderSource::Multiview(n) | SenderSource::Tc(n) => {
                         let (ring, guard) = crate::tap::tap_audio(n, fmt.channels as u16);
                         tap = Some(guard);
                         Box::new(ring)
@@ -410,6 +425,7 @@ impl Service {
             _picture: picture,
             _tap: tap,
             _mv: mv,
+            tc,
             #[cfg(feature = "gst")]
             _snapshot: snapshot,
         };
@@ -497,6 +513,7 @@ impl Service {
                     "kind": kind,
                     "sender_id": r.sender.sender_id,
                     "source": r.sender.cfg.source,
+                    "timecode": r.tc.as_ref().and_then(|t| t.timecode.lock().clone()),
                     "snapshot": match kind {
                         Kind::Video => self.snapshot_dir.as_ref().map(|_| format!("/hls/st2110/tx{dev}.jpg")),
                         Kind::Audio => None,

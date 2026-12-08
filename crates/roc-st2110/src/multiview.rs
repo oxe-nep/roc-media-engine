@@ -29,11 +29,11 @@ const STALE: Duration = Duration::from_millis(400);
 
 /// 10-bit YCbCr (BT.709 limited range).
 #[derive(Clone, Copy)]
-struct Color(u16, u16, u16);
+pub(crate) struct Color(pub u16, pub u16, pub u16);
 
 const BLACK: Color = Color(64, 512, 512);
 const PANEL: Color = Color(120, 512, 512);
-const WHITE: Color = Color(940, 512, 512);
+pub(crate) const WHITE: Color = Color(940, 512, 512);
 const GREEN: Color = Color(690, 167, 105);
 const YELLOW: Color = Color(877, 64, 553);
 const RED: Color = Color(250, 409, 960);
@@ -60,11 +60,11 @@ fn write_pg(p: &mut [u8], cb: u16, y0: u16, cr: u16, y1: u16) {
 }
 
 /// A 10-bit UYVP picture (the output canvas or one tile).
-struct Picture {
+pub(crate) struct Picture {
     /// Width in pgroups (2 pixels each).
-    w_pg: usize,
-    h: usize,
-    data: Vec<u8>,
+    pub w_pg: usize,
+    pub h: usize,
+    pub data: Vec<u8>,
 }
 
 impl Picture {
@@ -79,7 +79,21 @@ impl Picture {
     }
 
     /// Fill pgroups [x, x+w) × rows [y, y+h), clipped.
-    fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, c: Color) {
+    /// Darken a box towards black by `amount` (0 = unchanged, 1 = black, neutral chroma).
+    pub(crate) fn dim(&mut self, x: usize, y: usize, w: usize, h: usize, amount: f32) {
+        let stride = self.stride();
+        let k = ((1.0 - amount.clamp(0.0, 1.0)) * 256.0) as i32;
+        let f = |v: u16, base: i32| (base + ((v as i32 - base) * k >> 8)) as u16;
+        for row in y..(y + h).min(self.h) {
+            for col in x..(x + w).min(self.w_pg) {
+                let o = row * stride + col * 5;
+                let [cb, y0, cr, y1] = read_pg(&self.data[o..o + 5], 10);
+                write_pg(&mut self.data[o..o + 5], f(cb, 512), f(y0, 64), f(cr, 512), f(y1, 64));
+            }
+        }
+    }
+
+    pub(crate) fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, c: Color) {
         let mut pg = [0u8; 5];
         write_pg(&mut pg, c.1, c.0, c.2, c.0);
         let stride = self.stride();
@@ -94,14 +108,14 @@ impl Picture {
 
 /// Anti-aliased text: rendered once per (text, size, weight) from a system
 /// TrueType font, then blended; falls back to the 5×7 bitmap font.
-struct Mask {
+pub(crate) struct Mask {
     /// Width in pixels (even), height in rows, coverage 0..255.
-    w: usize,
-    h: usize,
+    pub w: usize,
+    pub h: usize,
     a: Vec<u8>,
 }
 
-struct Fonts {
+pub(crate) struct Fonts {
     bold: Option<ab_glyph::FontArc>,
     regular: Option<ab_glyph::FontArc>,
     cache: std::collections::HashMap<(String, u32, bool), Mask>,
@@ -121,7 +135,7 @@ fn load_font(paths: &[&str]) -> Option<ab_glyph::FontArc> {
 }
 
 impl Fonts {
-    fn load() -> Fonts {
+    pub(crate) fn load() -> Fonts {
         let bold = load_font(BOLD_FONTS);
         if bold.is_none() {
             tracing::warn!("multiviewer: no TrueType font found; using the bitmap font");
@@ -129,7 +143,7 @@ impl Fonts {
         Fonts { bold, regular: load_font(REGULAR_FONTS), cache: Default::default() }
     }
 
-    fn mask(&mut self, text: &str, px: f32, bold: bool) -> &Mask {
+    pub(crate) fn mask(&mut self, text: &str, px: f32, bold: bool) -> &Mask {
         let key = (text.to_string(), px as u32, bold);
         if !self.cache.contains_key(&key) {
             let font = if bold { self.bold.as_ref() } else { self.regular.as_ref().or(self.bold.as_ref()) };
@@ -203,7 +217,7 @@ fn bitmap_text(text: &str, s: usize) -> Mask {
 
 impl Picture {
     /// Blend `m` in colour `c` at pixel (x, y) (x rounded down to even).
-    fn draw_mask(&mut self, x: usize, y: usize, m: &Mask, c: Color) {
+    pub(crate) fn draw_mask(&mut self, x: usize, y: usize, m: &Mask, c: Color) {
         let x_pg = x / 2;
         let stride = self.stride();
         for r in 0..m.h {
