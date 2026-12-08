@@ -1690,8 +1690,7 @@ async fn thumb(
     Path(id): Path<u32>,
 ) -> Result<Response, UiError> {
     let dir = st.hls_dir.join(id.to_string());
-    let path = newest_thumb(&dir).ok_or_else(|| UiError::not_found("thumb not found"))?;
-    let bytes = tokio::fs::read(&path).await.map_err(UiError::from)?;
+    let bytes = read_complete_thumb(&dir).await.ok_or_else(|| UiError::not_found("thumb not found"))?;
     Ok((
         [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")],
         bytes,
@@ -1704,8 +1703,7 @@ async fn thumb_playout(
     Path(id): Path<u32>,
 ) -> Result<Response, UiError> {
     let dir = st.hls_dir.join("playout").join(id.to_string());
-    let path = newest_thumb(&dir).ok_or_else(|| UiError::not_found("thumb not found"))?;
-    let bytes = tokio::fs::read(&path).await.map_err(UiError::from)?;
+    let bytes = read_complete_thumb(&dir).await.ok_or_else(|| UiError::not_found("thumb not found"))?;
     Ok((
         [(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "no-store")],
         bytes,
@@ -1713,27 +1711,49 @@ async fn thumb_playout(
         .into_response())
 }
 
-fn newest_thumb(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+/// Rolling JPEG thumbs, newest first. They rotate constantly (multifilesink
+/// deletes the oldest as it writes the next), so any entry may vanish or still
+/// be half written by the time it is read.
+fn thumbs_newest_first(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let fixed = dir.join("thumb.jpg");
     if fixed.is_file() {
-        return Some(fixed);
+        return vec![fixed];
     }
-    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-    let rd = std::fs::read_dir(dir).ok()?;
-    for ent in rd.flatten() {
-        let name = ent.file_name();
-        let n = name.to_string_lossy();
-        if !(n.starts_with("thumb") && n.ends_with(".jpg")) {
-            continue;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .filter(|ent| {
+            let n = ent.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with("thumb") && n.ends_with(".jpg")
+        })
+        .filter_map(|ent| Some((ent.metadata().ok()?.modified().ok()?, ent.path())))
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A whole JPEG: starts with SOI and ends with EOI.
+fn jpeg_complete(b: &[u8]) -> bool {
+    b.len() > 4 && b.starts_with(&[0xFF, 0xD8]) && b.ends_with(&[0xFF, 0xD9])
+}
+
+/// The newest thumb that is completely written. A torn (half-written) JPEG
+/// renders as a partly black frame in the grid, and a vanished file was a 500.
+async fn read_complete_thumb(dir: &std::path::Path) -> Option<Vec<u8>> {
+    for _attempt in 0..2 {
+        for path in thumbs_newest_first(dir) {
+            if let Ok(bytes) = tokio::fs::read(&path).await {
+                if jpeg_complete(&bytes) {
+                    return Some(bytes);
+                }
+            }
         }
-        // Thumbs rotate constantly; an entry can vanish between readdir and stat.
-        let Ok(meta) = ent.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
-        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
-            best = Some((modified, ent.path()));
-        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    best.map(|(_, p)| p)
+    None
 }
 
 pub struct UiError {

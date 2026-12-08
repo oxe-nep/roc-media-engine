@@ -305,14 +305,15 @@ fn meter_branch() -> &'static str {
 
 /// 1 fps JPEG thumbnail for the encode grid (`/thumb/{id}`).
 fn thumb_jpeg_branch(hls_dir: &str) -> String {
-    // max-files=1 + %05d keeps a single rolling frame; API serves newest match.
+    // max-files=2 + %05d keeps the last two frames, so a complete JPEG always
+    // exists while the next one is written; the API serves the newest complete one.
     let loc = format!("{hls_dir}/thumb%05d.jpg");
     format!(
         "t. ! queue max-size-buffers=2 leaky=downstream ! \
          videoconvert ! videoscale ! videorate skip-to-first=true ! \
          video/x-raw,width=640,height=360,framerate=1/1 ! \
          jpegenc quality=80 idct-method=float ! \
-         multifilesink location=\"{loc}\" max-files=1 next-file=buffer \
+         multifilesink location=\"{loc}\" max-files=2 next-file=buffer \
          post-messages=false sync=false async=false"
     )
 }
@@ -811,7 +812,7 @@ pub fn build_playout_launch(opts: &PlayoutLaunchOpts) -> String {
                videoconvert ! videoscale ! videorate skip-to-first=true ! \
                video/x-raw,width=640,height=360,framerate=1/1 ! \
                jpegenc quality=80 idct-method=float ! \
-               multifilesink location=\"{thumb}\" max-files=1 next-file=buffer \
+               multifilesink location=\"{thumb}\" max-files=2 next-file=buffer \
                post-messages=false sync=false async=false"
         )
     } else {
@@ -986,7 +987,7 @@ pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
                videoconvert ! videoscale ! videorate skip-to-first=true ! \
                video/x-raw,width=640,height=360,framerate=1/1 ! \
                jpegenc quality=80 idct-method=float ! \
-               multifilesink location=\"{loc}\" max-files=1 next-file=buffer \
+               multifilesink location=\"{loc}\" max-files=2 next-file=buffer \
                post-messages=false sync=false async=false"
         )
     } else {
