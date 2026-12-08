@@ -53,6 +53,7 @@ pub struct FrameQueue {
 struct FrameQueueInner {
     frames: VecDeque<Arc<[u8]>>,
     dropped: u64,
+    pushed: u64,
 }
 
 impl FrameQueue {
@@ -60,6 +61,7 @@ impl FrameQueue {
 
     pub fn push(&self, f: Arc<[u8]>) {
         let mut q = self.inner.lock();
+        q.pushed += 1;
         if q.frames.len() >= Self::DEPTH {
             q.frames.pop_front();
             q.dropped += 1;
@@ -67,8 +69,24 @@ impl FrameQueue {
         q.frames.push_back(f);
     }
 
-    pub fn dropped(&self) -> u64 {
-        self.inner.lock().dropped
+    /// Frames waiting.
+    pub fn len(&self) -> usize {
+        self.inner.lock().frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Same underlying queue.
+    pub fn same(&self, other: &FrameQueue) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// (frames produced, frames dropped because the queue was full).
+    pub fn counts(&self) -> (u64, u64) {
+        let q = self.inner.lock();
+        (q.pushed, q.dropped)
     }
 }
 
@@ -381,8 +399,8 @@ pub struct TxStart {
     pub legs: Vec<Option<TxLegSpec>>,
     pub media: Media,
     pub status: Arc<Mutex<SendStatus>>,
-    /// The source's own count of frames it dropped (it ran ahead).
-    pub source_dropped: Option<Box<dyn Fn() -> u64 + Send>>,
+    /// The source's own counts: (frames produced, dropped because it ran ahead).
+    pub source_dropped: Option<Box<dyn Fn() -> (u64, u64) + Send>>,
 }
 
 /// Transmit status of one sender stream, for the API.
@@ -394,7 +412,8 @@ pub struct SendStatus {
     /// Video: frames sent / sent again because the source had no new one.
     pub frames: u64,
     pub repeated: u64,
-    /// Frames the source made that were never sent (it ran ahead).
+    /// Frames the source made, and those never sent (it ran ahead).
+    pub source_frames: u64,
     pub source_dropped: u64,
     /// Packets (audio) or frames (video) skipped because the thread fell behind.
     pub skipped: u64,
@@ -453,8 +472,8 @@ pub(crate) mod dpdk {
         pub legs: Vec<Leg>,
         pub media: Media,
         pub status: Arc<Mutex<SendStatus>>,
-        /// Called with the source's own drop count when publishing.
-        pub source_dropped: Option<Box<dyn Fn() -> u64 + Send>>,
+        /// The source's own (produced, dropped) counts, read when publishing.
+        pub source_dropped: Option<Box<dyn Fn() -> (u64, u64) + Send>>,
         started: bool,
         packets: u64,
         bytes: u64,
@@ -469,7 +488,7 @@ pub(crate) mod dpdk {
             legs: Vec<Leg>,
             media: Media,
             status: Arc<Mutex<SendStatus>>,
-            source_dropped: Option<Box<dyn Fn() -> u64 + Send>>,
+            source_dropped: Option<Box<dyn Fn() -> (u64, u64) + Send>>,
         ) -> Self {
             Active {
                 key,
@@ -535,7 +554,7 @@ pub(crate) mod dpdk {
                 Media::Audio(p, _) => st.skipped = p.skipped,
             }
             if let Some(f) = &self.source_dropped {
-                st.source_dropped = f();
+                (st.source_frames, st.source_dropped) = f();
             }
         }
 

@@ -15,6 +15,7 @@ gst = ["dep:gstreamer", "dep:gstreamer-app", "roc-pipelines/gst"]
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 parking_lot.workspace = true
 roc-config.workspace = true
 roc-nmos.workspace = true

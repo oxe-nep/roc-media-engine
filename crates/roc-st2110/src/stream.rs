@@ -203,6 +203,8 @@ const OK_AFTER_S: u64 = 10;
 
 pub struct VideoDepay {
     device: u32,
+    /// For pass-through taps (the assembler is mutably borrowed while emitting).
+    fmt: VideoFormat,
     asm: Assembler,
     sink: Box<dyn FrameSink>,
     status: Arc<Mutex<StreamStatus>>,
@@ -215,11 +217,12 @@ pub struct VideoDepay {
 impl VideoDepay {
     pub fn new(device: u32, fmt: VideoFormat, sink: Box<dyn FrameSink>, status: Arc<Mutex<StreamStatus>>) -> Self {
         publish_video_input(device, &fmt, false);
-        let asm = Assembler::new(fmt);
+        let asm = Assembler::new(fmt.clone());
         // In flight: 2 assembling + queued in GStreamer (appsrc 4, queues 3+2).
         asm.prefill(8);
         VideoDepay {
             device,
+            fmt,
             asm,
             sink,
             status,
@@ -261,10 +264,12 @@ impl Depacketizer for VideoDepay {
     fn push(&mut self, leg: usize, rtp: &[u8]) {
         let sink = &mut self.sink;
         let latency = &mut self.latency;
+        let (device, fmt) = (self.device, &self.fmt);
         self.asm.push(leg, rtp, &mut |f| {
             if let Some(age) = media_age_ns(f.rtp_ts, 90_000) {
                 latency.add(age);
             }
+            crate::tap::offer_video(device, fmt, f.buf.as_ref());
             sink.frame(f)
         });
     }
@@ -321,6 +326,7 @@ fn publish_video_input(device: u32, fmt: &VideoFormat, receiving: bool) {
 }
 
 pub struct AudioDepay {
+    device: u32,
     asm: AudioAssembler,
     sink: Box<dyn AudioSink>,
     status: Arc<Mutex<StreamStatus>>,
@@ -331,8 +337,9 @@ pub struct AudioDepay {
 }
 
 impl AudioDepay {
-    pub fn new(fmt: AudioFormat, sink: Box<dyn AudioSink>, status: Arc<Mutex<StreamStatus>>) -> Self {
+    pub fn new(device: u32, fmt: AudioFormat, sink: Box<dyn AudioSink>, status: Arc<Mutex<StreamStatus>>) -> Self {
         AudioDepay {
+            device,
             asm: AudioAssembler::new(fmt),
             sink,
             status,
@@ -364,10 +371,12 @@ impl Depacketizer for AudioDepay {
         let sink = &mut self.sink;
         let latency = &mut self.latency;
         let rate = self.asm.format().rate;
+        let device = self.device;
         self.asm.push(leg, rtp, &mut |ts, c| {
             if let Some(age) = media_age_ns(ts, rate) {
                 latency.add(age);
             }
+            crate::tap::offer_audio(device, &c);
             sink.chunk(ts, c)
         });
     }

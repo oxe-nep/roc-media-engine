@@ -31,6 +31,39 @@ struct Sending {
     /// Owns the source pipeline, if any; dropped after the stream stops.
     #[cfg(feature = "gst")]
     _picture: Option<crate::gst_source::PictureSource>,
+    /// Pass-through tap on a receiver, removed when the stream stops.
+    _tap: Option<crate::tap::TapGuard>,
+    /// Multiviewer compositor, stopped when the stream stops.
+    _mv: Option<crate::multiview::Multiview>,
+}
+
+/// What a sender plays out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SenderSource {
+    Test,
+    /// What ST 2110 receiver device N gets (channel N's input).
+    Input(u32),
+    /// 4×4 mosaic of inputs N..N+15 (sound from input N).
+    Multiview(u32),
+}
+
+fn parse_source(s: &str) -> Result<SenderSource, String> {
+    let s = s.trim();
+    if s == "test" {
+        return Ok(SenderSource::Test);
+    }
+    if s == "multiview" {
+        return Ok(SenderSource::Multiview(1));
+    }
+    if let Some(n) = s.strip_prefix("multiview:") {
+        return n.trim().parse().map(SenderSource::Multiview).map_err(|_| format!("bad source `{s}`"));
+    }
+    for prefix in ["channel:", "rx:", "input:"] {
+        if let Some(n) = s.strip_prefix(prefix) {
+            return n.trim().parse().map(SenderSource::Input).map_err(|_| format!("bad source `{s}`"));
+        }
+    }
+    Err(format!("source `{s}` is not available (use `test`, `channel:N` or `multiview[:N]`)"))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -205,7 +238,7 @@ impl Service {
                     Box::new(crate::gst_sink::GstAudioSink::new(spec.device).map_err(|e| format!("{e:#}"))?);
                 #[cfg(not(feature = "gst"))]
                 let sink: Box<dyn crate::stream::AudioSink> = Box::new(crate::stream::NullSink);
-                Ok(Box::new(AudioDepay::new(fmt.clone(), sink, status)))
+                Ok(Box::new(AudioDepay::new(spec.device, fmt.clone(), sink, status)))
             }
         }
     }
@@ -279,17 +312,30 @@ impl Service {
         let kind = kind_of(s.format).ok_or("data senders are not supported")?;
         let key = (s.device, kind);
         let status = Arc::new(Mutex::new(crate::tx::SendStatus::default()));
-        let source = s.cfg.source.as_str();
-        if source != "test" {
-            return Err(format!("source `{source}` is not available yet (only `test`)"));
-        }
+        let source = parse_source(&s.cfg.source)?;
         #[cfg(feature = "gst")]
         let mut picture = None;
-        let mut source_dropped: Option<Box<dyn Fn() -> u64 + Send>> = None;
+        let mut tap = None;
+        let mut mv = None;
+        let mut source_dropped: Option<Box<dyn Fn() -> (u64, u64) + Send>> = None;
         let media = match kind {
             Kind::Video => {
                 let fmt = crate::format::parse_sdp(&s.sdp)?;
                 let pk = crate::tx::VideoPacketizer::new(fmt.clone(), s.ssrc, roc_nmos::senders::VIDEO_PT)?;
+                if let SenderSource::Multiview(first) = source {
+                    let devices: Vec<u32> = (first..first + 16).collect();
+                    let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.node_label.clone())?;
+                    mv = Some(m);
+                    let qd = q.clone();
+                    source_dropped = Some(Box::new(move || qd.counts()));
+                    crate::tx::Media::Video(pk, Box::new(q))
+                } else if let SenderSource::Input(n) = source {
+                    let (q, guard) = crate::tap::tap_video(n, &fmt);
+                    let qd = q.clone();
+                    source_dropped = Some(Box::new(move || qd.counts()));
+                    tap = Some(guard);
+                    crate::tx::Media::Video(pk, Box::new(q))
+                } else {
                 #[cfg(feature = "gst")]
                 let src: Box<dyn crate::tx::VideoSource> = {
                     let ident = s.cfg.ident.clone().unwrap_or_else(|| format!("{} TX {}", self.node_label, s.device));
@@ -297,7 +343,7 @@ impl Service {
                         .map_err(|e| format!("{e:#}"))?;
                     let q = p.queue.clone();
                     let qd = q.clone();
-                    source_dropped = Some(Box::new(move || qd.dropped()));
+                    source_dropped = Some(Box::new(move || qd.counts()));
                     picture = Some(p);
                     Box::new(q)
                 };
@@ -307,6 +353,7 @@ impl Service {
                     Box::new(crate::tx::FrameQueue::default())
                 };
                 crate::tx::Media::Video(pk, src)
+                }
             }
             Kind::Audio => {
                 let fmt = crate::audio::parse_sdp(&s.sdp)?;
@@ -314,7 +361,15 @@ impl Service {
                     return Err(format!("only L24 125 µs audio can be sent (SDP says {})", fmt.describe()));
                 }
                 let pk = crate::tx::AudioPacketizer::new(fmt.channels as u16, s.ssrc, roc_nmos::senders::AUDIO_PT);
-                crate::tx::Media::Audio(pk, Box::new(crate::tx::ToneSource::new(fmt.channels as u16)))
+                let src: Box<dyn crate::tx::AudioSource> = match source {
+                    SenderSource::Input(n) | SenderSource::Multiview(n) => {
+                        let (ring, guard) = crate::tap::tap_audio(n, fmt.channels as u16);
+                        tap = Some(guard);
+                        Box::new(ring)
+                    }
+                    SenderSource::Test => Box::new(crate::tx::ToneSource::new(fmt.channels as u16)),
+                };
+                crate::tx::Media::Audio(pk, src)
             }
         };
         let _ = &mut source_dropped;
@@ -324,6 +379,8 @@ impl Service {
             status,
             #[cfg(feature = "gst")]
             _picture: picture,
+            _tap: tap,
+            _mv: mv,
         };
         Ok((start, sending))
     }

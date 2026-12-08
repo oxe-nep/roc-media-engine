@@ -1,0 +1,232 @@
+//! Pass-through taps: a sender can play out what an ST 2110 receiver gets.
+//!
+//! The receive workers offer every assembled video frame and audio chunk of
+//! device N here; when a sender has tapped device N it gets a copy (video:
+//! the frame as-is, it is already in wire format; audio: back to L24). No
+//! tap, no copy.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, LazyLock};
+
+use parking_lot::Mutex;
+
+use crate::format::VideoFormat;
+use crate::tx::{AudioSource, FrameQueue};
+
+struct VideoTap {
+    device: u32,
+    fmt: VideoFormat,
+    queue: FrameQueue,
+}
+
+struct AudioTap {
+    device: u32,
+    ring: AudioRing,
+}
+
+static VIDEO: LazyLock<Mutex<Vec<VideoTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static AUDIO: LazyLock<Mutex<Vec<AudioTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Removes its tap when dropped.
+pub enum TapGuard {
+    Video(FrameQueue),
+    Audio(AudioRing),
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        match self {
+            TapGuard::Video(q) => VIDEO.lock().retain(|t| !t.queue.same(q)),
+            TapGuard::Audio(r) => AUDIO
+                .lock()
+                .retain(|t| !Arc::ptr_eq(&t.ring.inner, &r.inner)),
+        }
+    }
+}
+
+/// Frames of receiver `device` that match `fmt` (others are ignored, so a
+/// differently formatted input shows as a frozen / black picture).
+pub fn tap_video(device: u32, fmt: &VideoFormat) -> (FrameQueue, TapGuard) {
+    let queue = FrameQueue::default();
+    VIDEO.lock().push(VideoTap {
+        device,
+        fmt: fmt.clone(),
+        queue: queue.clone(),
+    });
+    (queue.clone(), TapGuard::Video(queue))
+}
+
+/// Audio of receiver `device`, as L24 with `channels` channels.
+pub fn tap_audio(device: u32, channels: u16) -> (AudioRing, TapGuard) {
+    let ring = AudioRing::new(channels);
+    AUDIO.lock().push(AudioTap {
+        device,
+        ring: ring.clone(),
+    });
+    (ring.clone(), TapGuard::Audio(ring))
+}
+
+/// From a receive worker: a frame of `device` was assembled.
+pub fn offer_video(device: u32, fmt: &VideoFormat, data: &[u8]) {
+    crate::multiview::offer_video(device, fmt, data);
+    let taps = VIDEO.lock();
+    let mut copy: Option<Arc<[u8]>> = None;
+    for t in taps.iter().filter(|t| t.device == device && t.fmt == *fmt) {
+        let need = fmt.frame_bytes();
+        if data.len() < need {
+            return;
+        }
+        let f = copy.get_or_insert_with(|| Arc::from(&data[..need])).clone();
+        t.queue.push(f);
+    }
+}
+
+/// From a receive worker: an audio chunk of `device` (interleaved S32LE, 8 channels).
+pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
+    crate::multiview::offer_audio(device, s32le_8ch);
+    let taps = AUDIO.lock();
+    for t in taps.iter().filter(|t| t.device == device) {
+        t.ring.push_s32le_8ch(s32le_8ch);
+    }
+}
+
+/// Audio handed from a receive worker to the transmit thread, with level
+/// control: it starts playing once 10 ms are buffered, trims back to 20 ms
+/// if it grows past 40 ms, and plays silence (and re-buffers) on underrun.
+#[derive(Clone)]
+pub struct AudioRing {
+    inner: Arc<Mutex<RingInner>>,
+    channels: usize,
+}
+
+struct RingInner {
+    bytes: VecDeque<u8>,
+    playing: bool,
+    underruns: u64,
+}
+
+const FRAME_S32_8CH: usize = 32;
+
+impl AudioRing {
+    const START: usize = 480; // 10 ms
+    const HIGH: usize = 1920; // 40 ms
+    const TRIM_TO: usize = 960; // 20 ms
+
+    pub fn new(channels: u16) -> Self {
+        AudioRing {
+            inner: Arc::new(Mutex::new(RingInner {
+                bytes: VecDeque::new(),
+                playing: false,
+                underruns: 0,
+            })),
+            channels: channels as usize,
+        }
+    }
+
+    fn frame_bytes(&self) -> usize {
+        self.channels * 3
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.inner.lock().underruns
+    }
+
+    fn push_s32le_8ch(&self, chunk: &[u8]) {
+        let fb = self.frame_bytes();
+        let mut out = Vec::with_capacity(chunk.len() / FRAME_S32_8CH * fb);
+        for frame in chunk.chunks_exact(FRAME_S32_8CH) {
+            for ch in 0..self.channels {
+                if ch < 8 {
+                    let s = &frame[ch * 4..ch * 4 + 4];
+                    out.extend_from_slice(&[s[3], s[2], s[1]]);
+                } else {
+                    out.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let mut r = self.inner.lock();
+        r.bytes.extend(out);
+        if r.bytes.len() > Self::HIGH * fb {
+            let excess = r.bytes.len() - Self::TRIM_TO * fb;
+            r.bytes.drain(..excess);
+        }
+    }
+}
+
+impl AudioSource for AudioRing {
+    fn fill(&mut self, _first_sample: u64, out: &mut [u8]) {
+        let fb = self.frame_bytes();
+        let mut r = self.inner.lock();
+        if !r.playing && r.bytes.len() >= Self::START * fb {
+            r.playing = true;
+        }
+        if r.playing && r.bytes.len() >= out.len() {
+            let n = out.len();
+            for (o, b) in out.iter_mut().zip(r.bytes.drain(..n)) {
+                *o = b;
+            }
+            return;
+        }
+        if r.playing {
+            r.playing = false;
+            r.underruns += 1;
+        }
+        out.fill(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_ring_converts_buffers_and_recovers() {
+        let mut ring = AudioRing::new(16);
+        // One S32LE 8 ch frame: channel 0 = 0x11223344.
+        let mut frame = [0u8; 32];
+        frame[0..4].copy_from_slice(&0x1122_3344i32.to_le_bytes());
+        let chunk: Vec<u8> = frame.iter().copied().cycle().take(32 * 480).collect();
+        let mut out = vec![0xffu8; 16 * 3 * 6];
+        ring.fill(0, &mut out);
+        assert!(
+            out.iter().all(|b| *b == 0),
+            "silent until something arrives"
+        );
+        ring.push_s32le_8ch(&chunk); // 10 ms: starts
+        ring.fill(0, &mut out);
+        assert_eq!(&out[0..3], &[0x11, 0x22, 0x33]);
+        assert_eq!(&out[3..6], &[0, 0, 0]);
+        assert_eq!(&out[24..48], &[0u8; 24][..], "channels 9-16 silent");
+        // Too much: trimmed.
+        for _ in 0..10 {
+            ring.push_s32le_8ch(&chunk);
+        }
+        assert!(ring.inner.lock().bytes.len() <= AudioRing::HIGH * 48);
+    }
+
+    #[test]
+    fn video_tap_only_for_its_device_and_format() {
+        let fmt = crate::format::parse_fmtp(
+            "sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=50; depth=10",
+        )
+        .unwrap();
+        let other = crate::format::parse_fmtp(
+            "sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=25; depth=10; interlace",
+        )
+        .unwrap();
+        let (mut q, guard) = tap_video(901, &fmt);
+        let data = vec![7u8; fmt.frame_bytes()];
+        offer_video(902, &fmt, &data);
+        offer_video(901, &other, &data);
+        use crate::tx::VideoSource;
+        assert!(q.next_frame().is_none());
+        offer_video(901, &fmt, &data);
+        assert_eq!(q.next_frame().map(|f| f[0]), Some(7));
+        drop(guard);
+        offer_video(901, &fmt, &data);
+        assert!(
+            q.next_frame().is_none(),
+            "untapped after the guard is dropped"
+        );
+    }
+}

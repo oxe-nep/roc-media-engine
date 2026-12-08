@@ -10,11 +10,13 @@ pub mod assembler;
 pub mod audio;
 pub mod clock;
 pub mod format;
+pub mod multiview;
 pub mod pool;
 pub mod rtp;
 pub mod rx;
 mod service;
 pub mod stream;
+pub mod tap;
 pub mod tx;
 
 #[cfg(feature = "gst")]
