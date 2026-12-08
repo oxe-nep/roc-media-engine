@@ -321,6 +321,7 @@ fn control(
     while !stop.load(Ordering::Relaxed) {
         let cmd = rx.recv_timeout(Duration::from_millis(200));
         let mut restart = false;
+        let got_cmd = cmd.is_ok();
         match cmd {
             Ok(Cmd::Play { items, index, looping }) => {
                 if items.is_empty() {
@@ -379,7 +380,7 @@ fn control(
                 playing = start(w, &mut error);
             }
             set_wanted(&want);
-        } else if cmd.is_ok() {
+        } else if got_cmd {
             set_wanted(&want);
         }
 
