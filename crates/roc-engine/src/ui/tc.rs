@@ -238,15 +238,19 @@ fn apply_st2110(orch: &Orchestrator, ui: &UiState, id: u32, n: u32, enabled: boo
 
 /// TC state of an ST 2110 channel, in the same shape as [`tc_info_json`].
 pub fn tc_st2110_json(id: u32, meta: &TcMeta, n: u32) -> Value {
-    let out = roc_st2110::tc_burn::output().filter(|o| o.input == n);
+    let any = roc_st2110::tc_burn::output();
+    let sending = any.is_some();
+    let out = any.filter(|o| o.input == n);
     let live = out.as_ref().is_some_and(|o| o.enabled);
     let (x, y) = meta.resolved_xy();
-    let status = match (meta.enabled, live) {
-        (false, _) => "off",
-        (true, true) => "running",
-        (true, false) => "error",
+    // Moving to another input or format restarts the sender for a moment.
+    let status = match (meta.enabled, live, sending) {
+        (false, _, _) => "off",
+        (true, true, _) => "running",
+        (true, false, true) => "restarting",
+        (true, false, false) => "error",
     };
-    let error = (meta.enabled && !live).then_some(
+    let error = (meta.enabled && !sending).then_some(
         "the ST 2110 timecode sender is not running (activate it in the controller)",
     );
     json!({
