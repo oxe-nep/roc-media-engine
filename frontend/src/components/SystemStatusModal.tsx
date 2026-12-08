@@ -345,7 +345,11 @@ export default function SystemStatusModal({ open, metrics: m, live, onClose }: P
                     ? [
                         m.nvenc_used != null && m.nvenc_limit != null ? `${m.nvenc_used}/${m.nvenc_limit} engine slots` : null,
                         m.gpu_encoder_sessions != null ? `${m.gpu_encoder_sessions} sessions` : null,
-                        m.gpu_encoder_fps ? `${m.gpu_encoder_fps.toFixed(0)} fps avg` : null,
+                        // nvidia-smi averages fps over all sessions, idle ones (channels
+                        // waiting for input) included: show the total instead.
+                        m.gpu_encoder_fps && m.gpu_encoder_sessions
+                          ? `${Math.round(m.gpu_encoder_fps * m.gpu_encoder_sessions)} frames/s encoded`
+                          : null,
                       ]
                         .filter(Boolean)
                         .join(" · ")
