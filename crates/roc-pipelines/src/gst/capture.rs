@@ -1259,7 +1259,13 @@ impl ChannelPipeline {
             preset: self.preset.clone(),
             preview_path: Some(playlist),
             record_path: None,
-            srt_url: None,
+            // ST 2110 channels have no UDP TS egress; SRT publish still needs
+            // the TS branch, so build it from the SRT URL (fed on demand).
+            srt_url: if crate::st2110_input_number(&self.device).is_some() {
+                self.srt_url.clone()
+            } else {
+                None
+            },
             udp_egress: self.udp_egress.clone(),
             with_tee_preview: true,
             gpu: crate::gpu_for_channel(self.id, self.gpu),
