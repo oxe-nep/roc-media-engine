@@ -3,6 +3,7 @@
 mod card_status;
 mod describe;
 mod dnxhd;
+mod gpu;
 mod launch_safe;
 mod preview_sig;
 mod signal_format;
@@ -13,6 +14,7 @@ mod traits;
 pub use card_status::*;
 pub use describe::*;
 pub use dnxhd::*;
+pub use gpu::*;
 pub use launch_safe::*;
 pub use preview_sig::*;
 pub use signal_format::*;
@@ -35,6 +37,7 @@ use roc_config::Config;
 
 /// Build the runtime pipeline backend (GStreamer when feature enabled, else mock).
 pub fn create_backend(cfg: &Config) -> Arc<dyn PipelineBackend> {
+    set_gpu_count(cfg.gpus);
     #[cfg(feature = "gst")]
     {
         match gst::GstBackend::new() {

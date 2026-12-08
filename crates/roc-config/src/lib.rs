@@ -23,6 +23,9 @@ pub struct Config {
     /// Max concurrent NVENC encode sessions (resource limit).
     #[serde(default = "default_max_nvenc")]
     pub max_nvenc_sessions: usize,
+    /// NVIDIA GPUs to spread channel encodes over. Unset = all detected.
+    #[serde(default)]
+    pub gpus: Option<u32>,
     #[serde(default = "default_preset")]
     pub default_encode_preset: String,
     #[serde(default)]
@@ -324,6 +327,10 @@ pub struct ChannelConfig {
     /// Default SRT URL when STREAM is enabled (listener or caller).
     #[serde(default)]
     pub srt_url: Option<String>,
+    /// GPU (CUDA device index) for this channel's NVENC encode. Unset =
+    /// spread by channel id over the GPUs: `(id - 1) % gpus`.
+    #[serde(default)]
+    pub gpu: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +407,7 @@ impl Config {
             hls_dir: default_hls_dir(),
             public_host: default_public_host(),
             max_nvenc_sessions: default_max_nvenc(),
+            gpus: None,
             default_encode_preset: default_preset(),
             encode_presets: default_presets(),
             channels: (1..=8)
@@ -416,6 +424,7 @@ impl Config {
                         21000 + id
                     )),
                     srt_url: Some(format!("srt://0.0.0.0:{}?mode=listener", 9100 + id)),
+                    gpu: None,
                 })
                 .collect(),
             playout: (1..=8)

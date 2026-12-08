@@ -249,7 +249,10 @@ mod dpdk {
                 return Err(format!("no DPDK port for {pci} (mlx5 PMD loaded?)"));
             }
             let mut err = ErrBuf::new();
-            let nb_mbufs = ((cfg.queues as u32 * NB_DESC as u32) * 2).next_power_of_two() - 1;
+            // Every descriptor holds an mbuf, plus as many again in flight. Not
+            // rounded up to a power of two: with many queues that doubles the
+            // hugepage need (68 queues: 557k vs 1M mbufs, ~1.3 vs 2.4 GB/port).
+            let nb_mbufs = cfg.queues as u32 * NB_DESC as u32 * 2 - 1;
             let rc = unsafe { roc_dpdk_port_start(port, cfg.queues, NB_DESC, nb_mbufs, err.ptr(), 512) };
             if rc != 0 {
                 return Err(format!("port {pci}: {}", err.text()));

@@ -16,6 +16,8 @@ pub struct CaptureLaunchOpts {
     pub udp_egress: Option<String>,
     /// When true, include a `tee` with encode + preview branches (Fas 0 spike).
     pub with_tee_preview: bool,
+    /// CUDA device for the NVENC encode (see [`crate::gpu_for_channel`]).
+    pub gpu: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -391,6 +393,14 @@ impl EncodeFamily {
         }
     }
 
+    /// Encoder whose GPU can be chosen (`cuda-device-id`).
+    fn auto_gpu_encoder_element(self) -> &'static str {
+        match self {
+            Self::H264 => "nvautogpuh264enc",
+            Self::Hevc => "nvautogpuh265enc",
+        }
+    }
+
     /// Caps name for Annex-B (in-band VPS/SPS/PPS). Required for MPEG-TS / mid-join.
     fn byte_stream_caps(self) -> &'static str {
         match self {
@@ -406,7 +416,12 @@ impl EncodeFamily {
 /// force `byte-stream` so `repeat-sequence-header` is honored (ignored for avc/hvc1)
 /// and MPEG-TS players get in-band parameter sets on every IDR.
 fn nvenc_chain(video_codec: &str, preset: &str, bitrate_kbit: u64, gop: u32) -> String {
-    nvenc_chain_ex(video_codec, preset, bitrate_kbit, gop, false)
+    nvenc_chain_ex(video_codec, preset, bitrate_kbit, gop, false, 0)
+}
+
+/// NVENC chain on CUDA device `gpu`.
+fn nvenc_chain_on(video_codec: &str, preset: &str, bitrate_kbit: u64, gop: u32, gpu: u32) -> String {
+    nvenc_chain_ex(video_codec, preset, bitrate_kbit, gop, false, gpu)
 }
 
 /// `interlaced`: keep field structure for TC burn-in (1080i in → 1080i SRT).
@@ -418,9 +433,20 @@ fn nvenc_chain_ex(
     bitrate_kbit: u64,
     gop: u32,
     interlaced: bool,
+    gpu: u32,
 ) -> String {
     let family = encode_family(video_codec);
-    let enc = family.encoder_element();
+    // GPU 0: the classic elements (`nvh264enc` is bound to the first GPU).
+    // Other GPUs: upload to that device and use the auto-GPU encoder pinned
+    // to it (same properties; `nvh264enc`'s device id is read-only).
+    let (upload, enc) = if gpu == 0 {
+        ("cudaupload".to_string(), family.encoder_element().to_string())
+    } else {
+        (
+            format!("cudaupload cuda-device-id={gpu}"),
+            format!("{} cuda-device-id={gpu}", family.auto_gpu_encoder_element()),
+        )
+    };
     let parse = family.parse_element();
     let caps = family.byte_stream_caps();
     // nvh265enc has no `bframes` property; H.264 needs an explicit 0 (hq defaults to B-frames).
@@ -430,7 +456,7 @@ fn nvenc_chain_ex(
     };
     let _ = interlaced; // reserved: property not available on all NVENC builds
     format!(
-        "videoconvert ! video/x-raw,format=NV12 ! cudaupload ! \
+        "videoconvert ! video/x-raw,format=NV12 ! {upload} ! \
          {enc} preset={preset} bitrate={bitrate_kbit} gop-size={gop} \
          zerolatency=true aud=true repeat-sequence-header=true{bframes} ! \
          {caps} ! {parse} config-interval=-1"
@@ -693,7 +719,7 @@ pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
          {thumb} \
          {shared_aac} \
          {meter}",
-        enc = nvenc_chain(live_codec, preset, bitrate_kbit, gop),
+        enc = nvenc_chain_on(live_codec, preset, bitrate_kbit, gop, opts.gpu),
         out_branches = out_branches.join(" "),
         live_q = CAPTURE_RAW_QUEUE,
     )
@@ -928,7 +954,7 @@ pub fn build_tc_loop_launch(opts: &TcLoopLaunchOpts) -> String {
     let parse = family.parse_element();
     let bs = family.byte_stream_caps();
     // Encode path is progressive (deinterlace when needed).
-    let enc = nvenc_chain_ex(live_codec, nv_preset, bitrate_kbit, gop, false);
+    let enc = nvenc_chain_ex(live_codec, nv_preset, bitrate_kbit, gop, false, 0);
 
     let aac_bps = parse_bitrate(&opts.preset.audio_bitrate)
         .unwrap_or(192_000)
@@ -1070,6 +1096,7 @@ mod tests {
             srt_url: None,
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: true,
+            gpu: 0,
         });
         assert!(!launch.contains("decklink"), "{launch}");
         assert!(launch.contains("appsrc name=dlsrc is-live=true"));
@@ -1105,6 +1132,7 @@ mod tests {
             srt_url: Some("srt://0.0.0.0:9101?mode=listener".into()),
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: false,
+            gpu: 0,
         });
         assert_eq!(aac_stereo_pairs(8), 4);
         // Hydra model: one tsmux + tee; 4×AAC program only (no second SRT remux).
@@ -1141,6 +1169,7 @@ mod tests {
             srt_url: Some("srt://0.0.0.0:9101?mode=listener".into()),
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: true,
+            gpu: 0,
         });
         // Program AAC only (no always-on listen HLS); JPEG thumb for grid.
         assert!(with_thumb.matches("voaacenc").count() >= 4);
@@ -1180,6 +1209,7 @@ mod tests {
             srt_url: None,
             udp_egress: Some("udp://239.255.28.1:21001".into()),
             with_tee_preview: false,
+            gpu: 0,
         });
         assert!(udp_only.contains("appsink name=srt_in"), "{udp_only}");
         assert!(udp_only.contains("tee name=ts_out"), "{udp_only}");
@@ -1189,6 +1219,16 @@ mod tests {
                     < udp_only.find("deinterlace").unwrap(),
             "mezz tee raw must precede deinterlace: {udp_only}"
         );
+    }
+
+    #[test]
+    fn nvenc_chain_pins_other_gpus() {
+        let g0 = nvenc_chain_on("nvh264enc", "hq", 4000, 50, 0);
+        assert!(g0.contains("cudaupload ! nvh264enc "), "{g0}");
+        let g1 = nvenc_chain_on("nvh264enc", "hq", 4000, 50, 1);
+        assert!(g1.contains("cudaupload cuda-device-id=1 ! nvautogpuh264enc cuda-device-id=1 "), "{g1}");
+        let h1 = nvenc_chain_on("nvh265enc", "hq", 4000, 50, 1);
+        assert!(h1.contains("nvautogpuh265enc cuda-device-id=1"), "{h1}");
     }
 
     #[test]

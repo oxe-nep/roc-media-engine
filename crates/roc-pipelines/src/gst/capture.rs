@@ -862,6 +862,8 @@ pub struct ChannelPipeline {
     /// Recording encode settings (NVENC bitstream or mezz from raw tee).
     record_preset: EncodePreset,
     udp_egress: Option<String>,
+    /// Configured GPU (`channels[].gpu`); `None` = spread by id.
+    gpu: Option<u32>,
     pipeline: Option<gstreamer::Pipeline>,
     /// Dynamic proxy REC branch (always on encoded tee `e`).
     proxy_branch: Option<Branch>,
@@ -1022,6 +1024,7 @@ impl ChannelPipeline {
             preset: encode.clone(),
             record_preset: record.clone(),
             udp_egress: ch.udp_egress.clone(),
+            gpu: ch.gpu,
             pipeline: None,
             proxy_branch: None,
             hq_branch: None,
@@ -1067,6 +1070,7 @@ impl ChannelPipeline {
         }
         self.record_preset_label = record.label.clone();
         self.udp_egress = ch.udp_egress.clone();
+        self.gpu = ch.gpu;
         if self.srt_url.is_none() {
             self.srt_url = ch.srt_url.clone();
         }
@@ -1249,6 +1253,7 @@ impl ChannelPipeline {
             srt_url: None,
             udp_egress: self.udp_egress.clone(),
             with_tee_preview: true,
+            gpu: crate::gpu_for_channel(self.id, self.gpu),
         });
         tracing::info!(channel = self.id, mode = %locked, %launch, "capture pipeline");
         let pipeline = gstreamer::parse::launch(&launch)
