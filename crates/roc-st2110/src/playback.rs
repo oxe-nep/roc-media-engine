@@ -104,6 +104,7 @@ pub fn senders() -> Vec<u32> {
 pub fn audio(sender: u32, channels: u16) -> (AudioRing, AudioGuard) {
     let ring = AudioRing::new(channels);
     AUDIO.lock().insert(sender, ring.clone());
+    tracing::info!(sender, channels, "ST 2110 playback: audio stream attached");
     (ring, AudioGuard(sender))
 }
 
@@ -249,13 +250,19 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
     }
     {
         let fl = flushing.clone();
+        let mut logged = false;
         asink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let Some(buf) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
                     let Ok(map) = buf.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
-                    let Some(ring) = AUDIO.lock().get(&sender).cloned() else {
+                    let ring = AUDIO.lock().get(&sender).cloned();
+                    if !logged {
+                        logged = true;
+                        tracing::info!(sender, bytes = map.len(), attached = ring.is_some(), "ST 2110 playback: first audio buffer");
+                    }
+                    let Some(ring) = ring else {
                         return Ok(gst::FlowSuccess::Ok); // no audio stream: drop
                     };
                     // Keep ~30 ms ahead of the transmit thread.
