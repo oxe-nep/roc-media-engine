@@ -131,6 +131,8 @@ const FRAME_S32_8CH: usize = 32;
 impl AudioRing {
     const START: usize = 480; // 10 ms
     const HIGH: usize = 1920; // 40 ms
+    /// Most a producer that paces itself should keep buffered (below HIGH).
+    pub const MAX_FRAMES: usize = 1800;
     const TRIM_TO: usize = 960; // 20 ms
 
     pub fn new(channels: u16) -> Self {

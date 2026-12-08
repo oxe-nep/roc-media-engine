@@ -265,8 +265,10 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
                     let Some(ring) = ring else {
                         return Ok(gst::FlowSuccess::Ok); // no audio stream: drop
                     };
-                    // Keep ~30 ms ahead of the transmit thread.
-                    while ring.buffered_frames() > 1440 {
+                    // Stay ahead of the transmit thread but under the ring's
+                    // trim level (40 ms): wait until the whole chunk fits.
+                    let frames = map.len() / 8;
+                    while ring.buffered_frames() > 0 && ring.buffered_frames() + frames > AudioRing::MAX_FRAMES {
                         if fl.load(Ordering::Relaxed) {
                             return Err(gst::FlowError::Flushing);
                         }
