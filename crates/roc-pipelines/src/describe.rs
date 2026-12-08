@@ -671,11 +671,20 @@ pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
         (String::new(), String::new())
     };
 
+    // `deinterlace` cannot process UYVP (10-bit ST 2110): it silently falls
+    // back to passthrough, leaving `t` interlaced (combing in the proxy, and
+    // x264 baseline for WebRTC preview then fails to negotiate). Convert to
+    // 8-bit UYVY first: the encodes are 8-bit NV12 anyway; `raw` keeps 10-bit.
+    let pre_deint = if crate::st2110_input_number(&opts.device).is_some() && gst_mode_is_interlaced(&opts.mode) {
+        "videoconvert ! video/x-raw,format=UYVY ! "
+    } else {
+        ""
+    };
     format!(
         "{src} ! \
          tee name=raw allow-not-linked=true \
          raw. ! {live_q} ! \
-           deinterlace mode=auto ! tee name=t \
+           {pre_deint}deinterlace mode=auto ! tee name=t \
          {audio_src} \
          t. ! queue ! {enc} ! \
          tee name=e \
@@ -1068,6 +1077,8 @@ mod tests {
         assert!(launch.contains("appsrc name=st2110_audio"));
         assert!(launch.contains("audiomixer name=st2110_mix"));
         assert!(launch.contains("tee name=a"));
+        // deinterlace passes UYVP through untouched; convert first.
+        assert!(launch.contains("videoconvert ! video/x-raw,format=UYVY ! deinterlace"), "{launch}");
     }
 
     #[test]

@@ -2586,7 +2586,13 @@ impl ChannelPipeline {
     }
 
     fn apply_signal_status(&mut self, playing: bool) {
-        if !playing || self.status == ChannelStatus::Error {
+        if !playing {
+            return;
+        }
+        if self.status == ChannelStatus::Error {
+            // A new input format relaunches the graph, which is also the way
+            // out of an error the old format caused.
+            self.check_card_format();
             return;
         }
         self.check_card_format();
