@@ -6,6 +6,9 @@
 //! waits while two frames are queued, the audio sink while ~30 ms are
 //! buffered, so playback never drifts and nothing is dropped.
 //!
+//! Sinks are async=false: a file without sound must not hold the pipeline
+//! in preroll waiting for an audio buffer that never comes.
+//!
 //! One player per sender device, steered through [`command`]; the last play
 //! request is remembered so a sender restart (format change) carries on.
 
@@ -173,11 +176,11 @@ fn describe(path: &str, fmt: &VideoFormat) -> String {
          d. ! queue max-size-time=2000000000 max-size-buffers=0 max-size-bytes=0 \
             ! videoconvert ! deinterlace mode=auto fields=all ! videoscale add-borders=true ! videorate \
             ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1,framerate={rate} {weave}\
-            ! videoconvert ! {caps} ! appsink name=vsink sync=false max-buffers=2 \
+            ! videoconvert ! {caps} ! appsink name=vsink sync=false async=false max-buffers=2 \
          d. ! queue max-size-time=2000000000 max-size-buffers=0 max-size-bytes=0 \
             ! audioconvert ! audioresample \
             ! audio/x-raw,format=S32LE,rate=48000,channels=2,layout=interleaved \
-            ! appsink name=asink sync=false max-buffers=16",
+            ! appsink name=asink sync=false async=false max-buffers=16",
         w = fmt.width,
         h = fmt.height,
         caps = fmt.caps(),
