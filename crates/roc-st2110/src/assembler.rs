@@ -83,6 +83,10 @@ pub struct Assembler {
     seq_first: Option<u32>,
     seq_head: u32,
     expected_before: u64,
+    /// Gaps before the first frame of an epoch (we joined mid-frame): not loss.
+    join_gaps: u64,
+    /// expected - used when the current epoch began.
+    epoch_raw_base: u64,
     /// Nominal RTP ticks between frames.
     frame_ticks: f64,
     pub stats: AsmStats,
@@ -108,6 +112,8 @@ impl Assembler {
             seq_first: None,
             seq_head: 0,
             expected_before: 0,
+            join_gaps: 0,
+            epoch_raw_base: 0,
             frame_ticks: 90_000.0 * fmt_rate_den as f64 / fmt_rate_num as f64,
             stats: AsmStats::default(),
         }
@@ -258,6 +264,10 @@ impl Assembler {
     /// 2022-7). Packets of the newest frame still in flight count until they
     /// arrive, so this can be a few packets high for a moment.
     pub fn packets_unrecovered(&self) -> u64 {
+        self.raw_gaps().saturating_sub(self.join_gaps)
+    }
+
+    fn raw_gaps(&self) -> u64 {
         self.packets_expected().saturating_sub(self.stats.packets_used)
     }
 
@@ -270,6 +280,7 @@ impl Assembler {
     fn new_epoch(&mut self) {
         self.expected_before = self.packets_expected();
         self.seq_first = None;
+        self.epoch_raw_base = self.raw_gaps();
     }
 
     fn emit_front(&mut self, emit: &mut impl FnMut(Frame)) {
@@ -278,6 +289,7 @@ impl Assembler {
             // First frame after start / source change: we joined mid-frame.
             // Not a loss, and not worth showing (the rest is stale pool data).
             self.stats.frames_joined_partial += 1;
+            self.join_gaps += self.raw_gaps().saturating_sub(self.epoch_raw_base);
             self.last_emitted = Some(s.key);
             return;
         }
@@ -498,6 +510,20 @@ mod tests {
         assert_eq!(asm.stats.frames_joined_partial, 1);
         assert_eq!(asm.stats.frames_incomplete, 0);
         assert_eq!(asm.stats.frames_missing, 0);
+        assert_eq!(asm.packets_unrecovered(), 0);
+    }
+
+    #[test]
+    fn gaps_in_the_joined_frame_are_not_loss() {
+        let mut asm = Assembler::new(fmt(false));
+        let a = frame_packets(0, 1000, 4);
+        // Joined frame: packets 1 and 3 seen, 2 missing.
+        let mut feed: Vec<(usize, Vec<u8>)> = vec![(0, a[1].clone()), (0, a[3].clone())];
+        feed.extend(frame_packets(4, 4600, 4).into_iter().map(|p| (0, p)));
+        feed.extend(frame_packets(8, 8200, 4).into_iter().map(|p| (0, p)));
+        collect(&mut asm, &feed);
+        assert_eq!(asm.stats.frames_joined_partial, 1);
+        assert_eq!(asm.packets_unrecovered(), 0);
     }
 
     #[test]
