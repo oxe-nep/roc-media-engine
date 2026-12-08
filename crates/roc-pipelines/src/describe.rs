@@ -500,6 +500,9 @@ fn gst_mode_is_interlaced(mode: &str) -> bool {
 /// Limited by frame *count*, not `max-size-time`: a time limit is computed
 /// from buffer timestamps, which jump when a source is re-routed, and a
 /// leaky queue then drops frames that are not actually late.
+/// Valve ahead of the live encode chain (ST 2110 channels only).
+pub const LIVE_GATE: &str = "live_gate";
+
 pub(crate) const CAPTURE_RAW_QUEUE: &str =
     "queue name=rawq max-size-buffers=50 max-size-bytes=0 max-size-time=0 leaky=downstream";
 
@@ -708,10 +711,18 @@ pub fn build_capture_encode_once_launch(opts: &CaptureLaunchOpts) -> String {
     } else {
         ""
     };
+    // ST 2110 channels encode on demand: the live chain (deinterlace, NV12
+    // convert, NVENC, tee `t`/`e`) starts closed and opens while a preview,
+    // proxy REC, SRT or encoded HQ uses it. Mezz HQ records from `raw`.
+    let live_gate = if crate::st2110_input_number(&opts.device).is_some() {
+        format!("valve name={LIVE_GATE} drop=true ! ")
+    } else {
+        String::new()
+    };
     format!(
         "{src} ! \
          tee name=raw allow-not-linked=true \
-         raw. ! {live_q} ! \
+         raw. ! {live_gate}{live_q} ! \
            {pre_deint}deinterlace mode=auto ! tee name=t \
          {audio_src} \
          t. ! queue ! {enc} ! \
@@ -1105,6 +1116,7 @@ mod tests {
         assert!(launch.contains("interlace-mode=interleaved"));
         assert!(launch.contains("appsrc name=st2110_audio"));
         assert!(launch.contains("audiomixer name=st2110_mix"));
+        assert!(launch.contains("raw. ! valve name=live_gate drop=true ! queue name=rawq"));
         assert!(launch.contains("tee name=a"));
         // deinterlace passes UYVP through untouched; convert first.
         assert!(launch.contains("videoconvert ! video/x-raw,format=UYVY ! deinterlace"), "{launch}");

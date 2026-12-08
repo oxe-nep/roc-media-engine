@@ -905,7 +905,14 @@ pub struct ChannelPipeline {
     srt_bitrate: Option<BitrateMeter>,
     /// Incremented on each successful `launch_locked` (SRT/preset/adapt relaunch).
     preview_epoch: u64,
+    /// Live encode gate (ST 2110): open now, and when it was last needed.
+    live_open: bool,
+    live_needed_at: Option<std::time::Instant>,
 }
+
+/// The live encode chain keeps running this long after its last user, so
+/// reopening a preview is instant.
+const LIVE_LINGER: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Branch {
     role: RecordingRole,
@@ -1028,6 +1035,8 @@ impl ChannelPipeline {
             pipeline: None,
             proxy_branch: None,
             hq_branch: None,
+            live_open: false,
+            live_needed_at: None,
             webrtc_preview: None,
             last_adapt: None,
             had_signal_lock: false,
@@ -1309,6 +1318,9 @@ impl ChannelPipeline {
             super::st2110_feed::register_st2110_feeds(n, &pipeline);
         }
         self.pipeline = Some(pipeline);
+        // A new graph starts with the gate closed; reopen it if something uses it.
+        self.live_open = false;
+        self.update_live_gate();
         self.status = ChannelStatus::Waiting;
         self.last_error = None;
         // Grace period before p↔i "no signal" flip. Cold start used to leave
@@ -1376,6 +1388,7 @@ impl ChannelPipeline {
                  (dual encoded REC would double AAC encode); use a mezz HQ preset instead"
             );
         }
+        self.open_live_gate();
         let branch = self.attach_encoded_recording(RecordingRole::Proxy, path)?;
         self.proxy_branch = Some(branch);
         self.proxy_recording = true;
@@ -1412,6 +1425,8 @@ impl ChannelPipeline {
                  (dual encoded REC would double AAC encode); use a mezz HQ preset instead"
             );
         }
+        // Mezz from `raw` (DNxHD) does not need the live chain; closes again later.
+        self.open_live_gate();
         let branch = if mezz {
             self.attach_mezz_recording(RecordingRole::Hq, path)?
         } else {
@@ -1445,6 +1460,7 @@ impl ChannelPipeline {
         }
         let gst_url = normalize_srt_uri_for_gst(url);
         self.srt_url = Some(url.to_string());
+        self.open_live_gate();
         if self.srt {
             if let Some(sink) = pipeline.by_name(&format!("srt_sink_{}", self.id)) {
                 sink.set_property("uri", &gst_url);
@@ -1500,6 +1516,7 @@ impl ChannelPipeline {
             .as_ref()
             .ok_or_else(|| anyhow!("capture not running"))?
             .clone();
+        self.open_live_gate();
         // Always dispose then attach: parked webrtcbin ICE/DTLS state is unreliable
         // across a new browser PeerConnection. Soft-park still protects meters while closed.
         if let Some(old) = self.webrtc_preview.take() {
@@ -1573,6 +1590,47 @@ impl ChannelPipeline {
             return;
         }
         self.stop_webrtc_preview();
+    }
+
+    /// Does anything use the live encode chain (tee `t` / `e`)?
+    fn live_needed(&self) -> bool {
+        self.webrtc_preview.as_ref().is_some_and(|p| !p.parked)
+            || self.proxy_recording
+            || self.srt
+            || self.udp_egress.is_some()
+            || self.hq_branch.as_ref().is_some_and(|b| b.video_tee != "raw")
+    }
+
+    fn set_live_gate(&mut self, open: bool) {
+        let Some(gate) = self.pipeline.as_ref().and_then(|p| p.by_name(crate::describe::LIVE_GATE)) else {
+            return;
+        };
+        if open != self.live_open {
+            gate.set_property("drop", !open);
+            self.live_open = open;
+            tracing::info!(channel = self.id, open, "live encode {}", if open { "started" } else { "idle" });
+        }
+    }
+
+    /// Open the live chain now (a user is about to attach).
+    fn open_live_gate(&mut self) {
+        self.live_needed_at = Some(std::time::Instant::now());
+        self.set_live_gate(true);
+    }
+
+    /// Open while used; close `LIVE_LINGER` after the last user went.
+    fn update_live_gate(&mut self) {
+        if self.live_needed() {
+            self.open_live_gate();
+        } else if self.live_open && self.live_needed_at.is_none_or(|t| t.elapsed() >= LIVE_LINGER) {
+            self.set_live_gate(false);
+        }
+    }
+
+    /// Live encode chain running (always true without a gate).
+    pub fn live_encoding(&self) -> bool {
+        let gated = self.pipeline.as_ref().is_some_and(|p| p.by_name(crate::describe::LIVE_GATE).is_some());
+        self.pipeline.is_some() && (!gated || self.live_open)
     }
 
     fn encoded_tee(&self) -> Result<gstreamer::Element> {
@@ -2822,6 +2880,7 @@ impl ChannelPipeline {
             cur == gstreamer::State::Playing
         };
         self.apply_signal_status(playing);
+        self.update_live_gate();
         self.decay_stale_peaks();
         if let Some(fmt) = self.read_live_format() {
             let changed = self
@@ -3066,6 +3125,7 @@ impl ChannelPipeline {
             mezz_label: self.mezz_label_for_signal(),
             audio_peaks: Some(self.audio_peaks.to_vec()),
             preview_epoch: self.preview_epoch,
+            live_encode: self.live_encoding(),
         }
     }
 }

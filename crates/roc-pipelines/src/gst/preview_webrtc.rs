@@ -254,7 +254,8 @@ impl WebRtcPreview {
         let vpay_name = format!("vpay_wpv{}p{}", self.channel, self.pair);
         if let Some(vpay) = self.branch.by_name(&vpay_name) {
             if let Some(src) = vpay.static_pad("src") {
-                for _ in 0..40 {
+                // Up to 2 s: on ST 2110 the live chain may just have started.
+                for _ in 0..100 {
                     if let Some(caps) = src.current_caps() {
                         let s = caps.to_string();
                         if s.contains("packetization-mode") || s.contains("profile-level-id") {

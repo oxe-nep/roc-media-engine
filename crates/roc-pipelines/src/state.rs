@@ -93,6 +93,9 @@ pub struct ChannelSnapshot {
     /// Bumps on each capture graph launch so the UI remounts HLS after relaunch.
     #[serde(default)]
     pub preview_epoch: u64,
+    /// Live encode chain running (ST 2110 channels start it on demand).
+    #[serde(default)]
+    pub live_encode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

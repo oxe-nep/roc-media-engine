@@ -24,6 +24,8 @@ export interface Stream {
   hls_url: string;
   /** Bumps when capture graph relaunches — remount HLS players. */
   preview_epoch?: number;
+  /** Live encode chain running (ST 2110 channels start it on demand). */
+  live_encode?: boolean;
   tsl_index?: number;
   tsl_text?: string;
 }

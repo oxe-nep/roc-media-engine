@@ -157,6 +157,7 @@ impl MockBackend {
             mezz_label: None,
             audio_peaks: Some(vec![-90.0; 8]),
             preview_epoch: 0,
+            live_encode: false,
         }
     }
 }

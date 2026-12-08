@@ -95,6 +95,12 @@ export default function InputPanel({ ch, onClose }: { ch: St2110ChannelInput; on
           )}
         </div>
 
+        {encodeOn ? (
+          <div className="s2-muted s2-small" style={{ marginTop: 6 }}>
+            Live encoder: {stream?.live_encode ? "running" : "idle (starts with preview, proxy REC or SRT)"}
+          </div>
+        ) : null}
+
         <h4 className="s2-h">Recording</h4>
         <NameField id={ch.id} value={rec?.name ?? ""} />
         <div className="s2-row">
