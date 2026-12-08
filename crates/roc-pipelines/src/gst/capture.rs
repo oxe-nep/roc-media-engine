@@ -1597,7 +1597,8 @@ impl ChannelPipeline {
         self.webrtc_preview.as_ref().is_some_and(|p| !p.parked)
             || self.proxy_recording
             || self.srt
-            || self.udp_egress.is_some()
+            // UDP TS egress is not a reason on its own: it runs while
+            // something else has the chain open.
             || self.hq_branch.as_ref().is_some_and(|b| b.video_tee != "raw")
     }
 
