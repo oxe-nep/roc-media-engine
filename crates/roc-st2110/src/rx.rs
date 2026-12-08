@@ -138,17 +138,20 @@ mod dpdk {
         }
     }
 
+    /// What the receive thread polls for one leg.
+    #[derive(Clone, Copy)]
     struct Leg {
         index: usize,
+        port: u16,
+    }
+
+    /// A leg's steering, owned by the control thread.
+    struct Flow {
         port: u16,
         flow: *mut c_void,
         /// Kernel-side group membership (multicast MAC / IGMP), never read.
         _join: Option<UdpSocket>,
     }
-
-    // The flow handle is only used by the control thread (create/destroy);
-    // the receive thread just carries it while the stream is polled.
-    unsafe impl Send for Leg {}
 
     struct Active {
         key: StreamKey,
@@ -156,6 +159,14 @@ mod dpdk {
         legs: Vec<Leg>,
         depay: Box<dyn Depacketizer>,
         last_publish: Instant,
+    }
+
+    /// Control-thread record of a running stream.
+    struct Running {
+        key: StreamKey,
+        queue: u16,
+        legs: Vec<Leg>,
+        flows: Vec<Flow>,
     }
 
     /// Control thread → receive thread. Everything that can block (flow rules,
@@ -275,35 +286,28 @@ mod dpdk {
         let _ = ready.send(Ok(()));
 
         let mut free_queues: Vec<u16> = (0..queues).rev().collect();
-        let mut active: Vec<StreamKey> = Vec::new();
+        let mut running: Vec<Running> = Vec::new();
         while let Ok(cmd) = cmds.recv() {
             match cmd {
                 Cmd::Start { spec, depay, status, reply } => {
                     let key = spec.key();
-                    let r = if active.contains(&key) {
+                    let r = if running.iter().any(|r| r.key == key) {
                         Err(format!("device {} {:?} already receiving", key.0, key.1))
                     } else {
-                        prepare_stream(&ports, igmp_join, &mut free_queues, spec, depay).and_then(|a| {
-                            rx_tx.send(RxCmd::Add(a)).map_err(|_| "receive thread is gone".to_string())
-                        })
+                        start_stream(&ports, igmp_join, &mut free_queues, &rx_tx, spec, depay)
                     };
-                    if r.is_ok() {
-                        active.push(key);
+                    let r = r.map(|run| {
+                        running.push(run);
                         let mut s = status.lock();
                         s.running = true;
                         s.error = None;
-                    }
+                    });
                     let _ = reply.send(r);
                 }
                 Cmd::Stop { key, reply } => {
-                    if let Some(i) = active.iter().position(|k| *k == key) {
-                        active.swap_remove(i);
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        if rx_tx.send(RxCmd::Remove { key, reply: tx }).is_ok() {
-                            if let Ok(Some(s)) = rx.recv() {
-                                stop_stream(s, &mut free_queues);
-                            }
-                        }
+                    if let Some(i) = running.iter().position(|r| r.key == key) {
+                        let run = running.swap_remove(i);
+                        stop_stream(run, &rx_tx, &mut free_queues);
                     }
                     let _ = reply.send(());
                 }
@@ -397,81 +401,97 @@ mod dpdk {
         tracing::warn!("ST 2110 receive thread stopped");
     }
 
-    /// Queue + flow rules (+ kernel joins) for a stream, on the control thread.
-    fn prepare_stream(
+    /// Start a stream, on the control thread. The receive thread starts
+    /// polling the (still empty) queue first; then the flow rules go in, so
+    /// no packet waits in the ring for a poller.
+    fn start_stream(
         ports: &[u16],
         igmp_join: bool,
         free_queues: &mut Vec<u16>,
+        rx_tx: &std::sync::mpsc::Sender<RxCmd>,
         spec: StreamSpec,
         depay: Box<dyn Depacketizer>,
-    ) -> Result<Active, String> {
+    ) -> Result<Running, String> {
         let key = spec.key();
-        let queue = free_queues.pop().ok_or("no free RX queue (raise st2110.queues)")?;
-        let t0 = Instant::now();
-        let mut legs: Vec<Leg> = Vec::new();
+        let mut legs = Vec::new();
         for (index, l) in spec.legs.iter().enumerate() {
-            let Some(l) = l else { continue };
-            let Some(&port) = ports.get(index) else {
-                tracing::warn!(device = key.0, leg = index, "ST 2110: no port for leg; ignored");
+            if l.is_none() {
                 continue;
-            };
+            }
+            match ports.get(index) {
+                Some(&port) => legs.push(Leg { index, port }),
+                None => tracing::warn!(device = key.0, leg = index, "ST 2110: no port for leg; ignored"),
+            }
+        }
+        if legs.is_empty() {
+            return Err("no routed legs".into());
+        }
+        let queue = free_queues.pop().ok_or("no free RX queue (raise st2110.queues)")?;
+        let active = Active { key, queue, legs: legs.clone(), depay, last_publish: Instant::now() };
+        if rx_tx.send(RxCmd::Add(active)).is_err() {
+            free_queues.push(queue);
+            return Err("receive thread is gone".into());
+        }
+        let mut run = Running { key, queue, legs, flows: Vec::new() };
+
+        let t0 = Instant::now();
+        for leg in run.legs.clone() {
+            let Some(l) = &spec.legs[leg.index] else { continue };
             let mut err = ErrBuf::new();
             let src = l.source.map(|s| u32::from(s).to_be()).unwrap_or(0);
             let flow = unsafe {
-                roc_dpdk_flow_add(port, queue, u32::from(l.group).to_be(), src, l.port, err.ptr(), 512)
+                roc_dpdk_flow_add(leg.port, queue, u32::from(l.group).to_be(), src, l.port, err.ptr(), 512)
             };
             if flow.is_null() {
-                let e = format!("leg {index} flow rule: {}", err.text());
-                for leg in legs {
-                    destroy_flow(&leg);
-                }
-                free_queues.push(queue);
+                let e = format!("leg {} flow rule: {}", leg.index, err.text());
+                stop_stream(run, rx_tx, free_queues);
                 return Err(e);
             }
-            legs.push(Leg { index, port, flow, _join: if igmp_join { kernel_join(l) } else { None } });
-        }
-        if legs.is_empty() {
-            free_queues.push(queue);
-            return Err("no routed legs".into());
+            run.flows.push(Flow { port: leg.port, flow, _join: if igmp_join { kernel_join(l) } else { None } });
         }
         tracing::info!(
             device = key.0,
             queue,
-            legs = legs.len(),
+            legs = run.legs.len(),
             kind = ?key.1,
             format = %spec.describe(),
             setup_ms = t0.elapsed().as_millis() as u64,
             "ST 2110: receive started"
         );
-        Ok(Active { key, queue, legs, depay, last_publish: Instant::now() })
+        Ok(run)
     }
 
-    fn destroy_flow(leg: &Leg) {
-        let mut err = ErrBuf::new();
-        if unsafe { roc_dpdk_flow_del(leg.port, leg.flow, err.ptr(), 512) } != 0 {
-            tracing::warn!(port = leg.port, error = %err.text(), "ST 2110: flow destroy failed");
+    /// Stop a stream, on the control thread: steering off, take it back from
+    /// the receive thread, drain its queue.
+    fn stop_stream(run: Running, rx_tx: &std::sync::mpsc::Sender<RxCmd>, free_queues: &mut Vec<u16>) {
+        for f in &run.flows {
+            let mut err = ErrBuf::new();
+            if unsafe { roc_dpdk_flow_del(f.port, f.flow, err.ptr(), 512) } != 0 {
+                tracing::warn!(port = f.port, error = %err.text(), "ST 2110: flow destroy failed");
+            }
         }
-    }
-
-    /// On the control thread, after the receive thread let go of the stream.
-    fn stop_stream(mut s: Active, free_queues: &mut Vec<u16>) {
-        for leg in &s.legs {
-            destroy_flow(leg);
-        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let active = if rx_tx.send(RxCmd::Remove { key: run.key, reply: tx }).is_ok() {
+            rx.recv().ok().flatten()
+        } else {
+            None
+        };
         // Drain what is still queued so the next user of this queue starts clean.
         let mut bufs: [Mbuf; BURST] = [std::ptr::null_mut(); BURST];
-        for leg in &s.legs {
+        for leg in &run.legs {
             for _ in 0..1024 {
-                let n = unsafe { roc_dpdk_rx(leg.port, s.queue, bufs.as_mut_ptr(), BURST as u16) };
+                let n = unsafe { roc_dpdk_rx(leg.port, run.queue, bufs.as_mut_ptr(), BURST as u16) };
                 if n == 0 {
                     break;
                 }
                 unsafe { roc_dpdk_free_bulk(bufs.as_mut_ptr(), n as u32) };
             }
         }
-        s.depay.stopped();
-        tracing::info!(device = s.key.0, kind = ?s.key.1, "ST 2110: receive stopped");
-        free_queues.push(s.queue);
+        if let Some(mut a) = active {
+            a.depay.stopped();
+        }
+        tracing::info!(device = run.key.0, kind = ?run.key.1, "ST 2110: receive stopped");
+        free_queues.push(run.queue);
     }
 
     /// Join the group on the kernel netdev as well. The socket is bound to an
