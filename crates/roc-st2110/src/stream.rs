@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::assembler::{Assembler, Frame, LEGS};
 use crate::audio::{AudioAssembler, AudioFormat};
+use crate::clock::media_age_ns;
 use crate::format::VideoFormat;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -133,12 +134,82 @@ impl Rate {
     }
 }
 
+/// Media latency (capture → assembled, from the PTP-derived RTP timestamp)
+/// over one publish interval.
+#[derive(Default)]
+struct Latency {
+    n: u64,
+    sum: i64,
+    min: i64,
+    max: i64,
+}
+
+impl Latency {
+    fn add(&mut self, age_ns: i64) {
+        if self.n == 0 {
+            self.min = age_ns;
+            self.max = age_ns;
+        }
+        self.n += 1;
+        self.sum += age_ns;
+        self.min = self.min.min(age_ns);
+        self.max = self.max.max(age_ns);
+    }
+
+    /// `{min, avg, max}` in ms and reset; `null` if nothing was measured.
+    fn take(&mut self) -> Value {
+        let v = if self.n == 0 {
+            Value::Null
+        } else {
+            let ms = |ns: i64| (ns as f64 / 1e5).round() / 10.0;
+            serde_json::json!({"min": ms(self.min), "avg": ms(self.sum / self.n as i64), "max": ms(self.max)})
+        };
+        *self = Latency::default();
+        v
+    }
+}
+
+/// When the stream last had a problem a viewer could see (missing data after
+/// the 2022-7 merge), from a counter of such events.
+struct Problems {
+    count: u64,
+    last: Option<Instant>,
+}
+
+impl Problems {
+    fn new() -> Self {
+        Problems { count: 0, last: None }
+    }
+
+    fn update(&mut self, count: u64) {
+        if count > self.count {
+            self.last = Some(Instant::now());
+        }
+        self.count = count;
+    }
+
+    fn ago_s(&self) -> Option<f64> {
+        self.last.map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0)
+    }
+
+    /// No problem in the last `secs` seconds.
+    fn clean_for(&self, secs: u64) -> bool {
+        self.last.is_none_or(|t| t.elapsed().as_secs() >= secs)
+    }
+}
+
+/// Seconds without problems before a stream counts as OK again.
+const OK_AFTER_S: u64 = 10;
+
 pub struct VideoDepay {
     device: u32,
     asm: Assembler,
     sink: Box<dyn FrameSink>,
     status: Arc<Mutex<StreamStatus>>,
     rate: Rate,
+    latency: Latency,
+    problems: Problems,
+    started: Instant,
 }
 
 impl VideoDepay {
@@ -147,14 +218,55 @@ impl VideoDepay {
         let asm = Assembler::new(fmt);
         // In flight: 2 assembling + queued in GStreamer (appsrc 4, queues 3+2).
         asm.prefill(8);
-        VideoDepay { device, asm, sink, status, rate: Rate::new() }
+        VideoDepay {
+            device,
+            asm,
+            sink,
+            status,
+            rate: Rate::new(),
+            latency: Latency::default(),
+            problems: Problems::new(),
+            started: Instant::now(),
+        }
+    }
+
+    fn stats_json(&mut self, rate: f64) -> Value {
+        let unrecovered = self.asm.packets_unrecovered();
+        self.asm.stats.packets_expected = self.asm.packets_expected();
+        let st = &self.asm.stats;
+        self.problems.update(st.frames_incomplete + st.frames_missing + unrecovered + st.resets);
+        let fmt = self.asm.format();
+        let nominal = fmt.rate_num as f64 / fmt.rate_den as f64;
+        let mut v = serde_json::to_value(st).unwrap_or(Value::Null);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("packets_unrecovered".into(), unrecovered.into());
+            o.insert("frame_rate_nominal".into(), ((nominal * 1000.0).round() / 1000.0).into());
+            o.insert("latency_ms".into(), self.latency.take());
+            o.insert("last_problem_s_ago".into(), self.problems.ago_s().into());
+            o.insert("uptime_s".into(), self.started.elapsed().as_secs().into());
+            let flowing = (rate - nominal).abs() < nominal * 0.05;
+            o.insert("ok".into(), (flowing && self.problems.clean_for(OK_AFTER_S)).into());
+            if let Some(Value::Array(legs)) = o.get_mut("legs") {
+                for leg in legs.iter_mut().filter_map(|l| l.as_object_mut()) {
+                    let lost = leg.get("lost").and_then(Value::as_u64).unwrap_or(0);
+                    leg.insert("recovered".into(), lost.saturating_sub(unrecovered).into());
+                }
+            }
+        }
+        v
     }
 }
 
 impl Depacketizer for VideoDepay {
     fn push(&mut self, leg: usize, rtp: &[u8]) {
         let sink = &mut self.sink;
-        self.asm.push(leg, rtp, &mut |f| sink.frame(f));
+        let latency = &mut self.latency;
+        self.asm.push(leg, rtp, &mut |f| {
+            if let Some(age) = media_age_ns(f.rtp_ts, 90_000) {
+                latency.add(age);
+            }
+            sink.frame(f)
+        });
     }
 
     fn bad_packet(&mut self) {
@@ -163,19 +275,21 @@ impl Depacketizer for VideoDepay {
 
     fn publish(&mut self) {
         let (rate, fresh) = self.rate.tick(self.asm.stats.frames);
+        let stats = self.stats_json(rate);
         {
             let mut s = self.status.lock();
             s.units_per_sec = rate;
-            s.stats = serde_json::to_value(&self.asm.stats).unwrap_or(Value::Null);
+            s.stats = stats;
         }
         publish_video_input(self.device, self.asm.format(), fresh);
     }
 
     fn stopped(&mut self) {
+        let stats = self.stats_json(0.0);
         let mut s = self.status.lock();
         s.running = false;
         s.units_per_sec = 0.0;
-        s.stats = serde_json::to_value(&self.asm.stats).unwrap_or(Value::Null);
+        s.stats = stats;
         drop(s);
         roc_pipelines::publish_st2110_input(self.device, None);
     }
@@ -211,18 +325,51 @@ pub struct AudioDepay {
     sink: Box<dyn AudioSink>,
     status: Arc<Mutex<StreamStatus>>,
     rate: Rate,
+    latency: Latency,
+    problems: Problems,
+    started: Instant,
 }
 
 impl AudioDepay {
     pub fn new(fmt: AudioFormat, sink: Box<dyn AudioSink>, status: Arc<Mutex<StreamStatus>>) -> Self {
-        AudioDepay { asm: AudioAssembler::new(fmt), sink, status, rate: Rate::new() }
+        AudioDepay {
+            asm: AudioAssembler::new(fmt),
+            sink,
+            status,
+            rate: Rate::new(),
+            latency: Latency::default(),
+            problems: Problems::new(),
+            started: Instant::now(),
+        }
+    }
+
+    fn stats_json(&mut self, rate: f64) -> Value {
+        let st = &self.asm.stats;
+        self.problems.update(st.frames_lost + st.packets_late + st.resets);
+        let mut v = serde_json::to_value(st).unwrap_or(Value::Null);
+        if let Some(o) = v.as_object_mut() {
+            o.insert("latency_ms".into(), self.latency.take());
+            o.insert("last_problem_s_ago".into(), self.problems.ago_s().into());
+            o.insert("uptime_s".into(), self.started.elapsed().as_secs().into());
+            // 200 chunks/s = 48 kHz in 5 ms chunks.
+            let flowing = (rate - 200.0).abs() < 10.0;
+            o.insert("ok".into(), (flowing && self.problems.clean_for(OK_AFTER_S)).into());
+        }
+        v
     }
 }
 
 impl Depacketizer for AudioDepay {
     fn push(&mut self, leg: usize, rtp: &[u8]) {
         let sink = &mut self.sink;
-        self.asm.push(leg, rtp, &mut |ts, c| sink.chunk(ts, c));
+        let latency = &mut self.latency;
+        let rate = self.asm.format().rate;
+        self.asm.push(leg, rtp, &mut |ts, c| {
+            if let Some(age) = media_age_ns(ts, rate) {
+                latency.add(age);
+            }
+            sink.chunk(ts, c)
+        });
     }
 
     fn bad_packet(&mut self) {
@@ -231,15 +378,17 @@ impl Depacketizer for AudioDepay {
 
     fn publish(&mut self) {
         let (rate, _) = self.rate.tick(self.asm.stats.chunks);
+        let stats = self.stats_json(rate);
         let mut s = self.status.lock();
         s.units_per_sec = rate;
-        s.stats = serde_json::to_value(&self.asm.stats).unwrap_or(Value::Null);
+        s.stats = stats;
     }
 
     fn stopped(&mut self) {
+        let stats = self.stats_json(0.0);
         let mut s = self.status.lock();
         s.running = false;
         s.units_per_sec = 0.0;
-        s.stats = serde_json::to_value(&self.asm.stats).unwrap_or(Value::Null);
+        s.stats = stats;
     }
 }

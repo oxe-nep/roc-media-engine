@@ -42,8 +42,13 @@ pub struct LegStats {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AsmStats {
     pub frames: u64,
+    /// Frames emitted with payload missing (lost on both legs).
     pub frames_incomplete: u64,
+    /// Whole frames never seen (gaps in the frame timestamps).
+    pub frames_missing: u64,
     pub missing_bytes: u64,
+    /// Packets the sender sent (merged sequence range) since start.
+    pub packets_expected: u64,
     pub packets_used: u64,
     pub packets_dup: u64,
     pub packets_late: u64,
@@ -71,12 +76,20 @@ pub struct Assembler {
     last_emitted: Option<u32>,
     win: SeqWindow,
     leg_seq: [Option<u32>; LEGS],
+    /// First and newest merged sequence number of the current epoch, and the
+    /// expected-packet count of earlier epochs (before resets).
+    seq_first: Option<u32>,
+    seq_head: u32,
+    expected_before: u64,
+    /// Nominal RTP ticks between frames.
+    frame_ticks: f64,
     pub stats: AsmStats,
 }
 
 impl Assembler {
     pub fn new(fmt: VideoFormat) -> Self {
         let (pg_bytes, pg_pixels) = fmt.pgroup();
+        let (fmt_rate_num, fmt_rate_den) = (fmt.rate_num.max(1), fmt.rate_den.max(1));
         Assembler {
             stride: fmt.stride(),
             line_bytes: fmt.line_bytes(),
@@ -90,6 +103,10 @@ impl Assembler {
             last_emitted: None,
             win: SeqWindow::new(),
             leg_seq: [None; LEGS],
+            seq_first: None,
+            seq_head: 0,
+            expected_before: 0,
+            frame_ticks: 90_000.0 * fmt_rate_den as f64 / fmt_rate_num as f64,
             stats: AsmStats::default(),
         }
     }
@@ -148,7 +165,18 @@ impl Assembler {
                 self.stats.packets_late += 1;
                 return;
             }
-            Seen::Restarted => self.stats.resets += 1,
+            Seen::Restarted => {
+                self.stats.resets += 1;
+                self.new_epoch();
+            }
+        }
+        match self.seq_first {
+            None => {
+                self.seq_first = Some(p.seq32);
+                self.seq_head = p.seq32;
+            }
+            Some(_) if (p.seq32.wrapping_sub(self.seq_head) as i32) > 0 => self.seq_head = p.seq32,
+            Some(_) => {}
         }
         self.stats.legs[leg].used += 1;
         self.stats.packets_used += 1;
@@ -224,8 +252,33 @@ impl Assembler {
         Some(pos)
     }
 
+    /// Merged packets never received on either leg (not recovered by
+    /// 2022-7). Packets of the newest frame still in flight count until they
+    /// arrive, so this can be a few packets high for a moment.
+    pub fn packets_unrecovered(&self) -> u64 {
+        self.packets_expected().saturating_sub(self.stats.packets_used)
+    }
+
+    pub fn packets_expected(&self) -> u64 {
+        let cur = self.seq_first.map_or(0, |f| self.seq_head.wrapping_sub(f) as u64 + 1);
+        self.expected_before + cur
+    }
+
+    /// Sequence numbering restarted: close the current expected range.
+    fn new_epoch(&mut self) {
+        self.expected_before = self.packets_expected();
+        self.seq_first = None;
+    }
+
     fn emit_front(&mut self, emit: &mut impl FnMut(Frame)) {
         let Some(s) = self.slots.pop_front() else { return };
+        if let Some(last) = self.last_emitted {
+            let d = s.key.wrapping_sub(last) as i32;
+            if d > 0 && (d as f64) < self.frame_ticks * 500.0 {
+                let gap = (d as f64 / self.frame_ticks).round() as u64;
+                self.stats.frames_missing += gap.saturating_sub(1);
+            }
+        }
         let complete = s.filled >= self.payload_bytes;
         let missing = self.payload_bytes.saturating_sub(s.filled);
         self.stats.frames += 1;
@@ -245,6 +298,7 @@ impl Assembler {
         self.last_emitted = None;
         self.win = SeqWindow::new();
         self.leg_seq = [None; LEGS];
+        self.new_epoch();
         self.stats.resets += 1;
     }
 }
@@ -402,6 +456,25 @@ mod tests {
         assert_eq!(ts, vec![(1000, false), (2800, true), (4600, true)]);
         assert_eq!(asm.stats.frames_incomplete, 1);
         assert_eq!(asm.stats.missing_bytes, 20);
+    }
+
+    #[test]
+    fn counts_missing_frames_and_unrecovered_packets() {
+        // fmt(): 25 fps -> 3600 ticks/frame.
+        let mut asm = Assembler::new(fmt(false));
+        let mut feed: Vec<(usize, Vec<u8>)> = Vec::new();
+        feed.extend(frame_packets(0, 1000, 4).into_iter().map(|p| (0, p)));
+        // Frame 4600 (seq 4..8) never arrives on either leg.
+        let c = frame_packets(8, 8200, 4);
+        // Line 1 of frame 8200 is lost on red, recovered from blue.
+        feed.extend([(0, c[0].clone()), (1, c[1].clone()), (0, c[2].clone()), (0, c[3].clone())]);
+        feed.extend(frame_packets(12, 11800, 4).into_iter().map(|p| (0, p)));
+        let out = collect(&mut asm, &feed);
+        assert_eq!(out.len(), 3);
+        assert_eq!(asm.stats.frames_missing, 1);
+        assert_eq!(asm.packets_expected(), 16);
+        assert_eq!(asm.packets_unrecovered(), 4, "the missing frame's packets");
+        assert_eq!(asm.stats.frames_incomplete, 0);
     }
 
     #[test]

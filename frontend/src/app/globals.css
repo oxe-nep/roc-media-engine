@@ -4555,6 +4555,12 @@ body:has(.commentator-root) .container {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.st2110-nic {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  margin-top: 6px;
+}
 .sysm-mismatch {
   margin-left: 8px;
   font-size: 0.72rem;

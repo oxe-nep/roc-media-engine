@@ -1034,3 +1034,78 @@ export type DashboardSnapshot = {
   meters_playout: Record<string, AudioLevels>;
 };
 
+
+// ---- ST 2110 receive path (/api/st2110; 404 when the engine has none) ----
+
+export interface St2110Leg {
+  packets: number;
+  bytes: number;
+  /** Packets this leg delivered first (used). */
+  used: number;
+  /** Packets missing on this leg alone. */
+  lost: number;
+  /** Of those, filled in from the other leg (ST 2022-7). Video only. */
+  recovered?: number;
+  ssrc: number | null;
+}
+
+export interface St2110Stats {
+  ok?: boolean;
+  last_problem_s_ago?: number | null;
+  uptime_s?: number;
+  latency_ms?: { min: number; avg: number; max: number } | null;
+  legs: St2110Leg[];
+  packets_used: number;
+  packets_dup: number;
+  packets_late: number;
+  packets_bad: number;
+  resets: number;
+  // video
+  frames?: number;
+  frames_incomplete?: number;
+  frames_missing?: number;
+  missing_bytes?: number;
+  packets_expected?: number;
+  packets_unrecovered?: number;
+  frame_rate_nominal?: number;
+  // audio
+  chunks?: number;
+  frames_lost?: number;
+}
+
+export interface St2110LegSpec {
+  group: string;
+  source: string | null;
+  port: number;
+  interface_ip: string;
+}
+
+export interface St2110Stream {
+  device: number;
+  kind: "video" | "audio";
+  receiver_id: string;
+  format: string;
+  legs: (St2110LegSpec | null)[];
+  channel_device: string;
+  snapshot: string | null;
+  status: { running: boolean; error: string | null; units_per_sec: number; stats: St2110Stats | null };
+}
+
+export interface St2110Status {
+  rx: {
+    ready: boolean;
+    error: string | null;
+    ports: { pci: string; ipackets: number; imissed: number; ierrors: number; rx_nombuf: number }[];
+  } | null;
+  init_error: string | null;
+  streams: St2110Stream[];
+  failed: { device: number; kind: string; receiver_id: string; error: string }[];
+}
+
+/** ST 2110 receive status, or `null` if this engine has no ST 2110 input. */
+export async function fetchSt2110(): Promise<St2110Status | null> {
+  const res = await apiFetch("/api/st2110");
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`st2110: ${res.status}`);
+  return res.json();
+}

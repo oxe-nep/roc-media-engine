@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useBodyScrollLock } from "@/hooks/useBodyScrollLock";
 import MetricChart, { type ChartSeries } from "@/components/MetricChart";
+import St2110Panel from "@/components/St2110Panel";
 import {
   fetchSystemHistory,
   type SystemHistPoint,
@@ -399,6 +400,8 @@ export default function SystemStatusModal({ open, metrics: m, live, onClose }: P
 
             <h3 className="sysm-section">Inputs</h3>
             {inputs.length ? <InputsTable inputs={inputs} /> : <div className="sysm-muted">No channel data.</div>}
+
+            <St2110Panel open={open} />
           </>
         )}
       </div>
