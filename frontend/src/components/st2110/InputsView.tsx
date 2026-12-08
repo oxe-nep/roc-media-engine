@@ -132,6 +132,7 @@ export default function InputsView() {
       </div>
 
       {channels.length === 0 ? <div className="s2-empty">No channels. Add one with “Add channel”.</div> : null}
+      <div className={`s2-split${openChannel ? " with-panel" : ""}`}>
       <div className="s2-tiles" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${SIZE_PX[size]}px, 1fr))` }}>
         {channels.map((c) => (
           <InputTile
@@ -148,6 +149,7 @@ export default function InputsView() {
         ))}
       </div>
       {openChannel ? <InputPanel ch={openChannel} onClose={() => setOpen(null)} onSchedule={() => setSchedule([openChannel.id])} /> : null}
+      </div>
       {schedule ? <ScheduleDialog ids={schedule} names={names} recordings={recordings} onClose={() => setSchedule(null)} /> : null}
     </section>
   );

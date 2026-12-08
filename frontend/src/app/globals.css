@@ -4761,3 +4761,13 @@ pre.s2-err { white-space: pre-wrap; font: inherit; font-size: 0.85rem; }
 .s2-rec-inline { margin-left: 8px; padding: 1px 6px; border-radius: 3px; background: var(--red); color: #fff; font-size: 0.7rem; font-weight: 700; }
 .header-actions { display: flex; align-items: center; gap: 10px; }
 @media (max-width: 800px) { .s2-settings { grid-template-columns: 1fr; } .s2-side { flex-direction: row; flex-wrap: wrap; position: static; } }
+
+/* Channel panel beside the tiles (not over them) on wide screens. */
+.s2-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (min-width: 1100px) {
+  .s2-split.with-panel { grid-template-columns: minmax(0, 1fr) clamp(420px, 34vw, 620px); }
+  .s2-split .s2-panel {
+    position: sticky; top: 12px; right: auto; bottom: auto; z-index: auto; width: auto;
+    height: calc(100vh - 24px); border: 1px solid var(--border-strong); border-radius: 6px; box-shadow: none;
+  }
+}
