@@ -175,17 +175,23 @@ struct Segment {
     len: usize,
 }
 
-/// ST 2110-20 packetizer (progressive, GPM, one SRD per packet, packets never
-/// cross lines) with the 2110-21 Type N schedule.
+/// ST 2110-20 packetizer (GPM, one SRD per packet, packets never cross
+/// lines) with the 2110-21 Type N schedule. It works in units: frames for
+/// progressive, fields for interlaced (field 1 = even lines, F = 0; each
+/// field has its own RTP timestamp and marker).
 pub struct VideoPacketizer {
     fmt: VideoFormat,
     ssrc: u32,
     pt: u8,
     segments: Vec<Segment>,
-    /// Packets per frame.
+    /// Units per frame: 1, or 2 for interlaced.
+    fpu: u64,
+    /// Lines per unit.
+    unit_lines: u32,
+    /// Packets per unit.
     npackets: u32,
     seq: u32,
-    /// Current frame index since the TAI epoch, and packet within it.
+    /// Current unit index since the TAI epoch, and packet within it.
     frame: u64,
     pkt: u32,
     data: FrameRef,
@@ -196,9 +202,11 @@ pub struct VideoPacketizer {
 
 impl VideoPacketizer {
     pub fn new(fmt: VideoFormat, ssrc: u32, pt: u8) -> Result<Self, String> {
-        if fmt.interlaced {
-            return Err("interlaced sending is not supported yet".into());
+        let fpu: u64 = if fmt.interlaced { 2 } else { 1 };
+        if fmt.interlaced && fmt.height % 2 != 0 {
+            return Err("interlaced height must be even".into());
         }
+        let unit_lines = fmt.height / fpu as u32;
         let (pg_bytes, pg_px) = fmt.pgroup();
         let line = fmt.line_bytes();
         let pgroups = line / pg_bytes;
@@ -211,13 +219,15 @@ impl VideoPacketizer {
             segments.push(Segment { offset_px: (pg * pg_px) as u16, byte_offset: pg * pg_bytes, len: count * pg_bytes });
             pg += count;
         }
-        let npackets = segments.len() as u32 * fmt.height;
+        let npackets = segments.len() as u32 * unit_lines;
         let data = black_frame(&fmt);
         Ok(VideoPacketizer {
             fmt,
             ssrc,
             pt,
             segments,
+            fpu,
+            unit_lines,
             npackets,
             seq: 0,
             frame: 0,
@@ -233,32 +243,37 @@ impl VideoPacketizer {
         self.npackets
     }
 
-    /// Start of frame `k`, TAI ns (exact for fractional rates too).
+    /// Start of unit `k`, TAI ns (exact for fractional rates too).
     fn frame_start(&self, k: u64) -> u64 {
-        (k as u128 * 1_000_000_000 * self.fmt.rate_den as u128 / self.fmt.rate_num as u128) as u64
+        (k as u128 * 1_000_000_000 * self.fmt.rate_den as u128 / (self.fmt.rate_num as u128 * self.fpu as u128)) as u64
     }
 
-    /// Send time of packet `i` of frame `k`: frame start + TRO_default + i × TRS
-    /// (ST 2110-21 gapped; 1080-line formats: TRO = 43/1125, active 1080/1125
-    /// of the frame; 720p: 28/750 and 720/750).
+    /// Send time of packet `i` of unit `k`: unit start + TRO_default + i × TRS
+    /// (ST 2110-21 gapped; 1080p: TRO = 43/1125 Tframe, active 1080/1125;
+    /// 1080i: TRO = 22/1125 Tframe per field, 540 active lines per field;
+    /// 720p: 28/750 and 720/750).
     fn packet_time(&self, k: u64, i: u32) -> u64 {
-        let (tro_num, tro_den, act_num) = match self.fmt.height {
-            720 => (28u128, 750u128, 720u128),
-            h => (43, 1125, (h as u128).min(1125)),
+        let (tro_num, tro_den) = match (self.fmt.height, self.fpu) {
+            (720, _) => (28u128, 750u128),
+            (_, 2) => (22, 1125),
+            _ => (43, 1125),
         };
+        let act = (self.unit_lines as u128).min(tro_den);
         let num = self.fmt.rate_num as u128;
         let den = self.fmt.rate_den as u128;
         let n = self.npackets as u128;
-        // t = Tframe × (k + TRO/1 + i × act/(tro_den × N)), Tframe = 1e9·den/num
-        let x = k as u128 * tro_den * n + tro_num * n + i as u128 * act_num;
-        (x * 1_000_000_000 * den / (num * tro_den * n)) as u64
+        let f = self.fpu as u128;
+        // t = Tframe × (k/f + TRO + i × act/(tro_den × N)), Tframe = 1e9·den/num
+        let x = k as u128 * tro_den * n + tro_num * n * f + i as u128 * act * f;
+        (x * 1_000_000_000 * den / (num * tro_den * n * f)) as u64
     }
 
-    /// Start with the first frame whose first packet is after `t` (TAI ns).
+    /// Start with the first unit whose first packet is after `t` (TAI ns);
+    /// interlaced starts on a first field.
     pub fn start_after(&mut self, t: u64) {
         let period = self.frame_start(1).max(1);
         let mut k = t / period;
-        while self.packet_time(k, 0) <= t {
+        while self.packet_time(k, 0) <= t || k % self.fpu != 0 {
             k += 1;
         }
         self.frame = k;
@@ -279,7 +294,8 @@ impl VideoPacketizer {
     /// RTP + payload of the next packet into `out` (≥ 1500 bytes); returns its
     /// length and advances. Takes a new frame from `src` at each frame start.
     pub fn write_next(&mut self, out: &mut [u8], src: &mut dyn VideoSource) -> usize {
-        if self.pkt == 0 {
+        let field = self.frame % self.fpu;
+        if self.pkt == 0 && field == 0 {
             match src.next_frame() {
                 Some(f) if (*f).as_ref().len() >= self.fmt.stride() * self.fmt.height as usize => self.data = f,
                 _ => self.repeated += u64::from(self.frames > 0),
@@ -289,13 +305,15 @@ impl VideoPacketizer {
         let row = self.pkt / per_line;
         let seg = self.segments[(self.pkt % per_line) as usize];
         let last = self.pkt + 1 == self.npackets;
-        let ts = (self.frame as u128 * 90_000 * self.fmt.rate_den as u128 / self.fmt.rate_num as u128) as u32;
+        let ts = (self.frame as u128 * 90_000 * self.fmt.rate_den as u128
+            / (self.fmt.rate_num as u128 * self.fpu as u128)) as u32;
         rtp_header(out, last, self.pt, self.seq as u16, ts, self.ssrc);
         out[12..14].copy_from_slice(&((self.seq >> 16) as u16).to_be_bytes());
         out[14..16].copy_from_slice(&(seg.len as u16).to_be_bytes());
-        out[16..18].copy_from_slice(&(row as u16 & 0x7fff).to_be_bytes());
+        out[16..18].copy_from_slice(&(((field as u16) << 15) | (row as u16 & 0x7fff)).to_be_bytes());
         out[18..20].copy_from_slice(&(seg.offset_px & 0x7fff).to_be_bytes());
-        let src_off = row as usize * self.fmt.stride() + seg.byte_offset;
+        let line = row as usize * self.fpu as usize + field as usize;
+        let src_off = line * self.fmt.stride() + seg.byte_offset;
         let data: &[u8] = (*self.data).as_ref();
         out[VIDEO_RTP_HDR..VIDEO_RTP_HDR + seg.len].copy_from_slice(&data[src_off..src_off + seg.len]);
 
@@ -304,7 +322,9 @@ impl VideoPacketizer {
         if last {
             self.pkt = 0;
             self.frame += 1;
-            self.frames += 1;
+            if field + 1 == self.fpu {
+                self.frames += 1;
+            }
         }
         VIDEO_RTP_HDR + seg.len
     }
@@ -743,6 +763,56 @@ mod tests {
         // The extra packet is the first of frame k+2: its timestamp is that frame's start at 90 kHz.
         let rtp = crate::rtp::parse_rtp(&buf[..1220]).unwrap();
         assert_eq!(rtp.timestamp, (p.frame as u128 * 1800) as u32, "frame-aligned 90 kHz timestamp");
+    }
+
+    /// A frame whose every line holds its own line number (first byte).
+    struct LineNumbered(VideoFormat);
+
+    impl VideoSource for LineNumbered {
+        fn next_frame(&mut self) -> Option<FrameRef> {
+            let st = self.0.stride();
+            let mut v = vec![0u8; self.0.frame_bytes()];
+            for (l, row) in v.chunks_mut(st).enumerate() {
+                row.fill(l as u8);
+            }
+            Some(Arc::new(v))
+        }
+    }
+
+    #[test]
+    fn interlaced_fields_reassemble_with_the_receiver() {
+        let fmt = crate::format::parse_fmtp(
+            "sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=25; depth=10; interlace",
+        )
+        .unwrap();
+        let mut p = VideoPacketizer::new(fmt.clone(), 0x1234, 96).unwrap();
+        assert_eq!(p.packets_per_frame(), 2160, "per field");
+        p.start_after(1_765_000_000_000_000_123);
+        assert_eq!(p.frame % 2, 0, "starts on a first field");
+        // Field 2 starts half a frame (20 ms) after field 1, both with TRO 22/1125.
+        let k = p.frame;
+        assert_eq!(p.packet_time(k, 0), k * 20_000_000 + 40_000_000 * 22 / 1125);
+        assert_eq!(p.packet_time(k + 1, 0) - p.packet_time(k, 0), 20_000_000);
+        let mut src = LineNumbered(fmt.clone());
+        let mut asm = crate::assembler::Assembler::new(fmt.clone());
+        let mut frames = Vec::new();
+        let mut buf = vec![0u8; 2048];
+        let mut markers = 0;
+        for _ in 0..(2160 * 4 + 1) {
+            let n = p.write_next(&mut buf, &mut src);
+            let rtp = crate::rtp::parse_rtp(&buf[..n]).unwrap();
+            markers += rtp.marker as u32;
+            asm.push(0, &buf[..n], &mut |f| frames.push(f));
+        }
+        assert_eq!(markers, 4, "a marker per field");
+        assert_eq!(p.frames, 2);
+        let f = frames.first().expect("assembler emitted no frame");
+        assert!(f.complete && f.missing_bytes == 0, "frame incomplete");
+        let d = f.buf.as_ref();
+        let st = fmt.stride();
+        for l in [0usize, 1, 2, 3, 538, 539, 1078, 1079] {
+            assert_eq!(d[l * st], l as u8, "line {l} back in place");
+        }
     }
 
     #[test]

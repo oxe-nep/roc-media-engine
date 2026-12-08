@@ -11,6 +11,8 @@ pub struct ClockState {
     /// NMOS form: `ec-46-70-ff-fe-0d-01-1f`.
     pub gmid: Option<String>,
     pub locked: bool,
+    /// The grandmaster's timeTraceable flag.
+    pub traceable: bool,
     /// TAI time of the last change (node `version` follows it).
     pub changed: Option<String>,
 }
@@ -20,7 +22,7 @@ impl ClockState {
         json!({
             "name": "clk01",
             "ref_type": "ptp",
-            "traceable": self.locked,
+            "traceable": self.locked && self.traceable,
             "version": "IEEE1588-2008",
             "gmid": self.gmid.clone().unwrap_or_else(|| "00-00-00-00-00-00-00-00".into()),
             "locked": self.locked,
@@ -43,14 +45,25 @@ pub fn gmid_from_pmc(v: &str) -> Option<String> {
     )
 }
 
-pub fn parse_pmc(text: &str) -> Option<(Option<String>, bool)> {
+/// What `pmc` says: grandmaster id, whether we are locked, and whether the
+/// grandmaster's time is traceable.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmcInfo {
+    pub gmid: Option<String>,
+    pub locked: bool,
+    pub traceable: bool,
+}
+
+pub fn parse_pmc(text: &str) -> Option<PmcInfo> {
     let mut gm = None;
     let mut state = None;
+    let mut traceable = false;
     for l in text.lines() {
         let mut it = l.split_whitespace();
         match (it.next(), it.next()) {
             (Some("grandmasterIdentity"), Some(v)) => gm = gmid_from_pmc(v),
             (Some("portState"), Some(v)) => state = Some(v.to_string()),
+            (Some("timeTraceable"), Some(v)) => traceable = v == "1",
             _ => {}
         }
     }
@@ -58,12 +71,23 @@ pub fn parse_pmc(text: &str) -> Option<(Option<String>, bool)> {
         return None;
     }
     let locked = matches!(state.as_deref(), Some("SLAVE") | Some("CLIENT") | Some("TIME_RECEIVER"));
-    Some((gm, locked))
+    Some(PmcInfo { gmid: gm, locked, traceable })
 }
 
-async fn query(uds: &str, domain: u8) -> Option<(Option<String>, bool)> {
+async fn query(uds: &str, domain: u8) -> Option<PmcInfo> {
     let out = tokio::process::Command::new("/usr/sbin/pmc")
-        .args(["-u", "-b", "0", "-d", &domain.to_string(), "-s", uds, "GET PARENT_DATA_SET", "GET PORT_DATA_SET"])
+        .args([
+            "-u",
+            "-b",
+            "0",
+            "-d",
+            &domain.to_string(),
+            "-s",
+            uds,
+            "GET PARENT_DATA_SET",
+            "GET PORT_DATA_SET",
+            "GET TIME_PROPERTIES_DATA_SET",
+        ])
         .output()
         .await
         .ok()?;
@@ -80,7 +104,7 @@ pub fn spawn_poll(uds: Vec<String>, domain: u8, state: Arc<Mutex<ClockState>>) {
             for s in &uds {
                 if let Some(r) = query(s, domain).await {
                     // Prefer a locked leg; otherwise remember the first answer.
-                    let locked = r.1;
+                    let locked = r.locked;
                     if got.is_none() || locked {
                         got = Some(r);
                     }
@@ -89,13 +113,14 @@ pub fn spawn_poll(uds: Vec<String>, domain: u8, state: Arc<Mutex<ClockState>>) {
                     }
                 }
             }
-            let (gmid, locked) = got.unwrap_or((None, false));
+            let PmcInfo { gmid, locked, traceable } = got.unwrap_or(PmcInfo { gmid: None, locked: false, traceable: false });
             {
                 let mut st = state.lock();
-                if st.gmid != gmid || st.locked != locked {
-                    tracing::info!(gmid = ?gmid, locked, "NMOS node clock changed");
+                if st.gmid != gmid || st.locked != locked || st.traceable != traceable {
+                    tracing::info!(gmid = ?gmid, locked, traceable, "NMOS node clock changed");
                     st.gmid = gmid;
                     st.locked = locked;
+                    st.traceable = traceable;
                     st.changed = Some(crate::tai::now_str());
                 }
             }
@@ -111,8 +136,11 @@ mod tests {
     #[test]
     fn parses_pmc_output() {
         let out = "sending: GET PARENT_DATA_SET\n\tb83fd2.fffe.2a02c8-1 seq 0 RESPONSE MANAGEMENT PARENT_DATA_SET\n\
-\t\tgrandmasterIdentity                   ec4670.fffe.0d011f\n\t\tportState               SLAVE\n";
-        assert_eq!(parse_pmc(out), Some((Some("ec-46-70-ff-fe-0d-01-1f".into()), true)));
+\t\tgrandmasterIdentity                   ec4670.fffe.0d011f\n\t\tportState               SLAVE\n\t\ttimeTraceable         1\n";
+        assert_eq!(
+            parse_pmc(out),
+            Some(PmcInfo { gmid: Some("ec-46-70-ff-fe-0d-01-1f".into()), locked: true, traceable: true })
+        );
         assert_eq!(parse_pmc("sending: GET PORT_DATA_SET\n"), None);
         assert_eq!(gmid_from_pmc("bad"), None);
     }

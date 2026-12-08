@@ -16,13 +16,33 @@ use crate::model::Format;
 /// RTP source port when left on `auto` (what DeckLink senders use).
 pub const SOURCE_PORT: u16 = 5004;
 
-/// What every sender sends for now: 1080p50, 10-bit 4:2:2, BT.709 SDR.
-pub const VIDEO_WIDTH: u32 = 1920;
-pub const VIDEO_HEIGHT: u32 = 1080;
-pub const VIDEO_RATE: (u32, u32) = (50, 1);
+/// Video senders send 10-bit 4:2:2, BT.709 SDR, in a [`VideoMode`].
 pub const VIDEO_DEPTH: u32 = 10;
 pub const VIDEO_PT: u8 = 96;
 pub const AUDIO_PT: u8 = 97;
+
+/// Raster and rate of a video sender (1080p50 unless set otherwise).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoMode {
+    pub width: u32,
+    pub height: u32,
+    /// Frame rate (frames, not fields, when interlaced).
+    pub rate_num: u32,
+    pub rate_den: u32,
+    pub interlaced: bool,
+}
+
+impl Default for VideoMode {
+    fn default() -> Self {
+        VideoMode { width: 1920, height: 1080, rate_num: 50, rate_den: 1, interlaced: false }
+    }
+}
+
+impl VideoMode {
+    fn rate(&self) -> String {
+        if self.rate_den == 1 { self.rate_num.to_string() } else { format!("{}/{}", self.rate_num, self.rate_den) }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SenderDef {
@@ -36,6 +56,8 @@ pub struct SenderDef {
     pub description: String,
     pub tags: Value,
     pub cfg: NmosSender,
+    /// Current video mode (video senders).
+    pub video: VideoMode,
 }
 
 impl SenderDef {
@@ -227,25 +249,28 @@ fn media_section(def: &SenderDef, leg: (Ipv4Addr, Ipv4Addr, u16, u16), refclk: &
             s += &format!("c=IN IP4 {group}/64\r\n");
             s += &format!("a=source-filter: incl IN IP4 {group} {src}\r\n");
             s += &format!("a=rtpmap:{AUDIO_PT} L24/48000/{channels}\r\n");
-            let groups = (channels as usize).div_ceil(4);
-            let order = if channels % 4 == 0 {
-                vec!["SGRP"; groups].join(",")
-            } else {
-                (0..channels).map(|_| "M").collect::<Vec<_>>().join(",")
-            };
+            // Stereo pairs (ST), plus a mono (M) for an odd last channel.
+            let mut order = vec!["ST"; channels as usize / 2];
+            if channels % 2 == 1 {
+                order.push("M");
+            }
+            let order = order.join(",");
             s += &format!("a=fmtp:{AUDIO_PT} channel-order=SMPTE2110.({order})\r\n");
             s += "a=ptime:0.125\r\na=maxptime:0.125\r\n";
         }
         _ => {
-            let (n, d) = VIDEO_RATE;
-            let rate = if d == 1 { n.to_string() } else { format!("{n}/{d}") };
+            let v = def.video;
+            let rate = v.rate();
+            let interlace = if v.interlaced { "interlace; " } else { "" };
             s += &format!("m=video {dport} RTP/AVP {VIDEO_PT}\r\n");
             s += &format!("c=IN IP4 {group}/64\r\n");
             s += &format!("a=source-filter: incl IN IP4 {group} {src}\r\n");
             s += &format!("a=rtpmap:{VIDEO_PT} raw/90000\r\n");
             s += &format!(
-                "a=fmtp:{VIDEO_PT} sampling=YCbCr-4:2:2; width={VIDEO_WIDTH}; height={VIDEO_HEIGHT}; exactframerate={rate}; \
-depth={VIDEO_DEPTH}; TCS=SDR; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN; \r\n"
+                "a=fmtp:{VIDEO_PT} sampling=YCbCr-4:2:2; width={}; height={}; exactframerate={rate}; {interlace}\
+depth={VIDEO_DEPTH}; TCS=SDR; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017; TP=2110TPN; \r\n",
+                v.width,
+                v.height
             );
         }
     }
@@ -257,11 +282,14 @@ depth={VIDEO_DEPTH}; TCS=SDR; colorimetry=BT709; PM=2110GPM; SSN=ST2110-20:2017;
 }
 
 /// The sender's transport file for its active parameters.
-pub fn sdp(def: &SenderDef, active: &SenderConn, version: &str, gmid: Option<&str>, domain: u8) -> String {
+///
+/// `ts-refclk` is `ptp=IEEE1588-2008:traceable` when the grandmaster says its
+/// time is traceable (ST 2110-10 8.2), otherwise the grandmaster id and domain.
+pub fn sdp(def: &SenderDef, active: &SenderConn, version: &str, gmid: Option<&str>, traceable: bool, domain: u8) -> String {
     let legs: Vec<_> = (0..active.transport_params.len()).filter_map(|i| active.leg(i)).collect();
     let refclk = match gmid {
-        Some(g) => format!("ptp=IEEE1588-2008:{}:{domain}", g.to_ascii_uppercase()),
-        None => "ptp=IEEE1588-2008:traceable".into(),
+        Some(g) if !traceable => format!("ptp=IEEE1588-2008:{}:{domain}", g.to_ascii_uppercase()),
+        _ => "ptp=IEEE1588-2008:traceable".into(),
     };
     let origin = legs.first().map(|l| l.0.to_string()).unwrap_or_else(|| "0.0.0.0".into());
     let sess_version: u64 = version.split(':').next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -302,20 +330,21 @@ pub fn flow_json(def: &SenderDef, version: &str) -> Value {
             o.insert("bit_depth".into(), json!(24));
         }
         _ => {
-            let (n, d) = VIDEO_RATE;
+            let v = def.video;
+            let (w, h) = (v.width, v.height);
             o.insert("media_type".into(), json!("video/raw"));
-            o.insert("grain_rate".into(), json!({"numerator": n, "denominator": d}));
-            o.insert("frame_width".into(), json!(VIDEO_WIDTH));
-            o.insert("frame_height".into(), json!(VIDEO_HEIGHT));
-            o.insert("interlace_mode".into(), json!("progressive"));
+            o.insert("grain_rate".into(), json!({"numerator": v.rate_num, "denominator": v.rate_den}));
+            o.insert("frame_width".into(), json!(w));
+            o.insert("frame_height".into(), json!(h));
+            o.insert("interlace_mode".into(), json!(if v.interlaced { "interlaced_tff" } else { "progressive" }));
             o.insert("colorspace".into(), json!("BT709"));
             o.insert("transfer_characteristic".into(), json!("SDR"));
             o.insert(
                 "components".into(),
                 json!([
-                    {"name": "Y", "width": VIDEO_WIDTH, "height": VIDEO_HEIGHT, "bit_depth": VIDEO_DEPTH},
-                    {"name": "Cb", "width": VIDEO_WIDTH / 2, "height": VIDEO_HEIGHT, "bit_depth": VIDEO_DEPTH},
-                    {"name": "Cr", "width": VIDEO_WIDTH / 2, "height": VIDEO_HEIGHT, "bit_depth": VIDEO_DEPTH},
+                    {"name": "Y", "width": w, "height": h, "bit_depth": VIDEO_DEPTH},
+                    {"name": "Cb", "width": w / 2, "height": h, "bit_depth": VIDEO_DEPTH},
+                    {"name": "Cr", "width": w / 2, "height": h, "bit_depth": VIDEO_DEPTH},
                 ]),
             );
         }
@@ -344,8 +373,7 @@ pub fn source_json(def: &SenderDef, version: &str) -> Value {
             o.insert("channels".into(), Value::Array(ch));
         }
         _ => {
-            let (n, d) = VIDEO_RATE;
-            o.insert("grain_rate".into(), json!({"numerator": n, "denominator": d}));
+            o.insert("grain_rate".into(), json!({"numerator": def.video.rate_num, "denominator": def.video.rate_den}));
         }
     }
     s
@@ -377,6 +405,7 @@ mod tests {
                 audio_channels: 16,
                 enabled: true,
             },
+            video: VideoMode::default(),
         }
     }
 
@@ -398,7 +427,7 @@ mod tests {
     fn sdp_is_2022_7_and_parses_back() {
         let d = def(Format::Video);
         let a = resolve(&SenderConn::default_staged(2, true), &d, &legs());
-        let text = sdp(&d, &a, "1765000000:0", Some("ec-46-70-ff-fe-0d-01-1f"), 127);
+        let text = sdp(&d, &a, "1765000000:0", Some("ec-46-70-ff-fe-0d-01-1f"), false, 127);
         assert!(text.contains("a=group:DUP primary secondary"));
         assert!(text.contains("a=ts-refclk:ptp=IEEE1588-2008:EC-46-70-FF-FE-0D-01-1F:127"));
         let p = crate::sdp::parse(&text).unwrap();
@@ -410,9 +439,23 @@ mod tests {
 
         let da = def(Format::Audio);
         let aa = resolve(&SenderConn::default_staged(2, true), &da, &legs());
-        let at = sdp(&da, &aa, "1:0", None, 127);
-        assert!(at.contains("L24/48000/16") && at.contains("SMPTE2110.(SGRP,SGRP,SGRP,SGRP)"));
+        let at = sdp(&da, &aa, "1:0", None, false, 127);
+        assert!(at.contains("L24/48000/16") && at.contains("SMPTE2110.(ST,ST,ST,ST,ST,ST,ST,ST)"));
         assert!(crate::sdp::check_format(&crate::sdp::parse(&at).unwrap(), Format::Audio).is_ok());
+    }
+
+    #[test]
+    fn interlaced_mode_and_traceable_clock_in_sdp_and_flow() {
+        let mut d = def(Format::Video);
+        d.video = VideoMode { width: 1920, height: 1080, rate_num: 25, rate_den: 1, interlaced: true };
+        let a = resolve(&SenderConn::default_staged(2, true), &d, &legs());
+        let text = sdp(&d, &a, "1:0", Some("ec-46-70-ff-fe-0d-01-1f"), true, 127);
+        assert!(text.contains("exactframerate=25; interlace; depth=10"), "{text}");
+        assert!(text.contains("a=ts-refclk:ptp=IEEE1588-2008:traceable\r\n"), "{text}");
+        assert!(!text.contains("EC-46-70"), "traceable replaces the gmid form");
+        let f = flow_json(&d, "1:0");
+        assert_eq!(f["interlace_mode"], "interlaced_tff");
+        assert_eq!(f["grain_rate"]["numerator"], 25);
     }
 
     #[test]
@@ -421,7 +464,7 @@ mod tests {
         let mut s = SenderConn::default_staged(2, true);
         apply_patch(&mut s, &json!({"transport_params": [{}, {"rtp_enabled": false}]}), &legs()).unwrap();
         let a = resolve(&s, &d, &legs());
-        let text = sdp(&d, &a, "1:0", None, 127);
+        let text = sdp(&d, &a, "1:0", None, false, 127);
         assert!(!text.contains("group:DUP"));
         assert_eq!(text.matches("m=video").count(), 1);
     }

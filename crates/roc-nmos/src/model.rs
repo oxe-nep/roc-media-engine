@@ -158,6 +158,7 @@ impl Model {
                             "urn:x-nmos:tag:grouphint/v1.0": [format!("Transmit{}:{}:device", n - 1, f.word())],
                         }),
                         cfg: sc.clone(),
+                        video: Default::default(),
                     });
                     sender_ids.push(id);
                 }

@@ -73,7 +73,7 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
     }
     crate::multiview::offer_video(device, fmt, &frame);
     let taps = VIDEO.lock();
-    for t in taps.iter().filter(|t| t.device == device && t.fmt == *fmt) {
+    for t in taps.iter().filter(|t| t.device == device && t.fmt.same_raster(fmt)) {
         t.queue.push(frame.clone());
     }
 }

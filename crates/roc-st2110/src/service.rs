@@ -477,6 +477,42 @@ impl Service {
         }
     }
 
+    /// Video format of each running receiver (what NMOS activated).
+    fn input_formats(&self) -> BTreeMap<u32, crate::format::VideoFormat> {
+        self.running
+            .lock()
+            .values()
+            .filter_map(|r| match &r.spec.essence {
+                crate::stream::Essence::Video(v) => Some((r.spec.device, v.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Senders that play out an input (`channel:N`, `tc:N`) take that input's
+    /// video mode, so a 1080i50 source goes out as 1080i50. Only 10-bit inputs
+    /// are followed (senders are 10-bit).
+    fn follow_inputs(&self, node: &NmosNode, senders: &[ActiveSender]) {
+        let inputs = self.input_formats();
+        for s in senders.iter().filter(|s| s.format == Format::Video) {
+            let n = match parse_source(&s.cfg.source) {
+                Ok(SenderSource::Input(n) | SenderSource::Tc(n)) => n,
+                _ => continue,
+            };
+            let Some(f) = inputs.get(&n).filter(|f| f.depth == 10) else { continue };
+            let mode = roc_nmos::senders::VideoMode {
+                width: f.width,
+                height: f.height,
+                rate_num: f.rate_num,
+                rate_den: f.rate_den,
+                interlaced: f.interlaced,
+            };
+            if node.set_sender_video(s.device, mode) {
+                tracing::info!(sender = s.device, input = n, format = %f.describe(), "ST 2110 sender follows its input");
+            }
+        }
+    }
+
     pub fn status_json(&self) -> Value {
         let running = self.running.lock();
         let failed = self.failed.lock();
@@ -554,6 +590,7 @@ pub async fn start(
         .expect("st2110 init task panicked");
 
     let mut changes = node.subscribe();
+    let follow_node = node.clone();
     let s = svc.clone();
     tokio::spawn(async move {
         loop {
@@ -571,6 +608,16 @@ pub async fn start(
             if changes.changed().await.is_err() {
                 break;
             }
+        }
+    });
+    // Senders follow the format of the input they play out.
+    let s = svc.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            every.tick().await;
+            let senders = follow_node.active_senders();
+            s.follow_inputs(&follow_node, &senders);
         }
     });
     svc

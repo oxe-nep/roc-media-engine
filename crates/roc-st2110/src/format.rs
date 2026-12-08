@@ -19,6 +19,13 @@ pub struct VideoFormat {
 }
 
 impl VideoFormat {
+    /// Same raster, rate, scan and depth (the frame bytes are laid out the
+    /// same); colorimetry and transfer labels may differ.
+    pub fn same_raster(&self, o: &VideoFormat) -> bool {
+        (self.width, self.height, self.rate_num, self.rate_den, self.interlaced, self.depth)
+            == (o.width, o.height, o.rate_num, o.rate_den, o.interlaced, o.depth)
+    }
+
     /// (bytes, pixels) per pgroup.
     pub fn pgroup(&self) -> (usize, usize) {
         match self.depth {

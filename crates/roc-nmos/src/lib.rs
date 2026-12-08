@@ -73,6 +73,8 @@ pub struct NmosNode {
     state_file: PathBuf,
     changes: watch::Sender<u64>,
     ptp_domain: u8,
+    /// Current video mode (and its flow version) per sender device.
+    video_modes: Mutex<std::collections::HashMap<u32, (senders::VideoMode, String)>>,
 }
 
 struct ApiError(StatusCode, String);
@@ -129,7 +131,15 @@ pub async fn start(cfg: NmosConfig, data_dir: &Path) -> Result<Arc<NmosNode>> {
 
     let (changes, _) = watch::channel(0u64);
     let ptp_domain = cfg.ptp_domain;
-    let node = Arc::new(NmosNode { model, clock, store: Mutex::new(store), state_file, changes, ptp_domain });
+    let node = Arc::new(NmosNode {
+        model,
+        clock,
+        store: Mutex::new(store),
+        state_file,
+        changes,
+        ptp_domain,
+        video_modes: Mutex::new(Default::default()),
+    });
 
     for b in &cfg.bind {
         let addr: SocketAddr = b.parse().with_context(|| format!("nmos.bind `{b}`"))?;
@@ -191,7 +201,7 @@ impl NmosNode {
                     cfg: d.cfg.clone(),
                     master_enable: st.active.master_enable,
                     legs: (0..st.active.transport_params.len()).map(|i| st.active.leg(i)).collect(),
-                    sdp: self.sender_sdp(d, st),
+                    sdp: self.sender_sdp(&self.live_def(d), st),
                     ssrc: senders::id_hash(&d.id),
                 })
             })
@@ -199,8 +209,53 @@ impl NmosNode {
     }
 
     fn sender_sdp(&self, d: &senders::SenderDef, st: &is05::SendState) -> String {
-        let gmid = self.clock.lock().gmid.clone();
-        senders::sdp(d, &st.active, &st.version, gmid.as_deref(), self.ptp_domain)
+        let (gmid, traceable) = {
+            let c = self.clock.lock();
+            (c.gmid.clone(), c.locked && c.traceable)
+        };
+        senders::sdp(d, &st.active, &st.version, gmid.as_deref(), traceable, self.ptp_domain)
+    }
+
+    /// The sender as it is now (its device's current video mode).
+    fn live_def(&self, d: &senders::SenderDef) -> senders::SenderDef {
+        let mut d = d.clone();
+        if d.format == Format::Video {
+            if let Some((m, _)) = self.video_modes.lock().get(&d.device_index) {
+                d.video = *m;
+            }
+        }
+        d
+    }
+
+    /// Flow / source version: changes with the video mode.
+    fn flow_version(&self, d: &senders::SenderDef) -> String {
+        match self.video_modes.lock().get(&d.device_index) {
+            Some((_, v)) if d.format == Format::Video => v.clone(),
+            _ => self.model.version.clone(),
+        }
+    }
+
+    /// Set the video mode of sender device `device` (e.g. to follow the input
+    /// it plays out). Returns true when it changed: the flow, source and
+    /// sender get new versions and the change is signalled like an activation.
+    pub fn set_sender_video(&self, device: u32, mode: senders::VideoMode) -> bool {
+        let current = self.video_modes.lock().get(&device).map(|(m, _)| *m).unwrap_or_default();
+        if current == mode {
+            return false;
+        }
+        let version = tai::now_str();
+        self.video_modes.lock().insert(device, (mode, version.clone()));
+        {
+            let mut store = self.store.lock();
+            for d in self.model.senders.iter().filter(|d| d.device_index == device && d.format == Format::Video) {
+                if let Some(st) = store.senders.get_mut(&d.id) {
+                    st.version = version.clone();
+                }
+            }
+        }
+        tracing::info!(device, ?mode, "NMOS sender video mode changed");
+        self.changes.send_modify(|n| *n += 1);
+        true
     }
 
     fn sender_json(&self, d: &senders::SenderDef, st: &is05::SendState) -> Value {
@@ -559,24 +614,24 @@ async fn sender(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
 
 async fn flows(State(n): S, AxPath(v): AxPath<String>) -> R {
     check(&v, NODE_VERSIONS)?;
-    Ok(Json(n.model.senders.iter().map(|d| senders::flow_json(d, &n.model.version)).collect::<Vec<_>>()).into_response())
+    Ok(Json(n.model.senders.iter().map(|d| senders::flow_json(&n.live_def(d), &n.flow_version(d))).collect::<Vec<_>>()).into_response())
 }
 
 async fn flow(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
     check(&v, NODE_VERSIONS)?;
     let d = n.model.senders.iter().find(|d| d.flow_id == id).ok_or_else(|| not_found("flow"))?;
-    Ok(Json(senders::flow_json(d, &n.model.version)).into_response())
+    Ok(Json(senders::flow_json(&n.live_def(d), &n.flow_version(d))).into_response())
 }
 
 async fn sources(State(n): S, AxPath(v): AxPath<String>) -> R {
     check(&v, NODE_VERSIONS)?;
-    Ok(Json(n.model.senders.iter().map(|d| senders::source_json(d, &n.model.version)).collect::<Vec<_>>()).into_response())
+    Ok(Json(n.model.senders.iter().map(|d| senders::source_json(&n.live_def(d), &n.flow_version(d))).collect::<Vec<_>>()).into_response())
 }
 
 async fn source(State(n): S, AxPath((v, id)): AxPath<(String, String)>) -> R {
     check(&v, NODE_VERSIONS)?;
     let d = n.model.senders.iter().find(|d| d.source_id == id).ok_or_else(|| not_found("source"))?;
-    Ok(Json(senders::source_json(d, &n.model.version)).into_response())
+    Ok(Json(senders::source_json(&n.live_def(d), &n.flow_version(d))).into_response())
 }
 
 async fn conn_root(AxPath(v): AxPath<String>) -> R {
@@ -645,7 +700,7 @@ async fn conn_sender_transportfile(State(n): S, AxPath((v, id)): AxPath<(String,
     let d = n.model.sender(&id).ok_or_else(|| not_found("sender"))?;
     let store = n.store.lock();
     let st = store.senders.get(&id).ok_or_else(|| not_found("sender"))?;
-    let body = n.sender_sdp(d, st);
+    let body = n.sender_sdp(&n.live_def(d), st);
     Ok(([(axum::http::header::CONTENT_TYPE, "application/sdp")], body).into_response())
 }
 
