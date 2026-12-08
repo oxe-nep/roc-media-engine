@@ -191,6 +191,11 @@ pub fn st2110_input(orch: &Orchestrator, id: u32) -> Option<u32> {
     roc_pipelines::st2110_input_number(&orch.channel_config(id).ok()?.device)
 }
 
+/// UDP port for external TC, when the channel's TC source is `external`.
+fn st2110_external(meta: &TcMeta, id: u32) -> Option<u16> {
+    (meta.source == "external").then(|| effective_udp_port(meta, id))
+}
+
 fn st2110_style(meta: &TcMeta) -> roc_st2110::tc_burn::TcStyle {
     let (x, y) = meta.resolved_xy();
     roc_st2110::tc_burn::TcStyle {
@@ -224,6 +229,7 @@ fn apply_st2110(orch: &Orchestrator, ui: &UiState, id: u32, n: u32, enabled: boo
             input: Some(n),
             enabled: true,
             style: st2110_style(&meta),
+            external_udp: st2110_external(&meta, id),
         });
     } else if current.input.is_none_or(|i| i == n) {
         // Off: the output keeps playing this input, clean.
@@ -231,6 +237,7 @@ fn apply_st2110(orch: &Orchestrator, ui: &UiState, id: u32, n: u32, enabled: boo
             input: Some(n),
             enabled: false,
             style: st2110_style(&meta),
+            external_udp: None,
         });
     }
     tc_st2110_json(id, &meta, n)
@@ -250,14 +257,16 @@ pub fn tc_st2110_json(id: u32, meta: &TcMeta, n: u32) -> Value {
         (true, false, true) => "restarting",
         (true, false, false) => "error",
     };
-    let error = (meta.enabled && !sending).then_some(
-        "the ST 2110 timecode sender is not running (activate it in the controller)",
-    );
+    let error = if meta.enabled && !sending {
+        Some("the ST 2110 timecode sender is not running (activate it in the controller)".to_string())
+    } else {
+        out.as_ref().and_then(|o| o.error.clone())
+    };
     json!({
         "id": id,
         "enabled": meta.enabled,
         "status": status,
-        "source": "tod",
+        "source": meta.source,
         "udp_port": effective_udp_port(meta, id),
         "fontsize": meta.fontsize,
         "opacity": meta.opacity,
@@ -296,12 +305,14 @@ pub fn restore_st2110(orch: &Orchestrator, ui: &UiState) {
                 input: Some(n),
                 enabled: true,
                 style: st2110_style(&meta),
+                external_udp: st2110_external(&meta, id),
             });
         }
         None => roc_st2110::tc_burn::set_control(roc_st2110::tc_burn::TcControl {
             input: None,
             enabled: false,
             style: Default::default(),
+            external_udp: None,
         }),
     }
 }

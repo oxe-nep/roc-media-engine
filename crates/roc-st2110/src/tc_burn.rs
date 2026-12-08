@@ -29,11 +29,14 @@ pub struct TcControl {
     /// Burn the timecode in (off = the clean input).
     pub enabled: bool,
     pub style: TcStyle,
+    /// External timecode: text `HH:MM:SS[:FF]` in UDP datagrams to this
+    /// port. `None` = time of day.
+    pub external_udp: Option<u16>,
 }
 
 impl Default for TcControl {
     fn default() -> Self {
-        TcControl { input: None, enabled: true, style: TcStyle::default() }
+        TcControl { input: None, enabled: true, style: TcStyle::default(), external_udp: None }
     }
 }
 
@@ -49,13 +52,97 @@ pub struct TcOutput {
     pub timecode: Option<String>,
     /// Sender format, e.g. `1080i50 10-bit 4:2:2`.
     pub format: String,
+    /// `tod` or `external`.
+    pub source: &'static str,
+    pub error: Option<String>,
 }
 
 static CONTROL: LazyLock<Mutex<TcControl>> = LazyLock::new(Default::default);
 static OUTPUT: LazyLock<Mutex<Option<TcOutput>>> = LazyLock::new(Default::default);
 
 pub fn set_control(c: TcControl) {
+    external::listen(c.external_udp);
     *CONTROL.lock() = c;
+}
+
+/// External timecode from UDP text datagrams (same format as the DeckLink
+/// TC loop): one listener, for the port the control names.
+mod external {
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock};
+    use std::time::Duration;
+
+    use parking_lot::Mutex;
+
+    struct Listener {
+        port: u16,
+        stop: Arc<AtomicBool>,
+    }
+
+    static LISTENER: LazyLock<Mutex<Option<Listener>>> = LazyLock::new(Default::default);
+    /// Latest timecode received (`HH:MM:SS`), or why there is none.
+    pub static LATEST: LazyLock<Mutex<Result<Option<String>, String>>> = LazyLock::new(|| Mutex::new(Ok(None)));
+
+    pub fn listen(port: Option<u16>) {
+        let mut l = LISTENER.lock();
+        if l.as_ref().map(|l| l.port) == port {
+            return;
+        }
+        if let Some(old) = l.take() {
+            old.stop.store(true, Ordering::Relaxed);
+        }
+        *LATEST.lock() = Ok(None);
+        let Some(port) = port else { return };
+        // The old socket closes within its 250 ms read timeout; retry the bind briefly.
+        let mut sock = None;
+        for _ in 0..8 {
+            match UdpSocket::bind(("0.0.0.0", port)) {
+                Ok(s) => {
+                    sock = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    *LATEST.lock() = Err(format!("UDP :{port}: {e}"));
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        let Some(sock) = sock else { return };
+        *LATEST.lock() = Ok(None);
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let spawned = std::thread::Builder::new().name(format!("st2110-tc-udp{port}")).spawn(move || {
+            let mut buf = [0u8; 256];
+            while !s2.load(Ordering::Relaxed) {
+                if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                    if let Some(tc) = super::normalize_timecode(&String::from_utf8_lossy(&buf[..n])) {
+                        *LATEST.lock() = Ok(Some(tc));
+                    }
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => *l = Some(Listener { port, stop }),
+            Err(e) => *LATEST.lock() = Err(format!("UDP :{port}: {e}")),
+        }
+    }
+}
+
+/// `HH:MM:SS` or `HH:MM:SS:FF` (`;` / `.` also accepted) → `HH:MM:SS`.
+pub fn normalize_timecode(s: &str) -> Option<String> {
+    let parts: Vec<&str> = s.trim().split([':', ';', '.']).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let h: u32 = parts[0].trim().parse().ok()?;
+    let m: u32 = parts[1].trim().parse().ok()?;
+    let sec: u32 = parts[2].trim().parse().ok()?;
+    if h > 99 || m > 59 || sec > 59 {
+        return None;
+    }
+    Some(format!("{h:02}:{m:02}:{sec:02}"))
 }
 
 pub fn control() -> TcControl {
@@ -200,17 +287,27 @@ fn run(
             continue;
         }
         let mut pic = Picture { w_pg, h, data: src[..need].to_vec() };
-        let tc = format_tc(counter.next(clock_frames(fps)), fps);
+        // Shown as HH:MM:SS (no frames), like the DeckLink TC loop.
+        let tod = format_tc(counter.next(clock_frames(fps)), fps);
+        let (tc, error) = match ctl.external_udp {
+            None => (Some(tod[..8].to_string()), None),
+            Some(_) => match external::LATEST.lock().clone() {
+                Ok(t) => (t, None),
+                Err(e) => (None, Some(e)),
+            },
+        };
         if ctl.enabled {
-            draw_tc(&mut pic, &mut fonts, &tc, &ctl.style);
+            draw_tc(&mut pic, &mut fonts, tc.as_deref().unwrap_or("--:--:--"), &ctl.style);
         }
-        *timecode.lock() = Some(tc.clone());
+        *timecode.lock() = tc.clone();
         *OUTPUT.lock() = Some(TcOutput {
             sender,
             input: want,
             enabled: ctl.enabled,
-            timecode: ctl.enabled.then_some(tc),
+            timecode: if ctl.enabled { tc } else { None },
             format: fmt.describe(),
+            source: if ctl.external_udp.is_some() { "external" } else { "tod" },
+            error,
         });
         out.push(Arc::new(pic.data) as FrameRef);
     }
@@ -244,6 +341,31 @@ fn draw_tc(pic: &mut Picture, fonts: &mut Fonts, tc: &str, st: &TcStyle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_timecode_text() {
+        assert_eq!(normalize_timecode("9:05:01").as_deref(), Some("09:05:01"));
+        assert_eq!(normalize_timecode("01:02:03:04\n").as_deref(), Some("01:02:03"));
+        assert_eq!(normalize_timecode("10;20;30;12").as_deref(), Some("10:20:30"));
+        assert_eq!(normalize_timecode("12:61:00"), None);
+        assert_eq!(normalize_timecode("garbage"), None);
+    }
+
+    #[test]
+    fn udp_timecode_is_picked_up() {
+        let port = 39_317;
+        external::listen(Some(port));
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..50 {
+            s.send_to(b"11:22:33:04", ("127.0.0.1", port)).unwrap();
+            if matches!(&*external::LATEST.lock(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(external::LATEST.lock().clone(), Ok(Some("11:22:33".to_string())));
+        external::listen(None);
+    }
 
     #[test]
     fn timecode_counts_frames_and_follows_the_clock() {
