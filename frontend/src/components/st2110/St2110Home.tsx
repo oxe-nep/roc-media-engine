@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import SystemStatus from "@/components/SystemStatus";
 import LibraryModal from "@/components/LibraryModal";
-import St2110Panel from "@/components/St2110Panel";
+import StatsView from "./StatsView";
 import { St2110Provider, useSt2110 } from "./useSt2110";
 import InputsView from "./InputsView";
 import OutputsView from "./OutputsView";
@@ -84,9 +84,7 @@ function Shell() {
       {tab === "media" ? <MediaView /> : null}
       {tab === "settings" ? <SettingsView /> : null}
       {tab === "system" ? (
-        <div className="s2-system">
-          <St2110Panel open />
-        </div>
+        <StatsView />
       ) : null}
       <LibraryModal
         open={library}
