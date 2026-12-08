@@ -4,6 +4,7 @@ members = [
     "crates/roc-config",
     "crates/roc-devices",
     "crates/roc-pipelines",
+    "crates/roc-nmos",
     "crates/roc-engine",
     "spikes/decklink_nvenc",
     "spikes/list_devices",
@@ -12,6 +13,7 @@ default-members = [
     "crates/roc-config",
     "crates/roc-devices",
     "crates/roc-pipelines",
+    "crates/roc-nmos",
     "crates/roc-engine",
 ]
 
@@ -49,3 +51,4 @@ gstreamer-rtp = "0.23"
 roc-config = { path = "crates/roc-config" }
 roc-devices = { path = "crates/roc-devices" }
 roc-pipelines = { path = "crates/roc-pipelines" }
+roc-nmos = { path = "crates/roc-nmos" }

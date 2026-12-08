@@ -131,6 +131,19 @@ async fn main() -> Result<()> {
     ui::spawn_schedule_ticker(orch.clone(), ui.clone());
     ui::spawn_signal_watch(orch.clone());
 
+    // ST 2110 hosts: NMOS node (IS-04/IS-05) so TFC can route to our receivers.
+    // A failure here must not take the engine down.
+    let _nmos = match cfg.nmos.clone() {
+        Some(n) => match roc_nmos::start(n, &data_dir).await {
+            Ok(node) => Some(node),
+            Err(e) => {
+                tracing::error!(error = %format!("{e:#}"), "NMOS node failed to start");
+                None
+            }
+        },
+        None => None,
+    };
+
     let app = ui::router(orch, ui, cfg.hls_dir.clone(), data_dir.clone());
     tracing::info!(%addr, hls = %cfg.hls_dir.display(), "roc-media-engine listening (UI cutover)");
     let listener = tokio::net::TcpListener::bind(addr).await?;

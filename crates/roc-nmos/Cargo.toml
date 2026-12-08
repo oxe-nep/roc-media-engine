@@ -1,0 +1,19 @@
+[package]
+name = "roc-nmos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "AMWA NMOS node (IS-04 Node API + IS-05) presenting ST 2110 receivers like a DeckLink IP 100G"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+parking_lot.workspace = true
+roc-config.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["v5"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { workspace = true, features = ["cors", "normalize-path"] }

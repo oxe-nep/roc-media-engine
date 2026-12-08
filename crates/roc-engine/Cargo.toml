@@ -22,6 +22,7 @@ futures-util.workspace = true
 parking_lot.workspace = true
 roc-config.workspace = true
 roc-devices.workspace = true
+roc-nmos.workspace = true
 roc-pipelines = { path = "../roc-pipelines", default-features = false }
 serde.workspace = true
 serde_json.workspace = true

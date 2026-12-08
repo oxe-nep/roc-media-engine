@@ -31,6 +31,77 @@ pub struct Config {
     pub channels: Vec<ChannelConfig>,
     #[serde(default)]
     pub playout: Vec<PlayoutClientConfig>,
+    /// AMWA NMOS node (IS-04 Node API + IS-05) for ST 2110 receivers.
+    /// Absent = disabled (DeckLink capture hosts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nmos: Option<NmosConfig>,
+}
+
+/// NMOS node presented to the facility controller (TFC). Mirrors how a
+/// Blackmagic DeckLink IP 100G card presents itself: one node, N devices,
+/// video/audio/data receivers per device, two legs (ST 2022-7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NmosConfig {
+    /// Addresses the Node + Connection API listen on, e.g. `["10.199.2.142:80"]`.
+    pub bind: Vec<String>,
+    /// Host advertised in the node's `api.endpoints` / `href` (usually the red leg IP).
+    pub api_host: String,
+    #[serde(default = "default_nmos_port")]
+    pub api_port: u16,
+    #[serde(default = "default_nmos_node_label")]
+    pub node_label: String,
+    #[serde(default = "default_nmos_hostname")]
+    pub hostname: String,
+    /// Device labels are `"{device_label_prefix} (N)"`.
+    #[serde(default = "default_nmos_device_prefix")]
+    pub device_label_prefix: String,
+    #[serde(default = "default_nmos_device_count")]
+    pub device_count: u32,
+    /// Seed for stable UUIDv5 resource ids. Changing it changes every id TFC knows.
+    #[serde(default)]
+    pub id_seed: Option<String>,
+    /// Media legs in order: primary (red) first, secondary (blue) second.
+    pub interfaces: Vec<NmosInterface>,
+    #[serde(default = "default_nmos_ptp_domain")]
+    pub ptp_domain: u8,
+    /// ptp4l management sockets to read clock state from (first that answers wins).
+    #[serde(default)]
+    pub ptp_uds: Vec<String>,
+    /// IS-05 staged/active state, persisted so routes survive restarts.
+    #[serde(default = "default_nmos_state_file")]
+    pub state_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NmosInterface {
+    /// NMOS interface name, e.g. `100G_QSFPA`.
+    pub name: String,
+    /// Linux netdev, e.g. `ens6f0np0` (MAC → chassis_id / port_id).
+    pub netdev: String,
+    /// Leg IP (IS-05 `interface_ip`).
+    pub ip: String,
+}
+
+fn default_nmos_port() -> u16 {
+    80
+}
+fn default_nmos_node_label() -> String {
+    "DeckLink IP 100G (1)".into()
+}
+fn default_nmos_hostname() -> String {
+    "DeckLink-IP-100G-1".into()
+}
+fn default_nmos_device_prefix() -> String {
+    "DeckLink IP 100G".into()
+}
+fn default_nmos_device_count() -> u32 {
+    8
+}
+fn default_nmos_ptp_domain() -> u8 {
+    127
+}
+fn default_nmos_state_file() -> PathBuf {
+    PathBuf::from("nmos-state.json")
 }
 
 fn default_bind() -> String {
@@ -313,6 +384,7 @@ impl Config {
                     srt_url: None,
                 })
                 .collect(),
+            nmos: None,
         }
     }
 
