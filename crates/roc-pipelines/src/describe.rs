@@ -1222,8 +1222,8 @@ mod tests {
         assert!(launch.contains("valve name=proxy_gate drop=true"));
         assert!(!launch.contains("videoconvert ! video/x-raw,format=NV12"));
         assert!(launch.contains("tee name=a"));
-        // deinterlace passes UYVP through untouched; convert first.
-        assert!(launch.contains("videoconvert ! video/x-raw,format=UYVY ! deinterlace"), "{launch}");
+        // deinterlace passes UYVP through untouched; unpack to planar 4:2:2 first.
+        assert!(launch.contains("videoconvert ! video/x-raw,format=Y42B ! deinterlace"), "{launch}");
     }
 
     #[test]

@@ -156,7 +156,9 @@ async fn main() -> Result<()> {
             let _ = tokio::task::spawn_blocking(move || ui::tc::restore_st2110(&o, &u)).await;
         }
         // Multiviewer UMD / REC tally from the channels on `ST 2110 (N)`.
+        // The UMD shows the name set in the UI (else the channel's name).
         let o = orch.clone();
+        let u = ui.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_millis(500));
             loop {
@@ -166,7 +168,9 @@ async fn main() -> Result<()> {
                     .into_iter()
                     .filter_map(|c| {
                         let n = roc_pipelines::st2110_input_number(&o.channel_config(c.id).ok()?.device)?;
-                        Some((n, roc_st2110::multiview::Tally { name: Some(c.name.clone()), recording: c.recording }))
+                        let ui_name = u.rec_meta(c.id).name;
+                        let name = if ui_name.trim().is_empty() { c.name.clone() } else { ui_name };
+                        Some((n, roc_st2110::multiview::Tally { name: Some(name), recording: c.recording }))
                     })
                     .collect();
                 roc_st2110::multiview::set_tallies(t);
