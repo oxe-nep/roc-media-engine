@@ -3,11 +3,12 @@
 //! NMOS (IS-05) decides what to receive; this crate receives it: DPDK flow
 //! rules steer each leg of a routed stream into an RX queue, packets from both
 //! legs are merged per ST 2022-7, video is assembled into frames and audio into
-//! 5 ms chunks, and both go to GStreamer (`intervideosink channel=st2110-rx{N}`,
-//! `interaudiosink channel=st2110-rx{N}-audio`) for the `ST 2110 (N)` channel.
+//! 5 ms chunks, and both are pushed, timestamped from their RTP (PTP) time,
+//! into the `appsrc`s of the `ST 2110 (N)` channel graph (A/V sync preserved).
 
 pub mod assembler;
 pub mod audio;
+pub mod clock;
 pub mod format;
 pub mod pool;
 pub mod rtp;

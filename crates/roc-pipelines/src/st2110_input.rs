@@ -1,11 +1,11 @@
 //! ST 2110 receivers as channel inputs.
 //!
-//! A channel whose `device` is `ST 2110 (N)` takes video from NMOS receiver N
-//! instead of a DeckLink: the receive path (roc-st2110) publishes each frame to
-//! `intervideosink channel=st2110-rxN` and reports format + liveness here; the
-//! capture graph reads it with `intervideosrc`. This registry stands in for the
-//! DeckLink card status, so the existing format-follow logic (relaunch when the
-//! wire format changes) works unchanged.
+//! A channel whose `device` is `ST 2110 (N)` takes video and audio from NMOS
+//! device N instead of a DeckLink: its graph starts with `appsrc`s that the
+//! receive path (roc-st2110) feeds with PTP-timestamped frames and audio (see
+//! `gst::st2110_feed`). The receive path also reports format + liveness here;
+//! this stands in for the DeckLink card status, so the existing format-follow
+//! logic (relaunch when the wire format changes) works unchanged.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -22,6 +22,8 @@ pub struct St2110Input {
     pub mode: Option<&'static str>,
     /// GStreamer raw format of the frames (`UYVP` 10-bit, `UYVY` 8-bit).
     pub gst_format: &'static str,
+    /// Exact caps of the frames the receive path pushes.
+    pub caps: String,
     pub width: u32,
     pub height: u32,
     pub rate_num: u32,
@@ -84,16 +86,6 @@ pub fn st2110_card_status(n: u32) -> CardStatus {
         Some(i) => CardStatus { locked: i.receiving, detected_mode: i.mode, current_mode: None },
         None => CardStatus { locked: false, detected_mode: None, current_mode: None },
     }
-}
-
-/// `intervideosink`/`intervideosrc` channel name for receiver `n`.
-pub fn st2110_inter_channel(n: u32) -> String {
-    format!("st2110-rx{n}")
-}
-
-/// `interaudiosink`/`interaudiosrc` channel name for receiver `n`'s audio.
-pub fn st2110_audio_channel(n: u32) -> String {
-    format!("st2110-rx{n}-audio")
 }
 
 /// Audio handed from the receive path to the capture graph: the first 8
@@ -168,6 +160,7 @@ mod tests {
         let i = St2110Input {
             mode: Some("1080p50"),
             gst_format: "UYVP",
+            caps: String::new(),
             width: 1920,
             height: 1080,
             rate_num: 50,

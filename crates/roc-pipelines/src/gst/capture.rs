@@ -1146,6 +1146,7 @@ impl ChannelPipeline {
         self.dispose_webrtc_preview();
         let _ = self.detach_recording(RecordingRole::Proxy, false);
         let _ = self.detach_recording(RecordingRole::Hq, false);
+        self.st2110_feeds_down();
         if let Some(p) = self.pipeline.take() {
             // Same device + NVENC are reopened right below (Dec 8 SEGV).
             super::release_pipeline(p);
@@ -1299,6 +1300,9 @@ impl ChannelPipeline {
             }
         }
         self.preview_epoch = self.preview_epoch.wrapping_add(1);
+        if let Some(n) = crate::st2110_input_number(&self.device) {
+            super::st2110_feed::register_st2110_feeds(n, &pipeline);
+        }
         self.pipeline = Some(pipeline);
         self.status = ChannelStatus::Waiting;
         self.last_error = None;
@@ -1313,6 +1317,7 @@ impl ChannelPipeline {
         self.dispose_webrtc_preview();
         let _ = self.detach_recording(RecordingRole::Proxy, false);
         let _ = self.detach_recording(RecordingRole::Hq, false);
+        self.st2110_feeds_down();
         if let Some(p) = self.pipeline.take() {
             let _ = p.send_event(gstreamer::event::Eos::new());
             // Callers often restart on the same device straight after stop().
@@ -2486,6 +2491,13 @@ impl ChannelPipeline {
         }
     }
 
+    /// ST 2110 channel: stop the receive path feeding this graph (before release).
+    fn st2110_feeds_down(&self) {
+        if let Some(n) = crate::st2110_input_number(&self.device) {
+            super::st2110_feed::unregister_st2110_feeds(n);
+        }
+    }
+
     /// DeckLink `signal` property: true when a valid input is present.
     /// `None` if the source has no such property (non-DeckLink graph).
     fn decklink_signal_present(&self) -> Option<bool> {
@@ -2710,6 +2722,7 @@ impl ChannelPipeline {
         self.dispose_webrtc_preview();
         let _ = self.detach_recording(RecordingRole::Proxy, false);
         let _ = self.detach_recording(RecordingRole::Hq, false);
+        self.st2110_feeds_down();
         if let Some(p) = self.pipeline.take() {
             // The caller reopens this device to probe immediately.
             super::release_pipeline(p);

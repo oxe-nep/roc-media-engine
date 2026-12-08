@@ -4,6 +4,7 @@ mod bitrate;
 mod capture;
 mod preview_webrtc;
 mod probe;
+mod st2110_feed;
 mod tc_loop;
 
 pub use crate::describe::{
@@ -12,6 +13,7 @@ pub use crate::describe::{
 };
 pub use preview_webrtc::WebRtcPreview;
 pub use probe::probe_gst_devices;
+pub use st2110_feed::{st2110_audio_feed, st2110_video_feed};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};

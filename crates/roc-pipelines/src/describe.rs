@@ -83,36 +83,43 @@ fn decklink_src(device: &str, mode: &str) -> String {
     decklink_src_opts(device, mode, true)
 }
 
-/// ST 2110 receiver `n` as capture source (frames from roc-st2110 via
-/// `intervideosink`). Named `dlsrc` so format/bit-depth readers work as for
-/// DeckLink. The caps pin the locked mode; `videoconvert ! videoscale` absorb a
-/// format change on the wire until the card-status follower relaunches in the
-/// new mode. Without frames for 1 s `intervideosrc` sends black.
+/// ST 2110 receiver `n` as capture source: an `appsrc` the receive path feeds
+/// with frames timestamped from their RTP (PTP) time. Named `dlsrc` so the
+/// format / bit-depth readers work as for DeckLink. Caps are the receiver's
+/// exact frame caps when it is on the locked mode; frames of another format
+/// are not pushed (the card-status follower relaunches in the new mode). No
+/// frames = no video, like DeckLink with `drop-no-signal-frames`.
 fn st2110_src(n: u32, mode: &str) -> String {
     let live = crate::st2110_input(n);
-    let (w, h, num, den, format) = match (&live, crate::mode_geometry(mode)) {
-        (Some(i), _) if i.mode == Some(mode) => (i.width, i.height, i.rate_num, i.rate_den, i.gst_format),
-        (live, Some((w, h, num, den, _))) => {
-            (w, h, num, den, live.as_ref().map(|i| i.gst_format).unwrap_or("UYVP"))
+    let caps = match (&live, crate::mode_geometry(mode)) {
+        (Some(i), _) if i.mode == Some(mode) && !i.caps.is_empty() => i.caps.clone(),
+        (live, geom) => {
+            let (w, h, num, den, interlaced) = geom.unwrap_or((1920, 1080, 50, 1, false));
+            let format = live.as_ref().map(|i| i.gst_format).unwrap_or("UYVP");
+            let scan = if interlaced {
+                "interlace-mode=interleaved,field-order=top-field-first"
+            } else {
+                "interlace-mode=progressive"
+            };
+            format!(
+                "video/x-raw,format={format},width={w},height={h},framerate={num}/{den},pixel-aspect-ratio=1/1,{scan},colorimetry=bt709"
+            )
         }
-        (_, None) => (1920, 1080, 50, 1, "UYVP"),
     };
     format!(
-        "intervideosrc name=dlsrc channel={chan} timeout=1000000000 !          videoconvert ! videoscale !          video/x-raw,format={format},width={w},height={h},framerate={num}/{den}",
-        chan = crate::st2110_inter_channel(n),
+        "appsrc name=dlsrc is-live=true format=time do-timestamp=false min-latency=0 block=false max-buffers=4 leaky-type=downstream caps=\"{caps}\""
     )
 }
 
-/// 8-channel 48 kHz audio for a capture graph: DeckLink embedded audio, or
-/// the ST 2110-30 receiver of the same device (silence while none is routed).
-/// 10 ms periods / 40 ms latency keep the audio close to the video, which
-/// reaches the graph about one frame after the wire.
+/// 8-channel 48 kHz audio for a capture graph: DeckLink embedded audio, or for
+/// an ST 2110 input the audio receiver of the same device (`appsrc`, fed with
+/// PTP-timestamped chunks) mixed over silence, so audio keeps flowing while no
+/// audio is routed.
 fn capture_audio_src(device: &str) -> String {
-    if let Some(n) = crate::st2110_input_number(device) {
+    if crate::st2110_input_number(device).is_some() {
+        let caps = crate::ST2110_AUDIO_CAPS;
         return format!(
-            "interaudiosrc name=st2110_audio channel={chan} period-time=10000000 latency-time=40000000 buffer-time=500000000 ! {caps}",
-            chan = crate::st2110_audio_channel(n),
-            caps = crate::ST2110_AUDIO_CAPS,
+            "audiotestsrc name=st2110_silence is-live=true wave=silence samplesperbuffer=240 ! {caps} ! st2110_mix. appsrc name=st2110_audio is-live=true format=time do-timestamp=false min-latency=0 block=false max-buffers=64 leaky-type=downstream caps=\"{caps}\" ! st2110_mix. audiomixer name=st2110_mix latency=20000000"
         );
     }
     format!("decklinkaudiosrc device-number={} channels=8", decklink_device_number(device))
@@ -1055,9 +1062,11 @@ mod tests {
             with_tee_preview: true,
         });
         assert!(!launch.contains("decklink"), "{launch}");
-        assert!(launch.contains("intervideosrc name=dlsrc channel=st2110-rx3"));
+        assert!(launch.contains("appsrc name=dlsrc is-live=true"));
         assert!(launch.contains("width=1920,height=1080,framerate=25/1"));
-        assert!(launch.contains("interaudiosrc name=st2110_audio channel=st2110-rx3-audio"));
+        assert!(launch.contains("interlace-mode=interleaved"));
+        assert!(launch.contains("appsrc name=st2110_audio"));
+        assert!(launch.contains("audiomixer name=st2110_mix"));
         assert!(launch.contains("tee name=a"));
     }
 

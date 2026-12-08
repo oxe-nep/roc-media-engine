@@ -10,8 +10,8 @@ default = []
 # DPDK receive (Linux, needs libdpdk via pkg-config). Without it the crate
 # builds (assembler, SDP, stats) but cannot open ports.
 dpdk = ["dep:libc"]
-# GStreamer bridge: frames → appsrc → intervideosink + JPEG snapshot.
-gst = ["dep:gstreamer", "dep:gstreamer-app"]
+# GStreamer bridge: timestamped frames/audio into the ST 2110 channel graph + JPEG snapshot.
+gst = ["dep:gstreamer", "dep:gstreamer-app", "roc-pipelines/gst"]
 
 [dependencies]
 anyhow.workspace = true

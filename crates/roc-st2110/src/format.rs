@@ -47,6 +47,33 @@ impl VideoFormat {
         self.line_bytes() * self.height as usize
     }
 
+    /// Exact GStreamer caps of the assembled frames.
+    pub fn caps(&self) -> String {
+        let interlace = if self.interlaced {
+            "interlace-mode=interleaved,field-order=top-field-first"
+        } else {
+            "interlace-mode=progressive"
+        };
+        let colorimetry = match self.colorimetry.as_str() {
+            "BT2020" => "bt2020",
+            "BT601" => "bt601",
+            _ => "bt709",
+        };
+        format!(
+            "video/x-raw,format={},width={},height={},framerate={}/{},pixel-aspect-ratio=1/1,{interlace},colorimetry={colorimetry}",
+            self.gst_format(),
+            self.width,
+            self.height,
+            self.rate_num,
+            self.rate_den,
+        )
+    }
+
+    /// Duration of one frame, ns.
+    pub fn frame_ns(&self) -> u64 {
+        1_000_000_000u64 * self.rate_den as u64 / self.rate_num as u64
+    }
+
     pub fn gst_format(&self) -> &'static str {
         match self.depth {
             8 => "UYVY",
@@ -183,6 +210,8 @@ mod tests {
         assert_eq!(f.stride(), 4800);
         assert_eq!(f.gst_format(), "UYVP");
         assert_eq!(f.describe(), "1080p50 10-bit 4:2:2");
+        assert_eq!(f.frame_ns(), 20_000_000);
+        assert!(f.caps().contains("format=UYVP,width=1920,height=1080,framerate=50/1"));
     }
 
     #[test]

@@ -142,9 +142,10 @@ impl AudioAssembler {
         self.stats.resets += 1;
     }
 
-    /// Feed one RTP packet from `leg`; complete chunks go to `emit` as
-    /// interleaved S32LE bytes (`CHUNK` frames × `OUT_CHANNELS`).
-    pub fn push(&mut self, leg: usize, pkt: &[u8], emit: &mut impl FnMut(Vec<u8>)) {
+    /// Feed one RTP packet from `leg`; complete chunks go to `emit` as (RTP
+    /// timestamp of the first frame, interleaved S32LE bytes: `CHUNK` frames ×
+    /// `OUT_CHANNELS`).
+    pub fn push(&mut self, leg: usize, pkt: &[u8], emit: &mut impl FnMut(u32, Vec<u8>)) {
         let leg = leg.min(LEGS - 1);
         let Some(rtp) = parse_rtp(pkt) else {
             self.stats.packets_bad += 1;
@@ -242,7 +243,8 @@ impl AudioAssembler {
             if (self.head.wrapping_sub(r) as i32) < (CHUNK + DELAY) as i32 {
                 break;
             }
-            emit(self.take_chunk(r));
+            let chunk = self.take_chunk(r);
+            emit(r, chunk);
             self.read_ts = Some(r.wrapping_add(CHUNK));
         }
     }
@@ -316,7 +318,7 @@ mod tests {
         let mut seq = 0u16;
         // 125 µs packets: 6 frames each. Feed 120 packets = 720 frames.
         for k in 0..120u32 {
-            a.push(0, &pkt(seq, 1000 + k * 6, 6, 16, 1), &mut |c| out.push(c));
+            a.push(0, &pkt(seq, 1000 + k * 6, 6, 16, 1), &mut |_, c| out.push(c));
             seq = seq.wrapping_add(1);
         }
         // head = 1720; chunks while head - read >= 384: 1000, 1240 → 2 chunks
@@ -337,10 +339,10 @@ mod tests {
             let p = pkt(k as u16, k * 6, 6, 2, 9);
             // Red and blue each lose every 10th packet, never the same one.
             if k % 10 != 3 {
-                a.push(0, &p, &mut |c| out.push(c));
+                a.push(0, &p, &mut |_, c| out.push(c));
             }
             if k % 10 != 7 {
-                a.push(1, &p, &mut |c| out.push(c));
+                a.push(1, &p, &mut |_, c| out.push(c));
             }
         }
         assert_eq!(a.stats.frames_lost, 0);
@@ -364,7 +366,7 @@ mod tests {
             if k == 4 {
                 continue;
             }
-            a.push(0, &pkt(k as u16, k * 6, 6, 2, 9), &mut |c| out.push(c));
+            a.push(0, &pkt(k as u16, k * 6, 6, 2, 9), &mut |_, c| out.push(c));
         }
         assert_eq!(a.stats.frames_lost, 6);
         assert_eq!(sample(&out[0], 24, 0), 0);
@@ -376,13 +378,13 @@ mod tests {
         let mut a = AudioAssembler::new(fmt(2));
         let mut out = 0;
         for k in 0..80u32 {
-            a.push(0, &pkt(k as u16, k * 6, 6, 2, 9), &mut |_| out += 1);
+            a.push(0, &pkt(k as u16, k * 6, 6, 2, 9), &mut |_, _| out += 1);
         }
         assert_eq!(out, 1);
-        a.push(1, &pkt(0, 0, 6, 2, 9), &mut |_| out += 1);
+        a.push(1, &pkt(0, 0, 6, 2, 9), &mut |_, _| out += 1);
         assert_eq!(a.stats.packets_late, 1);
         // Source jumps far ahead (new timeline): resync instead of emitting a second of silence.
-        a.push(0, &pkt(80, 10_000_000, 6, 2, 9), &mut |_| out += 1);
+        a.push(0, &pkt(80, 10_000_000, 6, 2, 9), &mut |_, _| out += 1);
         assert_eq!(a.stats.resets, 1);
         assert_eq!(out, 1);
     }
@@ -393,7 +395,7 @@ mod tests {
         let mut out = Vec::new();
         let base = u32::MAX - 300;
         for k in 0..100u32 {
-            a.push(0, &pkt(k as u16, base.wrapping_add(k * 6), 6, 2, 9), &mut |c| out.push(c));
+            a.push(0, &pkt(k as u16, base.wrapping_add(k * 6), 6, 2, 9), &mut |_, c| out.push(c));
         }
         assert_eq!(out.len(), 1);
         assert_eq!(a.stats.frames_lost, 0);

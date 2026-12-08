@@ -83,9 +83,10 @@ pub trait FrameSink: Send {
     fn frame(&mut self, frame: Frame);
 }
 
-/// Where audio chunks go: interleaved S32LE, 8 channels, 48 kHz.
+/// Where audio chunks go: interleaved S32LE, 8 channels, 48 kHz, with the
+/// RTP timestamp of the first sample.
 pub trait AudioSink: Send {
-    fn chunk(&mut self, samples: Vec<u8>);
+    fn chunk(&mut self, rtp_ts: u32, samples: Vec<u8>);
 }
 
 pub struct NullSink;
@@ -95,7 +96,7 @@ impl FrameSink for NullSink {
 }
 
 impl AudioSink for NullSink {
-    fn chunk(&mut self, _samples: Vec<u8>) {}
+    fn chunk(&mut self, _rtp_ts: u32, _samples: Vec<u8>) {}
 }
 
 /// Packet consumer for one stream; runs on the receive thread.
@@ -194,6 +195,7 @@ fn publish_video_input(device: u32, fmt: &VideoFormat, receiving: bool) {
         Some(roc_pipelines::St2110Input {
             mode,
             gst_format: fmt.gst_format(),
+            caps: fmt.caps(),
             width: fmt.width,
             height: fmt.height,
             rate_num: fmt.rate_num,
@@ -220,7 +222,7 @@ impl AudioDepay {
 impl Depacketizer for AudioDepay {
     fn push(&mut self, leg: usize, rtp: &[u8]) {
         let sink = &mut self.sink;
-        self.asm.push(leg, rtp, &mut |c| sink.chunk(c));
+        self.asm.push(leg, rtp, &mut |ts, c| sink.chunk(ts, c));
     }
 
     fn bad_packet(&mut self) {

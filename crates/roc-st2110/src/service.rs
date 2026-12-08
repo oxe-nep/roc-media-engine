@@ -259,12 +259,9 @@ impl Service {
         let streams: Vec<Value> = running
             .iter()
             .map(|((dev, kind), r)| {
-                let (inter, snapshot) = match kind {
-                    Kind::Video => (
-                        roc_pipelines::st2110_inter_channel(*dev),
-                        self.snapshot_dir.as_ref().map(|_| format!("/hls/st2110/rx{dev}.jpg")),
-                    ),
-                    Kind::Audio => (roc_pipelines::st2110_audio_channel(*dev), None),
+                let snapshot = match kind {
+                    Kind::Video => self.snapshot_dir.as_ref().map(|_| format!("/hls/st2110/rx{dev}.jpg")),
+                    Kind::Audio => None,
                 };
                 json!({
                     "device": dev,
@@ -272,7 +269,7 @@ impl Service {
                     "receiver_id": r.spec.receiver_id,
                     "format": r.spec.describe(),
                     "legs": r.spec.legs,
-                    "inter_channel": inter,
+                    "channel_device": format!("ST 2110 ({dev})"),
                     "snapshot": snapshot,
                     "status": *r.status.lock(),
                 })
