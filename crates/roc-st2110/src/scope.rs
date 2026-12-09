@@ -3,14 +3,16 @@
 //!
 //! The receive worker offers each assembled frame by reference (no copy);
 //! while someone watches the input, the scope thread analyses every frame
-//! (about 270 lines of it, all pixels), and publishes the traces as
-//! small PNGs (the browser decodes them) plus a few levels for the readout.
-//! The graticule is drawn by the viewer.
+//! (about 270 lines of it, all pixels), and publishes the traces as hit
+//! levels (0–15, two per byte, deflated) plus a few levels for the readout.
+//! The viewer colours and draws the traces and the graticule itself.
+//!
+//! Trace message: width u16 LE, height u16 LE, then zlib of the packed
+//! levels, row by row (high nibble = left pixel).
 //!
 //! Waveform rows are 10-bit code values / 4 (row 0 = code 1023 at the top);
 //! RGB is BT.709 limited range scaled like luma (64 = 0 %, 940 = 100 %).
-//! All traces are grayscale; the parade panels never overlap, so the viewer
-//! tints each third (R, G, B) itself.
+//! The parade panels never overlap: the viewer colours each third itself.
 //! Vectorscope: x = Cb, y = Cr (up), 10-bit code / 4.
 
 use std::collections::HashMap;
@@ -317,49 +319,37 @@ impl Accum {
     fn render(&self, modes: &[WfmMode], levels: Levels, format: String) -> ScopeFrame {
         let mut wfm = HashMap::new();
         for m in modes {
-            let png = match m {
-                WfmMode::Luma => gray_png(&self.luma, WFM_W, WFM_H),
-                WfmMode::YCbCr => gray_png(&self.parade, WFM_W, WFM_H),
-                WfmMode::Rgb => gray_png(&self.rgb, WFM_W, WFM_H),
+            let t = match m {
+                WfmMode::Luma => trace(&self.luma, WFM_W, WFM_H),
+                WfmMode::YCbCr => trace(&self.parade, WFM_W, WFM_H),
+                WfmMode::Rgb => trace(&self.rgb, WFM_W, WFM_H),
             };
-            wfm.insert(*m, Arc::new(png));
+            wfm.insert(*m, Arc::new(t));
         }
-        ScopeFrame { format, levels, wfm, vector: Arc::new(gray_png(&self.vec, VEC, VEC)) }
+        ScopeFrame { format, levels, wfm, vector: Arc::new(trace(&self.vec, VEC, VEC)) }
     }
 }
 
-/// Hits → brightness: one hit is already visible, ~15 hits are full.
-/// 32 steps: indistinguishable on a trace, and the PNG compresses far better.
+/// Hits → level 0–15 (log): 1 hit = 4, 3 = 8, 7 = 12, 15+ = 15.
 #[inline]
-fn intensity(c: u32) -> u8 {
+fn level(c: u32) -> u8 {
     if c == 0 {
         0
     } else {
-        let v = (64.0 * (1.0 + c as f32).log2()).min(255.0) as u8;
-        (v & 0xF8) | 0x07
+        ((4.0 * (1.0 + c as f32).log2()).round() as u32).min(15) as u8
     }
 }
 
-fn gray_png(counts: &[u32], w: usize, h: usize) -> Vec<u8> {
-    let px: Vec<u8> = counts.iter().map(|&c| intensity(c)).collect();
-    encode(&px, w, h, png::ColorType::Grayscale)
-}
-
-fn encode(px: &[u8], w: usize, h: usize, color: png::ColorType) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 * 1024);
-    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
-    enc.set_color(color);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    match enc.write_header() {
-        Ok(mut wr) => {
-            if let Err(e) = wr.write_image_data(px) {
-                tracing::warn!(error = %e, "scope: png");
-            }
-        }
-        Err(e) => tracing::warn!(error = %e, "scope: png header"),
-    }
-    out
+/// A trace for the wire: w, h (u16 LE), then zlib of the packed levels.
+fn trace(counts: &[u32], w: usize, h: usize) -> Vec<u8> {
+    use std::io::Write;
+    let packed: Vec<u8> = counts.chunks_exact(2).map(|p| (level(p[0]) << 4) | level(p[1])).collect();
+    let mut out = Vec::with_capacity(16 * 1024);
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    let mut z = flate2::write::ZlibEncoder::new(out, flate2::Compression::fast());
+    let _ = z.write_all(&packed);
+    z.finish().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -422,7 +412,14 @@ mod tests {
         // Same chroma on white luma: R, G, B far outside.
         let l = a.analyse(&f, &frame(&f, 409, 940, 960), &[]);
         assert!(l.rgb_out > 99.0);
-        let png = gray_png(&a.vec, VEC, VEC);
-        assert_eq!(&png[1..4], b"PNG");
+        let t = trace(&a.vec, VEC, VEC);
+        assert_eq!(&t[..4], &[0, 1, 0, 1]);
+        let mut packed = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(&t[4..]), &mut packed).unwrap();
+        assert_eq!(packed.len(), VEC * VEC / 2);
+        // All 32 hits in one cell: full level, in the high or low nibble.
+        let i = (VEC - 1 - (960 >> 2)) * VEC + (409 >> 2);
+        let b = packed[i / 2];
+        assert_eq!(if i % 2 == 0 { b >> 4 } else { b & 15 }, 15);
     }
 }

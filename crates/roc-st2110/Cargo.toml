@@ -32,7 +32,7 @@ chrono.workspace = true
 # EBU R128 / BS.1770 loudness and true peak for the audio monitor.
 ebur128 = "0.1.11"
 # Scope traces as PNG (decoded by the browser).
-png = "0.18"
+flate2 = "1"
 ab_glyph = "0.2"
 
 [build-dependencies]

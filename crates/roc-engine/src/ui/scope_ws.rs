@@ -3,7 +3,8 @@
 //!
 //! Server → client per analysed frame:
 //! - text `{"t":"s","format":..,"levels":{..},"mode":..}`
-//! - binary: tag byte 1 + waveform PNG, then tag byte 2 + vectorscope PNG
+//! - binary: tag byte 1 + waveform trace, then tag byte 2 + vectorscope
+//!   trace (see `roc_st2110::scope`: w, h, zlib of 4-bit hit levels)
 //!
 //! Client → server: `{"cmd":"mode","mode":"rgb"}`.
 
@@ -26,10 +27,10 @@ pub async fn scope_ws(ws: WebSocketUpgrade, Query(q): Query<ScopeQuery>) -> impl
     ws.on_upgrade(move |socket| session(socket, q.input, q.mode.unwrap_or(WfmMode::Luma)))
 }
 
-fn tagged(tag: u8, png: &[u8]) -> Message {
-    let mut b = Vec::with_capacity(png.len() + 1);
+fn tagged(tag: u8, data: &[u8]) -> Message {
+    let mut b = Vec::with_capacity(data.len() + 1);
     b.push(tag);
-    b.extend_from_slice(png);
+    b.extend_from_slice(data);
     Message::Binary(b.into())
 }
 
@@ -45,8 +46,8 @@ async fn session(mut socket: WebSocket, input: u32, mode: WfmMode) {
                         break;
                     }
                     // The mode may have changed after this frame was rendered.
-                    if let Some(png) = frame.wfm.get(&mode) {
-                        if socket.send(tagged(1, png)).await.is_err() {
+                    if let Some(t) = frame.wfm.get(&mode) {
+                        if socket.send(tagged(1, t)).await.is_err() {
                             break;
                         }
                     }

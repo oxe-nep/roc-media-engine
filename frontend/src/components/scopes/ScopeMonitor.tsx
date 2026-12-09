@@ -5,8 +5,9 @@ import { fetchSt2110, fetchSt2110Outputs } from "@/lib/api";
 
 /**
  * Shading scopes for one ST 2110 input: waveform (luma, YCbCr or RGB
- * parade) and vectorscope with BT.709 targets. The engine renders the
- * traces (`/api/scope/ws`); this page draws them with the graticule.
+ * parade) and vectorscope with BT.709 targets. The engine counts hits
+ * (`/api/scope/ws`: 4-bit levels, deflated); this page colours every trace
+ * pixel itself and draws the graticule.
  */
 
 type Mode = "luma" | "ycbcr" | "rgb";
@@ -117,37 +118,72 @@ const GRID = "rgba(200,170,90,0.45)";
 const GRID_DIM = "rgba(200,170,90,0.2)";
 const LABEL = "rgba(220,200,140,0.9)";
 
-/** Draw a trace image with gain (repeated additive draws) and an optional tint. */
-function drawTrace(
-  ctx: CanvasRenderingContext2D,
-  img: ImageBitmap,
-  sx: number,
-  sy: number,
-  sw: number,
-  sh: number,
-  dx: number,
-  dy: number,
-  dw: number,
-  dh: number,
-  gain: number,
-  tint: string | null,
-) {
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(dx, dy, dw, dh);
-  ctx.clip();
-  ctx.imageSmoothingEnabled = true;
-  ctx.globalCompositeOperation = "lighter";
-  for (let i = 0; i < gain; i++) ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
-  if (tint) {
-    ctx.globalCompositeOperation = "multiply";
-    ctx.fillStyle = tint;
-    ctx.fillRect(dx, dy, dw, dh);
+/** A decoded trace, painted at its own size; drawn scaled. */
+interface Trace {
+  canvas: HTMLCanvasElement;
+  w: number;
+  h: number;
+}
+
+type Rgb = [number, number, number];
+const GREEN: Rgb = [110, 255, 140];
+const PARADE_RGB: Rgb[] = [
+  [255, 80, 70],
+  [80, 255, 110],
+  [90, 150, 255],
+];
+
+/** Level 0–15 → pixel (ABGR), phosphor colour going white-hot at the top; gain lifts faint hits. */
+function lut([r, g, b]: Rgb, gain: number): Uint32Array {
+  const t = new Uint32Array(16);
+  for (let l = 1; l < 16; l++) {
+    const v = 1 - Math.pow(1 - l / 15, gain);
+    const hot = Math.max(0, (v - 0.75) / 0.25) * 0.55;
+    const c = (x: number) => Math.min(255, Math.round(x * v * (1 - hot) + 255 * hot * v));
+    t[l] = (255 << 24) | (c(b) << 16) | (c(g) << 8) | c(r);
   }
+  return t;
+}
+
+async function inflate(data: Uint8Array): Promise<Uint8Array> {
+  const s = new Blob([data as BlobPart]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+
+/** Paint packed levels (two per byte) into `old` (or a new canvas); `colours` split the width evenly. */
+function paint(packed: Uint8Array, w: number, h: number, colours: Rgb[], gain: number, old: Trace | null): Trace {
+  const canvas = old && old.w === w && old.h === h ? old.canvas : document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const img = new ImageData(w, h);
+  const px = new Uint32Array(img.data.buffer);
+  const luts = colours.map((c) => lut(c, gain));
+  const band = w / luts.length;
+  const colLut: Uint32Array[] = [];
+  for (let x = 0; x < w; x++) colLut.push(luts[Math.min(luts.length - 1, Math.floor(x / band))]);
+  const n = Math.min(packed.length * 2, w * h);
+  for (let i = 0; i < n; i += 2) {
+    const v = packed[i >> 1];
+    if (v === 0) continue;
+    const x = i % w;
+    px[i] = colLut[x][v >> 4];
+    px[i + 1] = colLut[x + 1][v & 15];
+  }
+  canvas.getContext("2d")?.putImageData(img, 0, 0);
+  return { canvas, w, h };
+}
+
+/** Draw a trace (black = nothing) additively into the panel. */
+function drawTrace(ctx: CanvasRenderingContext2D, t: Trace, sx: number, sy: number, sw: number, sh: number, dx: number, dy: number, dw: number, dh: number) {
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.globalCompositeOperation = "lighter";
+  ctx.drawImage(t.canvas, sx, sy, sw, sh, dx, dy, dw, dh);
   ctx.restore();
 }
 
-function Waveform({ img, mode, units, gain }: { img: React.RefObject<ImageBitmap | null>; mode: Mode; units: "pct" | "mv"; gain: number }) {
+function Waveform({ img, mode, units }: { img: React.RefObject<Trace | null>; mode: Mode; units: "pct" | "mv" }) {
   const ref = useCanvas((ctx, w, h) => {
     ctx.fillStyle = "#050607";
     ctx.fillRect(0, 0, w, h);
@@ -158,18 +194,7 @@ function Waveform({ img, mode, units, gain }: { img: React.RefObject<ImageBitmap
     // Plot −7 % … 109 % of the code range over the panel (full 0–1023 image).
     const yOf = (code: number) => top + (1 - code / 1023) * ph;
     const bmp = img.current;
-    if (bmp) {
-      if (mode === "rgb") {
-        // One grayscale map; R / G / B panels are its thirds.
-        const tints = ["#ff5a50", "#5aff78", "#5a9cff"];
-        for (let k = 0; k < 3; k++) {
-          const sw = bmp.width / 3;
-          drawTrace(ctx, bmp, k * sw, 0, sw, bmp.height, left + (pw * k) / 3, top, pw / 3, ph, gain, tints[k]);
-        }
-      } else {
-        drawTrace(ctx, bmp, 0, 0, bmp.width, bmp.height, left, top, pw, ph, gain, "#7dff9a");
-      }
-    }
+    if (bmp) drawTrace(ctx, bmp, 0, 0, bmp.w, bmp.h, left, top, pw, ph);
     ctx.font = "11px system-ui, sans-serif";
     ctx.textBaseline = "middle";
     ctx.textAlign = "right";
@@ -225,7 +250,7 @@ function Waveform({ img, mode, units, gain }: { img: React.RefObject<ImageBitmap
   return <canvas ref={ref} className="sc-canvas" />;
 }
 
-function Vectorscope({ img, gain, zoom }: { img: React.RefObject<ImageBitmap | null>; gain: number; zoom: number }) {
+function Vectorscope({ img, zoom }: { img: React.RefObject<Trace | null>; zoom: number }) {
   const ref = useCanvas((ctx, w, h) => {
     ctx.fillStyle = "#050607";
     ctx.fillRect(0, 0, w, h);
@@ -237,9 +262,9 @@ function Vectorscope({ img, gain, zoom }: { img: React.RefObject<ImageBitmap | n
     const py = (cr: number) => y0 + (1 - ((cr - 512) * zoom + 512) / 1023) * size;
     const bmp = img.current;
     if (bmp) {
-      const span = bmp.width / zoom;
-      const s0 = (bmp.width - span) / 2;
-      drawTrace(ctx, bmp, s0, s0, span, span, x0, y0, size, size, gain, "#7dff9a");
+      const span = bmp.w / zoom;
+      const s0 = (bmp.w - span) / 2;
+      drawTrace(ctx, bmp, s0, s0, span, span, x0, y0, size, size);
     }
     const cx = px(512);
     const cy = py(512);
@@ -292,8 +317,11 @@ export default function ScopeMonitor() {
   const [inputs, setInputs] = useState<InputChoice[]>([]);
   const [meta, setMeta] = useState<Meta | null>(null);
   const [conn, setConn] = useState<"connecting" | "open" | "closed">("connecting");
-  const wfm = useRef<ImageBitmap | null>(null);
-  const vec = useRef<ImageBitmap | null>(null);
+  const wfm = useRef<Trace | null>(null);
+  const vec = useRef<Trace | null>(null);
+  // Read when a trace arrives (the socket outlives mode / gain changes).
+  const paintCfg = useRef({ mode: DEFAULTS.mode, gain: DEFAULTS.gain });
+  const seq = useRef({ issued: 0, wfm: 0, vec: 0 });
   const ws = useRef<WebSocket | null>(null);
   const lastAt = useRef(0);
   const [stale, setStale] = useState(false);
@@ -367,6 +395,7 @@ export default function ScopeMonitor() {
             const m = JSON.parse(ev.data);
             if (m.t === "s") {
               setMeta(m as Meta);
+              paintCfg.current.mode = (m as Meta).mode;
               lastAt.current = performance.now();
             }
           } catch {
@@ -375,12 +404,22 @@ export default function ScopeMonitor() {
           return;
         }
         const buf = new Uint8Array(ev.data as ArrayBuffer);
-        const tag = buf[0];
-        createImageBitmap(new Blob([buf.subarray(1)], { type: "image/png" }))
-          .then((bmp) => {
-            const slot = tag === 1 ? wfm : vec;
-            slot.current?.close();
-            slot.current = bmp;
+        if (buf.length < 5) return;
+        const isWfm = buf[0] === 1;
+        const w = buf[1] | (buf[2] << 8);
+        const h = buf[3] | (buf[4] << 8);
+        // The mode this trace was made for: the meta just before it.
+        const mode = paintCfg.current.mode;
+        const n = ++seq.current.issued;
+        inflate(buf.subarray(5))
+          .then((packed) => {
+            // Inflates finish out of order: never replace a newer trace.
+            const key = isWfm ? "wfm" : "vec";
+            if (n < seq.current[key]) return;
+            seq.current[key] = n;
+            const colours = isWfm && mode === "rgb" ? PARADE_RGB : [GREEN];
+            const slot = isWfm ? wfm : vec;
+            slot.current = paint(packed, w, h, colours, paintCfg.current.gain, slot.current);
           })
           .catch(() => {});
       };
@@ -403,6 +442,10 @@ export default function ScopeMonitor() {
   useEffect(() => {
     if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(JSON.stringify({ cmd: "mode", mode: cfg.mode }));
   }, [cfg.mode]);
+
+  useEffect(() => {
+    paintCfg.current.gain = cfg.gain;
+  }, [cfg.gain]);
 
   // No frames for a second: the input has no picture.
   useEffect(() => {
@@ -478,12 +521,12 @@ export default function ScopeMonitor() {
       <main className={`sc-body ${cfg.layout}`}>
         {cfg.layout !== "vec" ? (
           <section className="sc-panel sc-wfm">
-            <Waveform img={wfm} mode={meta?.mode ?? cfg.mode} units={cfg.units} gain={cfg.gain} />
+            <Waveform img={wfm} mode={meta?.mode ?? cfg.mode} units={cfg.units} />
           </section>
         ) : null}
         {cfg.layout !== "wfm" ? (
           <section className="sc-panel sc-vec">
-            <Vectorscope img={vec} gain={cfg.gain} zoom={cfg.vzoom} />
+            <Vectorscope img={vec} zoom={cfg.vzoom} />
           </section>
         ) : null}
         <section className="sc-panel sc-levels">
