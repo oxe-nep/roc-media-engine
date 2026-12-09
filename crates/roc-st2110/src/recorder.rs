@@ -126,11 +126,12 @@ pub struct Stats {
     pub repeated: u64,
     /// Frames that arrived twice / too late for their slot.
     pub late: u64,
-    /// Frames dropped because the recorder (encoder) could not keep up
-    /// (filled with the previous frame).
+    /// Frames dropped because the writer could not keep up (filled with the
+    /// previous frame; also counted in `repeated`).
     pub overload: u64,
-    /// ... of which dropped on hand-over (recorder thread busy).
-    pub overload_handover: u64,
+    /// Frames not handed over (recorder thread busy). Inside the recording
+    /// they show up as `repeated`; before its start they do not matter.
+    pub handover_dropped: u64,
     /// Samples of silence written for missing audio.
     pub audio_filled: u64,
     pub audio_late: u64,
@@ -257,9 +258,7 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, rtp_ts: u32, frame: &FrameRef
     let tai = tai_now();
     for c in list {
         if c.inflight.load(Ordering::Relaxed) >= MAX_VIDEO_INFLIGHT {
-            let mut st = c.stats.lock();
-            st.overload += 1;
-            st.overload_handover += 1;
+            c.stats.lock().handover_dropped += 1;
             continue;
         }
         let m = Msg::Video { fmt: fmt.clone(), ts: rtp_ts, tai, frame: frame.clone() };
@@ -267,11 +266,7 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, rtp_ts: u32, frame: &FrameRef
             Ok(()) => {
                 c.inflight.fetch_add(1, Ordering::Relaxed);
             }
-            Err(TrySendError::Full(_)) => {
-                let mut st = c.stats.lock();
-                st.overload += 1;
-                st.overload_handover += 1;
-            }
+            Err(TrySendError::Full(_)) => c.stats.lock().handover_dropped += 1,
             Err(TrySendError::Disconnected(_)) => {}
         }
     }
@@ -509,6 +504,8 @@ struct Running {
     /// Next frame / sample to write (absolute numbers).
     n_next: u128,
     s_next: u128,
+    /// First sample of the recording.
+    s0: u128,
     /// Last frame number seen (sequential fallback when unaligned).
     n_last: u128,
     /// Ever wrote a frame (a repeat needs one).
@@ -689,7 +686,9 @@ impl Recorder {
             // Writer far behind: this slot repeats the previous frame.
             drop(frame);
             queue_video(r, VMsg::Repeat(1))?;
-            self.ctl.stats.lock().overload += 1;
+            let mut st = self.ctl.stats.lock();
+            st.overload += 1;
+            st.repeated += 1;
         } else {
             queue_video(r, VMsg::Frame(frame))?;
             r.have_frame = true;
@@ -811,6 +810,7 @@ impl Recorder {
             writers,
             n_next: n0,
             s_next: s0,
+            s0,
             n_last: n0.saturating_sub(1),
             have_frame: false,
         });
@@ -858,7 +858,7 @@ impl Recorder {
             repeated = st.repeated,
             late = st.late,
             overload = st.overload,
-            overload_handover = st.overload_handover,
+            handover_dropped = st.handover_dropped,
             audio_filled = st.audio_filled,
             audio_late = st.audio_late,
             timecode = ?st.start_tc,
@@ -930,7 +930,10 @@ fn write_audio(r: &mut Running, ctl: &Ctl, s: u128, pcm: &[i32], s_end: Option<u
     let mut s = s;
     let mut pcm = pcm;
     if s + len <= r.s_next {
-        ctl.stats.lock().audio_late += 1;
+        // Before the start is not late, just not ours.
+        if s + len > r.s0 {
+            ctl.stats.lock().audio_late += 1;
+        }
         return Ok(());
     }
     if s < r.s_next {

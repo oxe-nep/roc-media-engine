@@ -166,13 +166,14 @@ fn udp_host_port(url: &str) -> (String, u32) {
     ("239.255.28.1".into(), 21001)
 }
 
-/// How many AAC stereo pairs to mux for a preset (`2` → 1 pair, `8` → 4 pairs).
-/// MPEG-TS cannot carry 8ch PCM; FFmpeg/Go use the same 4×AAC layout.
+/// How many AAC stereo pairs to mux for a preset: channels 1–2 (`2`),
+/// 1–4 (`4`) or 1–8 (`8`) as 1, 2 or 4 stereo AAC tracks.
+/// MPEG-TS cannot carry 8ch PCM; FFmpeg/Go use the same pair layout.
 pub fn aac_stereo_pairs(audio_channels: u32) -> usize {
-    if audio_channels >= 8 {
-        4
-    } else {
-        1
+    match audio_channels {
+        0..=3 => 1,
+        4..=7 => 2,
+        _ => 4,
     }
 }
 
@@ -1253,6 +1254,8 @@ mod tests {
             srt_preset: None,
         });
         assert_eq!(aac_stereo_pairs(8), 4);
+        assert_eq!(aac_stereo_pairs(4), 2);
+        assert_eq!(aac_stereo_pairs(2), 1);
         // Hydra model: one tsmux + tee; 4×AAC program only (no second SRT remux).
         assert_eq!(launch.matches("voaacenc").count(), 4);
         assert!(launch.contains("tsmux"));
