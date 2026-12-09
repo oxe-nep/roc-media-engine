@@ -154,10 +154,13 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
         .and_then(|s| s.parse::<i32>().ok())
         .filter(|n| *n >= 0)
         .unwrap_or(0) as u32;
+    let rx_cpus = if cfg.rx_cpus.is_empty() { vec![cfg.rx_cpu] } else { cfg.rx_cpus.clone() };
+    // Recordings (ffmpeg) stay off the receive / transmit cores.
+    crate::recorder::set_reserved_cpus(rx_cpus.iter().copied().chain(cfg.tx_cpu).collect());
     Ok(RxConfig {
         pci,
         numa_node,
-        rx_cpus: if cfg.rx_cpus.is_empty() { vec![cfg.rx_cpu] } else { cfg.rx_cpus.clone() },
+        rx_cpus,
         socket_mem_mb: cfg.socket_mem_mb,
         queues: cfg.queues,
         igmp_join: cfg.igmp_join,

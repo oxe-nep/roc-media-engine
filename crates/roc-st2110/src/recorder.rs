@@ -126,8 +126,11 @@ pub struct Stats {
     pub repeated: u64,
     /// Frames that arrived twice / too late for their slot.
     pub late: u64,
-    /// Frames dropped because the recorder (encoder) could not keep up.
+    /// Frames dropped because the recorder (encoder) could not keep up
+    /// (filled with the previous frame).
     pub overload: u64,
+    /// ... of which dropped on hand-over (recorder thread busy).
+    pub overload_handover: u64,
     /// Samples of silence written for missing audio.
     pub audio_filled: u64,
     pub audio_late: u64,
@@ -155,6 +158,63 @@ struct Ctl {
 
 static RECS: LazyLock<Mutex<HashMap<u32, Vec<Arc<Ctl>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static ANY: AtomicBool = AtomicBool::new(false);
+/// CPUs recordings must not use (receive / transmit workers), with their
+/// hyperthread siblings.
+static RESERVED: LazyLock<Mutex<Vec<u32>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// At start-up: the receive / transmit worker CPUs.
+pub fn set_reserved_cpus(cpus: Vec<u32>) {
+    let mut all = Vec::new();
+    for c in cpus {
+        all.push(c);
+        let list = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")).unwrap_or_default();
+        all.extend(parse_cpu_list(list.trim()));
+    }
+    all.sort_unstable();
+    all.dedup();
+    tracing::info!(cpus = ?all, "recordings avoid these CPUs");
+    *RESERVED.lock() = all;
+}
+
+/// `0-3,8,10-11` → [0, 1, 2, 3, 8, 10, 11].
+fn parse_cpu_list(s: &str) -> Vec<u32> {
+    let mut v = Vec::new();
+    for part in s.split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                if let (Ok(a), Ok(b)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>()) {
+                    v.extend(a..=b);
+                }
+            }
+            None => v.extend(part.trim().parse::<u32>().ok()),
+        }
+    }
+    v
+}
+
+/// Keep the calling thread (and every thread / process it starts) off the
+/// reserved CPUs.
+fn avoid_reserved_cpus() {
+    let reserved = RESERVED.lock().clone();
+    if reserved.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: affinity of the calling thread with a locally built set.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return;
+        }
+        for c in reserved {
+            libc::CPU_CLR(c as usize, &mut set);
+        }
+        if libc::CPU_COUNT(&set) > 0 {
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+    }
+}
+
 /// Last format seen per device (so the receive worker does not clone it per frame).
 static FMTS: LazyLock<Mutex<HashMap<u32, Arc<VideoFormat>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -197,7 +257,9 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, rtp_ts: u32, frame: &FrameRef
     let tai = tai_now();
     for c in list {
         if c.inflight.load(Ordering::Relaxed) >= MAX_VIDEO_INFLIGHT {
-            c.stats.lock().overload += 1;
+            let mut st = c.stats.lock();
+            st.overload += 1;
+            st.overload_handover += 1;
             continue;
         }
         let m = Msg::Video { fmt: fmt.clone(), ts: rtp_ts, tai, frame: frame.clone() };
@@ -205,7 +267,11 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, rtp_ts: u32, frame: &FrameRef
             Ok(()) => {
                 c.inflight.fetch_add(1, Ordering::Relaxed);
             }
-            Err(TrySendError::Full(_)) => c.stats.lock().overload += 1,
+            Err(TrySendError::Full(_)) => {
+                let mut st = c.stats.lock();
+                st.overload += 1;
+                st.overload_handover += 1;
+            }
             Err(TrySendError::Disconnected(_)) => {}
         }
     }
@@ -301,6 +367,7 @@ pub fn start(spec: Spec) -> Result<Recording> {
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
+            avoid_reserved_cpus();
             let device = spec.device;
             let result = Recorder::new(spec, c.clone(), rx).run();
             if let Err(e) = &result {
@@ -685,6 +752,10 @@ impl Recorder {
                 .name(format!("rec-{device}-log"))
                 .spawn(move || {
                     for line in BufReader::new(err).lines().map_while(|l| l.ok()) {
+                        // `-timecode` also sets an MPEG GOP option nobody uses.
+                        if line.contains("gop_timecode") {
+                            continue;
+                        }
                         tracing::warn!(device, "ffmpeg: {line}");
                         ctl.stats.lock().ffmpeg = Some(line);
                     }
@@ -787,7 +858,9 @@ impl Recorder {
             repeated = st.repeated,
             late = st.late,
             overload = st.overload,
+            overload_handover = st.overload_handover,
             audio_filled = st.audio_filled,
+            audio_late = st.audio_late,
             timecode = ?st.start_tc,
             "mezz recording closed"
         );
@@ -1083,6 +1156,11 @@ fn spawn_ffmpeg(args: &[String]) -> Result<(Proc, std::fs::File, std::fs::File, 
         libc::fcntl(vw, libc::F_SETPIPE_SZ, 1 << 20);
         libc::fcntl(aw, libc::F_SETPIPE_SZ, 1 << 20);
     }
+    // Recordings yield to the engine's own (live) work.
+    // SAFETY: priority of our own child.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, 5);
+    }
     Ok((Proc { pid }, video, audio, err))
 }
 
@@ -1326,6 +1404,13 @@ mod tests {
         // 29.97: 8008 samples per 5 frames.
         let r = Rate { num: 30000, den: 1001 };
         assert_eq!(r.sample_of(5) - r.sample_of(0), 8008);
+    }
+
+    #[test]
+    fn cpu_lists_parse() {
+        assert_eq!(parse_cpu_list("34,98"), vec![34, 98]);
+        assert_eq!(parse_cpu_list("0-3,8"), vec![0, 1, 2, 3, 8]);
+        assert_eq!(parse_cpu_list(""), Vec::<u32>::new());
     }
 
     #[test]
