@@ -12,6 +12,7 @@ import {
   setSt2110SrtPreset,
   type EncodePreset,
 } from "@/lib/api";
+import { formatPresetLabel } from "@/lib/presetRoles";
 import { useSt2110 } from "./useSt2110";
 
 const isMezz = (codec: string) => /dnx|prores|avc-?intra|xavc/i.test(codec);
@@ -53,6 +54,32 @@ export default function SettingsView() {
 }
 
 type Field = "proxy" | "rec" | "srt";
+
+const FAMILY_ORDER: [RegExp, string][] = [
+  [/dnx/i, "DNxHD · MXF"],
+  [/prores/i, "ProRes · MOV"],
+  [/265|hevc/i, "HEVC · MP4"],
+  [/./, "H.264 · MP4"],
+];
+
+/** `<option>`s grouped by codec family. */
+function presetOptions(list: EncodePreset[]) {
+  const groups = FAMILY_ORDER.map(([re, title]) => ({ title, items: [] as EncodePreset[], re }));
+  for (const p of list) groups.find((g) => g.re.test(p.video_codec))?.items.push(p);
+  return groups
+    .filter((g) => g.items.length > 0)
+    .map((g) => (
+      <optgroup key={g.title} label={g.title}>
+        {g.items
+          .sort((a, b) => a.label.localeCompare(b.label))
+          .map((p) => (
+            <option key={p.id} value={p.id}>
+              {formatPresetLabel(p)}
+            </option>
+          ))}
+      </optgroup>
+    ));
+}
 
 function ChannelEncodes({ presets }: { presets: EncodePreset[] }) {
   const { outputs } = useSt2110();
@@ -98,11 +125,7 @@ function ChannelEncodes({ presets }: { presets: EncodePreset[] }) {
     >
       <option value="">Set all…</option>
       {allowDefault ? <option value="__default">Same as proxy</option> : null}
-      {options.map((p) => (
-        <option key={p.id} value={p.id}>
-          {p.label}
-        </option>
-      ))}
+      {presetOptions(options)}
     </select>
   );
 
@@ -141,22 +164,14 @@ function ChannelEncodes({ presets }: { presets: EncodePreset[] }) {
                 </td>
                 <td>
                   <select value={s?.encode_preset ?? ""} disabled={busy != null || recOn} onChange={(e) => apply("proxy", [c.id], e.target.value)}>
-                    {live.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
+                    {presetOptions(live)}
                   </select>
                   {err("proxy") ? <div className="s2-err">{err("proxy")}</div> : null}
                 </td>
                 <td>
                   <select value={s?.srt_preset ?? ""} disabled={busy != null || recOn} onChange={(e) => apply("srt", [c.id], e.target.value)}>
                     <option value="">Same as proxy ({label(s?.encode_preset)})</option>
-                    {live.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
+                    {presetOptions(live)}
                   </select>
                   {err("srt") ? <div className="s2-err">{err("srt")}</div> : null}
                 </td>
@@ -166,11 +181,7 @@ function ChannelEncodes({ presets }: { presets: EncodePreset[] }) {
                     disabled={busy != null || recordings[c.id]?.hq?.status === "recording"}
                     onChange={(e) => apply("rec", [c.id], e.target.value)}
                   >
-                    {presets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.label}
-                      </option>
-                    ))}
+                    {presetOptions(presets)}
                   </select>
                   {err("rec") ? <div className="s2-err">{err("rec")}</div> : null}
                 </td>

@@ -242,7 +242,7 @@ impl Orchestrator {
             bail!("preset id is required");
         }
         {
-            let mut map = self.presets.lock();
+            let map = self.presets.lock();
             if !map.contains_key(id) {
                 bail!("encode preset `{id}` not found");
             }

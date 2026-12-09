@@ -9,12 +9,9 @@ export function isMezzCodec(codec: string): boolean {
   return c.includes("dnx") || isProresCodec(c);
 }
 
-/** Display label — ProRes is CPU/NFS-sensitive on current hardware. */
-export function formatPresetLabel(p: { id?: string; label: string; video_codec: string }): string {
-  const base = (p.label || p.id || "").trim() || "preset";
-  if (!isProresCodec(p.video_codec)) return base;
-  if (/experimental/i.test(base)) return base;
-  return `${base} · experimental`;
+/** Display label (older configs may still carry an "(experimental)" suffix). */
+export function formatPresetLabel(p: { id?: string; label: string; video_codec?: string }): string {
+  return ((p.label || p.id || "").trim() || "preset").replace(/\s*\(experimental\)$/i, "");
 }
 
 export function isNvencCodec(codec: string): boolean {

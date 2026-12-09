@@ -47,6 +47,15 @@ export interface EncodePreset {
   video_gop: number;
   audio_bitrate: string;
   audio_channels: number;
+  /** Channels using this preset, per role (from the list endpoint). */
+  used_by?: PresetUsers;
+}
+
+export interface PresetUsers {
+  proxy: number[];
+  srt: number[];
+  rec: number[];
+  default: boolean;
 }
 
 export interface EncodeCodecOption {
