@@ -720,6 +720,9 @@ pub(crate) mod dpdk {
             tracing::info!(nic_minus_system_tai_us = (n as i64 - s as i64) / 1000, "ST 2110 transmit: NIC clock check");
         }
         let lead = if hw { LEAD_NS } else { 0 };
+        // Passes over 400 µs: logged at most every 10 s, with the count since.
+        let mut slow_passes = 0u64;
+        let mut last_slow_log: Option<Instant> = None;
 
         loop {
             let cmd = if streams.is_empty() {
@@ -824,8 +827,13 @@ pub(crate) mod dpdk {
             }
             let pass_us = pass_start.elapsed().as_micros();
             if pass_us > 400 {
+                slow_passes += 1;
+            }
+            if pass_us > 400 && last_slow_log.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(10)) {
+                last_slow_log = Some(Instant::now());
                 tracing::warn!(
                     pass_us,
+                    slow_passes_since_last_log = std::mem::take(&mut slow_passes),
                     mono_start_ns = pass_mono,
                     slowest_us = slowest.0,
                     slowest = slowest.1,
@@ -849,7 +857,7 @@ pub(crate) mod dpdk {
                             leg.late_max_ns = leg.late_max_ns.max(lag);
                             if leg.last_late_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                                 leg.last_late_log = Some(Instant::now());
-                                tracing::warn!(
+                                tracing::debug!(
                                     stream = ?s.key,
                                     leg = i,
                                     port = leg.port,
