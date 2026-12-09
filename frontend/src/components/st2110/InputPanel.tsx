@@ -82,6 +82,14 @@ export default function InputPanel({
           <div className="s2-muted">
             {ch.input != null ? `ST 2110 input ${ch.input}` : "Not on an ST 2110 input"}
             {rx ? ` · ${rx.format}` : ""}
+            {ch.input != null ? (
+              <>
+                {" · "}
+                <a href={`/meters?input=${ch.input}`} target="_blank" rel="noopener">
+                  Audio monitor
+                </a>
+              </>
+            ) : null}
           </div>
         </div>
         <button type="button" className="s2-icon-btn" onClick={onClose} aria-label="Close">

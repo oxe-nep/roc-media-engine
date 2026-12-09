@@ -237,8 +237,8 @@ impl Frame {
             .chunks_exact(MON_CHANNELS)
             .flat_map(|f| [f[a], f[a + 1]])
             .collect();
-        let db = |v: &[Option<f32>]| -> Vec<Option<f32>> {
-            v.iter().map(|x| x.map(|d| (d * 10.0).round() / 10.0)).collect()
+        let db = |v: &[Option<f32>]| -> Vec<Option<f64>> {
+            v.iter().map(|x| x.map(|d| (d as f64 * 10.0).round() / 10.0)).collect()
         };
         json!({
             "t": "m",
@@ -246,7 +246,7 @@ impl Frame {
             "sig": self.signal,
             "sp": db(&self.sample_peak),
             "tp": db(&self.true_peak),
-            "corr": self.corr.iter().map(|c| c.map(|x| (x * 100.0).round() / 100.0)).collect::<Vec<_>>(),
+            "corr": self.corr.iter().map(|c| c.map(|x| (x as f64 * 100.0).round() / 100.0)).collect::<Vec<_>>(),
             "prog": self.program,
             "run": self.running,
             "dur": self.integrated_s.round(),
