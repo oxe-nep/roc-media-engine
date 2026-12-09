@@ -5064,7 +5064,7 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
 .pe-val { font-weight: 600; color: var(--text-primary); font-size: 0.85rem; }
 .pe-seg { display: inline-flex; flex-wrap: wrap; gap: 0; border: 1px solid var(--border-strong); border-radius: 6px; overflow: hidden; background: var(--bg-base); }
 .pe-seg.wide { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; width: 100%; }
-.pe-seg button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-height: 2rem; padding: 5px 14px; border: none; border-left: 1px solid var(--border-subtle); background: none; color: var(--text-secondary); font: inherit; font-size: 0.85rem; cursor: pointer; transition: background .12s, color .12s; }
+.pe-seg button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; min-height: 2rem; padding: 5px 14px; border: none; border-left: 1px solid var(--border-subtle); background: none; color: var(--text-secondary); font: inherit; font-size: 0.85rem; cursor: pointer; }
 .pe-seg button:first-child { border-left: none; }
 .pe-seg button:hover:not(:disabled) { background: var(--bg-elevated); color: var(--text-primary); }
 .pe-seg button.on { background: var(--accent); color: #fff; }
