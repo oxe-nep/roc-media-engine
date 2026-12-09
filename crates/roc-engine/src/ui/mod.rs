@@ -134,8 +134,10 @@ pub fn spawn_encode_autostart(orch: Arc<Orchestrator>, ui: Arc<UiState>) {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let ids: Vec<u32> = orch.list_channels().into_iter().map(|c| c.id).collect();
         for id in ids {
-            // TC workflow owns the DeckLink pair — skip encode restore.
-            if ui.workflow_mode(id) == "tc" || ui.tc(id).enabled {
+            // TC workflow owns the DeckLink pair — skip encode restore. ST 2110 TC
+            // burn-in runs on its own sender, so encode comes back alongside it.
+            let st2110 = tc::st2110_input(orch.as_ref(), id).is_some();
+            if !st2110 && (ui.workflow_mode(id) == "tc" || ui.tc(id).enabled) {
                 continue;
             }
             // Explicit false = user stopped; None/true = bring back after restart.
