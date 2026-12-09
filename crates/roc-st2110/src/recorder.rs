@@ -45,8 +45,11 @@ const TAI_UTC_S: i128 = 37;
 const MAX_VIDEO_INFLIGHT: usize = 8;
 /// Messages queued for the recorder thread (audio is 200 chunks/s).
 const QUEUE: usize = 2048;
-/// Frames waiting for the video writer.
+/// Received frames waiting for the unpacker (each holds a receive buffer).
 const VIDEO_PIPE_FRAMES: usize = 4;
+/// Unpacked frames waiting for ffmpeg (own memory, recycled): absorbs
+/// encoder hiccups (start-up, load) of up to about a second.
+const PLANAR_QUEUE: usize = 50;
 /// Frames the recorder thread holds while the writer is busy. It never
 /// blocks on video (audio would stop flowing); beyond this a frame becomes
 /// a repeat of the previous one (the timeline stays exact).
@@ -692,13 +695,22 @@ impl Recorder {
         let (atx, arx) = sync_channel::<Vec<u8>>(PREROLL_CHUNKS * 2);
         let mut writers = Vec::new();
         {
+            let (ptx, prx) = sync_channel::<Planar>(PLANAR_QUEUE);
+            let free: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
             let fmt = fmt.clone();
             let ten = enc.ten_bit;
+            let f2 = free.clone();
+            writers.push(
+                std::thread::Builder::new()
+                    .name(format!("rec-{}-u", self.spec.device))
+                    .spawn(move || unpacker(&fmt, ten, vrx, ptx, &f2))
+                    .context("spawn unpacker")?,
+            );
             let ctl = self.ctl.clone();
             writers.push(
                 std::thread::Builder::new()
                     .name(format!("rec-{}-v", self.spec.device))
-                    .spawn(move || video_writer(&fmt, ten, vrx, stdin, &ctl))
+                    .spawn(move || video_writer(prx, stdin, &free, &ctl))
                     .context("spawn video writer")?,
             );
         }
@@ -1079,16 +1091,49 @@ fn spawn_ffmpeg(_args: &[String]) -> Result<(Proc, std::fs::File, std::fs::File,
     bail!("mezz recording needs Linux")
 }
 
-fn video_writer(fmt: &VideoFormat, ten_bit: bool, rx: Receiver<VMsg>, mut out: std::fs::File, ctl: &Ctl) {
-    let mut buf = Vec::new();
+enum Planar {
+    Frame(Vec<u8>),
+    Repeat(u64),
+}
+
+/// Received frames → planar buffers (from `free`); the receive buffer goes
+/// back to its pool right away.
+fn unpacker(fmt: &VideoFormat, ten_bit: bool, rx: Receiver<VMsg>, tx: SyncSender<Planar>, free: &Mutex<Vec<Vec<u8>>>) {
     for m in rx {
-        let res = match m {
+        let out = match m {
             VMsg::Frame(f) => {
+                let mut buf = free.lock().pop().unwrap_or_default();
                 unpack_planar(fmt, (*f).as_ref(), ten_bit, &mut buf);
                 drop(f);
-                out.write_all(&buf)
+                Planar::Frame(buf)
             }
-            VMsg::Repeat(k) => (0..k).try_for_each(|_| out.write_all(&buf)),
+            VMsg::Repeat(k) => Planar::Repeat(k),
+        };
+        if tx.send(out).is_err() {
+            return;
+        }
+    }
+}
+
+/// Planar frames → ffmpeg; a repeat writes the last frame again.
+fn video_writer(rx: Receiver<Planar>, mut out: std::fs::File, free: &Mutex<Vec<Vec<u8>>>, ctl: &Ctl) {
+    let mut last: Option<Vec<u8>> = None;
+    for m in rx {
+        let res = match m {
+            Planar::Frame(buf) => {
+                let r = out.write_all(&buf);
+                if let Some(old) = last.replace(buf) {
+                    let mut f = free.lock();
+                    if f.len() < 8 {
+                        f.push(old);
+                    }
+                }
+                r
+            }
+            Planar::Repeat(k) => match &last {
+                Some(buf) => (0..k).try_for_each(|_| out.write_all(buf)),
+                None => Ok(()),
+            },
         };
         if let Err(e) = res {
             ctl.stats.lock().error.get_or_insert_with(|| format!("writing video to ffmpeg: {e}"));
