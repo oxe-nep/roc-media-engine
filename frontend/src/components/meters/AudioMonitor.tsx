@@ -454,7 +454,7 @@ function Needle({
   const [nx, ny] = pt(ang(shown ?? lscale.min), 78);
   const ticks = lscale.marks;
   return (
-    <svg className="am-needle" viewBox="0 0 200 150" onClick={onToggle}>
+    <svg className="am-needle" viewBox="-14 -6 228 156" onClick={onToggle}>
       <path d={arc(lscale.min, -std.tol, 84)} className="am-arc blue" />
       <path d={arc(-std.tol, std.tol, 84)} className="am-arc green" />
       <path d={arc(std.tol, lscale.max, 84)} className="am-arc red" />

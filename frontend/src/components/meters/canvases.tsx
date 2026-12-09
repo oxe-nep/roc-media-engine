@@ -53,13 +53,13 @@ const C = {
   text: "#9aa0a6",
   textHi: "#e8eaed",
   green: "#3ccf5a",
-  greenDim: "#173f20",
+  greenDim: "#0f1f13",
   yellow: "#f2c230",
-  yellowDim: "#4a3d12",
+  yellowDim: "#241e0c",
   red: "#ff4136",
-  redDim: "#4d1714",
+  redDim: "#2a0f0d",
   blue: "#3d9cf0",
-  blueDim: "#13324e",
+  blueDim: "#0c1a28",
   prog: "#f2c230",
 };
 
