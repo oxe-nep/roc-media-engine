@@ -457,6 +457,12 @@ pub struct SendStatus {
     pub skipped: u64,
     /// Packets dropped because the TX queue stayed full.
     pub tx_dropped: u64,
+    /// Per leg: packets handed to the NIC after their send time (the NIC
+    /// then sends them at once, off their slot), and the worst lag in µs.
+    pub leg_late: Vec<u64>,
+    pub leg_late_max_us: Vec<u64>,
+    /// Per leg: sends where the NIC queue did not take every packet.
+    pub leg_queue_full: Vec<u64>,
     pub mbps: f64,
     pub legs: usize,
 }
@@ -497,11 +503,30 @@ pub(crate) mod dpdk {
         pub queue: u16,
         pub hdr: [u8; HDR_LEN],
         pending: Vec<Mbuf>,
+        /// Send time of each pending packet, in the same order.
+        pending_when: Vec<u64>,
+        /// Send times of the packets queued this pass (checked against the clock after the pass).
+        sent_when: Vec<u64>,
+        late: u64,
+        late_max_ns: u64,
+        queue_full: u64,
+        last_late_log: Option<Instant>,
     }
 
     impl Leg {
         pub fn new(port: u16, queue: u16, hdr: [u8; HDR_LEN]) -> Self {
-            Leg { port, queue, hdr, pending: Vec::with_capacity(256) }
+            Leg {
+                port,
+                queue,
+                hdr,
+                pending: Vec::with_capacity(256),
+                pending_when: Vec::with_capacity(256),
+                sent_when: Vec::with_capacity(256),
+                late: 0,
+                late_max_ns: 0,
+                queue_full: 0,
+                last_late_log: None,
+            }
         }
     }
 
@@ -579,6 +604,9 @@ pub(crate) mod dpdk {
             st.packets = self.packets;
             st.tx_dropped = self.tx_dropped;
             st.legs = self.legs.len();
+            st.leg_late = self.legs.iter().map(|l| l.late).collect();
+            st.leg_late_max_us = self.legs.iter().map(|l| l.late_max_ns / 1000).collect();
+            st.leg_queue_full = self.legs.iter().map(|l| l.queue_full).collect();
             if dt > 0.0 {
                 st.mbps = ((self.bytes - self.bytes_at_publish) as f64 * 8.0 / dt / 1e6 * 10.0).round() / 10.0;
             }
@@ -602,6 +630,7 @@ pub(crate) mod dpdk {
                 if !leg.pending.is_empty() {
                     unsafe { roc_dpdk_free_bulk(leg.pending.as_mut_ptr(), leg.pending.len() as u32) };
                     leg.pending.clear();
+                    leg.pending_when.clear();
                 }
             }
             self.status.lock().running = false;
@@ -697,6 +726,7 @@ pub(crate) mod dpdk {
                         finish_header(&mut pkt[..HDR_LEN], len);
                         pkt[HDR_LEN..].copy_from_slice(&scratch[..len]);
                         leg.pending.push(m);
+                        leg.pending_when.push(when);
                     }
                     s.packets += 1;
                     s.bytes += total as u64;
@@ -708,16 +738,52 @@ pub(crate) mod dpdk {
                     }
                     let n = leg.pending.len().min(u16::MAX as usize) as u16;
                     let sent = unsafe { roc_dpdk_tx(leg.port, leg.queue, leg.pending.as_mut_ptr(), n) } as usize;
+                    if sent < n as usize {
+                        leg.queue_full += 1;
+                    }
                     leg.pending.drain(..sent);
+                    leg.sent_when.extend(leg.pending_when.drain(..sent));
                     if leg.pending.len() > MAX_PENDING {
                         let drop = leg.pending.len() - MAX_PENDING;
                         unsafe { roc_dpdk_free_bulk(leg.pending.as_mut_ptr(), drop as u32) };
                         leg.pending.drain(..drop);
+                        leg.pending_when.drain(..drop);
                         s.tx_dropped += drop as u64;
                     }
                 }
                 if s.last_publish.elapsed() >= PUBLISH_EVERY {
                     s.publish();
+                }
+            }
+            // Packets queued this pass whose send time had already passed
+            // when the pass ended: the NIC counts these as timestamp_past.
+            if hw {
+                let t_end = now();
+                for s in streams.iter_mut() {
+                    for (i, leg) in s.legs.iter_mut().enumerate() {
+                        if leg.sent_when.is_empty() {
+                            continue;
+                        }
+                        let late = leg.sent_when.partition_point(|w| *w < t_end);
+                        if late > 0 {
+                            let lag = t_end - leg.sent_when[0];
+                            leg.late += late as u64;
+                            leg.late_max_ns = leg.late_max_ns.max(lag);
+                            if leg.last_late_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                                leg.last_late_log = Some(Instant::now());
+                                tracing::warn!(
+                                    stream = ?s.key,
+                                    leg = i,
+                                    port = leg.port,
+                                    late,
+                                    lag_us = lag / 1000,
+                                    pass_us = t_end.saturating_sub(t) / 1000,
+                                    "ST 2110 transmit: packets queued after their send time"
+                                );
+                            }
+                        }
+                        leg.sent_when.clear();
+                    }
                 }
             }
         }
