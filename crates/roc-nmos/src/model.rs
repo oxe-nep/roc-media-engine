@@ -58,7 +58,6 @@ pub struct InterfaceDef {
 
 #[derive(Clone, Debug)]
 pub struct DeviceDef {
-    pub index: u32,
     pub id: String,
     pub label: String,
     pub senders: Vec<String>,
@@ -164,7 +163,6 @@ impl Model {
                 }
             }
             devices.push(DeviceDef {
-                index: n,
                 id: device_id,
                 label,
                 senders: sender_ids,

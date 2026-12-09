@@ -75,10 +75,6 @@ pub fn st2110_input_number(device: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|n| *n >= 1)
 }
 
-pub fn is_st2110_device(device: &str) -> bool {
-    st2110_input_number(device).is_some()
-}
-
 /// Card-status view of an ST 2110 input (always `Some` for ST 2110 devices, so
 /// the DeckLink probe paths never run for them).
 pub fn st2110_card_status(n: u32) -> CardStatus {

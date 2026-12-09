@@ -378,6 +378,3 @@ fn schedule_recording_path(
         .into_owned()
 }
 
-/// Fix unused import warning if Response unused in some builds.
-#[allow(dead_code)]
-fn _resp_type(_: Response) {}

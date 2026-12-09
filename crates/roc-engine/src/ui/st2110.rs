@@ -278,6 +278,6 @@ pub fn update_channel(
 
 pub fn remove_channel(orch: &Orchestrator, ui: &crate::ui::state::UiState, id: u32) -> Result<(), String> {
     orch.remove_channel(id).map_err(|e| format!("{e:#}"))?;
-    ui.set_encode_wanted(id, false);
+    ui.forget_channel(id);
     Ok(())
 }

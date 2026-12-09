@@ -346,7 +346,16 @@ async fn gang_start(State(st): State<AppState>, Json(body): Json<GangBody>) -> R
                 }
                 Err(e) => results.push(json!({"id": id, "ok": false, "error": e.message})),
             }
-            if body.proxy {
+        }
+        // Every HQ recording is armed before any proxy starts: proxy attaches are
+        // slow and would push late channels past `start_at`.
+        let armed_late = roc_st2110::clock::tai_now_ns().is_some_and(|t| t + 120_000_000 > start_at);
+        if armed_late {
+            tracing::warn!(channels = ?body.ids, "gang: arming ran past the start lead; late channels start a few frames later");
+        }
+        if body.proxy {
+            for r in &results {
+                let Some(id) = r["id"].as_u64().map(|i| i as u32).filter(|_| r["ok"] == true) else { continue };
                 if let Err(e) = start_role_recording(&st2, id, RecordingRole::Proxy) {
                     tracing::warn!(channel = id, error = %e.message, "gang: proxy start failed");
                 }
@@ -385,7 +394,9 @@ async fn gang_stop(State(st): State<AppState>, Json(body): Json<GangBody>) -> Re
                     let proxy = body.proxy;
                     sc.spawn(move || {
                         let r = st3.orch.stop_hq_recording_at(id, Some(at));
-                        st3.ui.mark_recording_stopped_role(id, RecordingRole::Hq);
+                        if r.is_ok() {
+                            st3.ui.mark_recording_stopped_role(id, RecordingRole::Hq);
+                        }
                         if proxy {
                             let _ = stop_role_recording(st3, id, RecordingRole::Proxy);
                         }

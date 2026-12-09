@@ -354,7 +354,7 @@ impl EncodePreset {
 /// `8M`, `6500k`, `1.5M`, `12000000` → bits per second.
 pub fn parse_rate_bps(raw: &str) -> Option<u64> {
     let s = raw.trim().to_ascii_lowercase();
-    let s = s.trim_end_matches("bps").trim_end_matches("bit").trim_end_matches("/s");
+    let s = s.trim_end_matches("bps").trim_end_matches("/s").trim_end_matches("bit");
     let (num, mul) = match s.chars().last()? {
         'k' => (&s[..s.len() - 1], 1e3),
         'm' => (&s[..s.len() - 1], 1e6),
@@ -426,9 +426,8 @@ pub fn parse_prores_profile(preset: &str) -> &'static str {
         "4444"
     } else if p == "hq" || p.contains("prores_hq") || p.ends_with("_hq") {
         "hq"
-    } else if p.contains("standard") || p.contains("422") || p == "apcn" {
-        "standard"
     } else {
+        // "standard", "422", "apcn" and anything unknown.
         "standard"
     }
 }
@@ -860,6 +859,8 @@ mod tests {
         assert_eq!(parse_rate_bps("6500k"), Some(6_500_000));
         assert_eq!(parse_rate_bps("1.5m"), Some(1_500_000));
         assert_eq!(parse_rate_bps("12000000"), Some(12_000_000));
+        assert_eq!(parse_rate_bps("8Mbit/s"), Some(8_000_000));
+        assert_eq!(parse_rate_bps("8 Mbps"), Some(8_000_000));
         assert_eq!(parse_rate_bps("fast"), None);
     }
 

@@ -1008,18 +1008,6 @@ fn tc_overlay_element(opts: &TcLoopLaunchOpts) -> String {
     }
 }
 
-/// Map UI / BMD format codes to GST sink mode names.
-pub fn tc_sink_mode(format_code: &str) -> String {
-    match format_code.trim() {
-        "auto" | "" => "1080p50".into(),
-        "Hp50" | "hp50" | "1080p50" => "1080p50".into(),
-        "Hi50" | "hi50" | "1080i50" => "1080i50".into(),
-        "Hp25" | "hp25" | "1080p25" => "1080p25".into(),
-        "Hp59.94" | "Hp5994" | "1080p5994" => "1080p5994".into(),
-        "Hi59.94" | "Hi5994" | "1080i5994" => "1080i5994".into(),
-        other => other.to_string(),
-    }
-}
 
 fn tc_sink_geometry(mode: &str) -> (&'static str, &'static str) {
     match mode {

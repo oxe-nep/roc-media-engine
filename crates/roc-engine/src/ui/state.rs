@@ -523,6 +523,20 @@ impl UiState {
         });
     }
 
+    /// Drop everything kept for a removed channel, so a channel added later
+    /// under the same id starts clean (name, category, SRT, TC, workflow).
+    pub fn forget_channel(&self, id: u32) {
+        {
+            let mut g = self.inner.lock();
+            g.srt.remove(&id);
+            g.recordings.remove(&id);
+            g.encode_wanted.remove(&id);
+            g.tc.remove(&id);
+            g.workflows.remove(&id);
+        }
+        self.persist();
+    }
+
     /// Whether encode capture should be restored after engine restart.
     /// `None` means unset (legacy) — treat as wanted so existing installs come back up.
     pub fn encode_wanted(&self, id: u32) -> Option<bool> {

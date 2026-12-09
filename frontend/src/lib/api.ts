@@ -58,12 +58,6 @@ export interface PresetUsers {
   default: boolean;
 }
 
-export interface EncodeCodecOption {
-  id: string;
-  label: string;
-  presets: { id: string; label: string }[];
-}
-
 function apiURL(path: string): string {
   return new URL(path, mediaBase()).toString();
 }
@@ -89,13 +83,6 @@ export async function fetchEncodePresets(): Promise<EncodePreset[]> {
   const res = await apiFetch("/api/encode/presets");
   if (!res.ok) throw new Error(`fetchEncodePresets: ${res.status}`);
   return res.json();
-}
-
-export async function fetchEncodeOptions(): Promise<EncodeCodecOption[]> {
-  const res = await apiFetch("/api/encode/options");
-  if (!res.ok) throw new Error(`fetchEncodeOptions: ${res.status}`);
-  const body = await res.json();
-  return (body.codecs ?? []) as EncodeCodecOption[];
 }
 
 export async function setEncodePreset(id: number, preset: string): Promise<Stream> {
@@ -384,24 +371,6 @@ export async function clearRecordingSchedule(id: number): Promise<RecordingInfo>
   return res.json();
 }
 
-export async function fetchRecordings(): Promise<RecordingInfo[]> {
-  const res = await apiFetch("/api/recordings");
-  if (!res.ok) throw new Error(`fetchRecordings: ${res.status}`);
-  return res.json();
-}
-
-export async function startRecording(id: number): Promise<RecordingInfo> {
-  const res = await apiFetch(`/api/recordings/${id}/start`, { method: "POST" });
-  if (!res.ok) throw new Error(`startRecording: ${res.status}`);
-  return res.json();
-}
-
-export async function stopRecording(id: number): Promise<RecordingInfo> {
-  const res = await apiFetch(`/api/recordings/${id}/stop`, { method: "POST" });
-  if (!res.ok) throw new Error(`stopRecording: ${res.status}`);
-  return res.json();
-}
-
 export async function startProxyRecording(id: number): Promise<RecordingInfo> {
   const res = await apiFetch(`/api/recordings/${id}/proxy/start`, { method: "POST" });
   if (!res.ok) throw new Error(`startProxyRecording: ${res.status}`);
@@ -448,12 +417,6 @@ export async function setRecordingsPath(path: string): Promise<string> {
 
 export interface ChannelWorkflowConfig {
   mode: "pair" | "tc" | "remote_commentator";
-}
-
-export async function fetchWorkflows(): Promise<Record<string, ChannelWorkflowConfig>> {
-  const res = await apiFetch("/api/workflows");
-  if (!res.ok) throw new Error(`fetchWorkflows: ${res.status}`);
-  return res.json();
 }
 
 export async function updateWorkflow(
@@ -560,12 +523,6 @@ export async function moveLibraryFile(
   return res.json();
 }
 
-export async function fetchAudioLevels(id: number): Promise<AudioLevels> {
-  const res = await fetch(apiURL(`/audio/${id}`));
-  if (!res.ok) throw new Error(`fetchAudioLevels: ${res.status}`);
-  return res.json();
-}
-
 export interface SrtInfo {
   id: number;
   status: "idle" | "streaming";
@@ -587,12 +544,6 @@ export type SrtUpdateInput = {
   passphrase?: string;
   latency_ms?: number;
 };
-
-export async function fetchSrtAll(): Promise<SrtInfo[]> {
-  const res = await apiFetch("/api/srt");
-  if (!res.ok) throw new Error(`fetchSrtAll: ${res.status}`);
-  return res.json();
-}
 
 export async function fetchSrt(id: number): Promise<SrtInfo> {
   const res = await apiFetch(`/api/srt/${id}`);
@@ -683,22 +634,6 @@ export interface PlayoutClient {
   listen_url?: string;
 }
 
-export type PlayoutCreateInput = {
-  name?: string;
-  device?: string;
-  device_label?: string;
-  format_code?: string;
-  decklink_out?: boolean;
-  source?: "srt" | "file";
-  file_id?: string;
-  loop?: boolean;
-  mode?: "listener" | "caller";
-  port?: number;
-  target?: string;
-  passphrase?: string;
-  latency_ms?: number;
-};
-
 export type PlayoutUpdateInput = {
   name?: string;
   device?: string;
@@ -742,18 +677,6 @@ export async function fetchPlayoutDevices(refresh = false): Promise<PlayoutDevic
 export async function fetchPlayoutClients(): Promise<PlayoutClient[]> {
   const res = await apiFetch("/api/playout");
   if (!res.ok) throw new Error(`fetchPlayoutClients: ${res.status}`);
-  return res.json();
-}
-
-export async function createPlayoutClient(body: PlayoutCreateInput = {}): Promise<PlayoutClient> {
-  const res = await apiFetch("/api/playout", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `createPlayoutClient: ${res.status}`);
-  }
   return res.json();
 }
 
@@ -824,14 +747,6 @@ export async function updateTcLoop(id: number, body: TcLoopUpdateInput): Promise
   return res.json();
 }
 
-export async function deletePlayoutClient(id: number): Promise<void> {
-  const res = await apiFetch(`/api/playout/${id}`, { method: "DELETE" });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `deletePlayoutClient: ${res.status}`);
-  }
-}
-
 export async function startPlayout(id: number): Promise<PlayoutClient> {
   const res = await apiFetch(`/api/playout/${id}/start`, { method: "POST" });
   if (!res.ok) {
@@ -868,30 +783,11 @@ export async function resumePlayout(id: number): Promise<PlayoutClient> {
   return res.json();
 }
 
-export async function seekPlayout(id: number, positionSec: number): Promise<PlayoutClient> {
-  const res = await apiFetch(`/api/playout/${id}/seek`, {
-    method: "POST",
-    body: JSON.stringify({ position_sec: positionSec }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `seekPlayout: ${res.status}`);
-  }
-  return res.json();
-}
-
 export async function fetchPlayoutLogs(id: number): Promise<string[]> {
   const res = await apiFetch(`/api/playout/${id}/logs`);
   if (!res.ok) throw new Error(`fetchPlayoutLogs: ${res.status}`);
   const body = await res.json();
   return (body.lines ?? []) as string[];
-}
-
-export async function fetchPlayoutAudioLevels(id: number): Promise<AudioLevels> {
-  // Public path under /audio/ (nginx already proxies it) — same pattern as encode meters.
-  const res = await fetch(apiURL(`/audio/playout/${id}`));
-  if (!res.ok) throw new Error(`fetchPlayoutAudioLevels: ${res.status}`);
-  return res.json();
 }
 
 export async function fetchPlayoutMedia(): Promise<PlayoutMediaItem[]> {
@@ -933,12 +829,6 @@ export async function deletePlayoutMedia(id: string): Promise<void> {
     throw new Error(err.error || `deletePlayoutMedia: ${res.status}`);
   }
 }
-
-export type DashboardMeters = {
-  type: "meters";
-  meters_encode: Record<string, AudioLevels>;
-  meters_playout: Record<string, AudioLevels>;
-};
 
 export interface CommentatorIntercomSlot {
   id: number;

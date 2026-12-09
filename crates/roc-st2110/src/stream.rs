@@ -406,9 +406,9 @@ impl Depacketizer for AudioDepay {
     fn publish(&mut self) {
         let (rate, _) = self.rate.tick(self.asm.stats.chunks);
         let stats = self.stats_json(rate);
-        // Worst lateness is a ~10 s window (publish runs once a second).
+        // Worst lateness is a ~10 s window (publish runs every 500 ms).
         self.publishes += 1;
-        if self.publishes % 10 == 0 {
+        if self.publishes % 20 == 0 {
             self.asm.stats.legs.iter_mut().for_each(|l| l.late_max_us = 0);
         }
         let mut s = self.status.lock();

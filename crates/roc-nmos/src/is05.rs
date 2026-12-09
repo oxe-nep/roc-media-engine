@@ -198,10 +198,10 @@ pub fn apply_patch(
                 match k.as_str() {
                     "destination_port" => match v {
                         Value::String(s) if s == "auto" => leg.destination_port = v.clone(),
-                        Value::Number(n) if n.as_u64().is_some_and(|x| x <= 65535) => {
+                        Value::Number(n) if n.as_u64().is_some_and(|x| (1..=65535).contains(&x)) => {
                             leg.destination_port = v.clone()
                         }
-                        _ => return Err(bad("destination_port must be 0..65535 or \"auto\"")),
+                        _ => return Err(bad("destination_port must be 1..65535 or \"auto\"")),
                     },
                     "interface_ip" => match v {
                         Value::String(s) if s == "auto" || *s == legs[i] => leg.interface_ip = v.clone(),

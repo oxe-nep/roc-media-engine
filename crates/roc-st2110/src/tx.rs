@@ -190,6 +190,8 @@ pub struct VideoPacketizer {
     unit_lines: u32,
     /// Packets per unit.
     npackets: u32,
+    /// TRO as a fraction of the frame, with the frame's total line count as denominator.
+    tro: (u128, u128),
     seq: u32,
     /// Current unit index since the TAI epoch, and packet within it.
     frame: u64,
@@ -207,6 +209,14 @@ impl VideoPacketizer {
             return Err("interlaced height must be even".into());
         }
         let unit_lines = fmt.height / fpu as u32;
+        // ST 2110-21 gapped timing: TRO_DEFAULT and total lines of the raster.
+        let tro = match (fmt.height, fmt.interlaced) {
+            (2160, false) => (86u128, 2250u128),
+            (1080, false) => (43, 1125),
+            (1080, true) => (22, 1125),
+            (720, false) => (28, 750),
+            (h, i) => return Err(format!("no ST 2110-21 timing for {h}{} senders", if i { "i" } else { "p" })),
+        };
         let (pg_bytes, pg_px) = fmt.pgroup();
         let line = fmt.line_bytes();
         let pgroups = line / pg_bytes;
@@ -229,6 +239,7 @@ impl VideoPacketizer {
             fpu,
             unit_lines,
             npackets,
+            tro,
             seq: 0,
             frame: 0,
             pkt: 0,
@@ -251,14 +262,10 @@ impl VideoPacketizer {
     /// Send time of packet `i` of unit `k`: unit start + TRO_default + i × TRS
     /// (ST 2110-21 gapped; 1080p: TRO = 43/1125 Tframe, active 1080/1125;
     /// 1080i: TRO = 22/1125 Tframe per field, 540 active lines per field;
-    /// 720p: 28/750 and 720/750).
+    /// 720p: 28/750 and 720/750; 2160p: 86/2250 and 2160/2250).
     fn packet_time(&self, k: u64, i: u32) -> u64 {
-        let (tro_num, tro_den) = match (self.fmt.height, self.fpu) {
-            (720, _) => (28u128, 750u128),
-            (_, 2) => (22, 1125),
-            _ => (43, 1125),
-        };
-        let act = (self.unit_lines as u128).min(tro_den);
+        let (tro_num, tro_den) = self.tro;
+        let act = self.unit_lines as u128;
         let num = self.fmt.rate_num as u128;
         let den = self.fmt.rate_den as u128;
         let n = self.npackets as u128;
@@ -763,6 +770,19 @@ mod tests {
         // The extra packet is the first of frame k+2: its timestamp is that frame's start at 90 kHz.
         let rtp = crate::rtp::parse_rtp(&buf[..1220]).unwrap();
         assert_eq!(rtp.timestamp, (p.frame as u128 * 1800) as u32, "frame-aligned 90 kHz timestamp");
+    }
+
+    #[test]
+    fn timing_covers_known_rasters_only() {
+        let f = |p: &str| crate::format::parse_fmtp(p).unwrap();
+        let uhd = f("sampling=YCbCr-4:2:2; width=3840; height=2160; exactframerate=50; depth=10");
+        let p = VideoPacketizer::new(uhd, 1, 96).unwrap();
+        // 2160p50: the last packet leaves at TRO + 2160/2250 of the frame, inside it.
+        let last = p.packet_time(0, p.npackets - 1);
+        assert!(last < 20_000_000, "{last}");
+        assert!(last > 20_000_000 * 2159 / 2250);
+        let sd = f("sampling=YCbCr-4:2:2; width=720; height=576; exactframerate=25; depth=10; interlace");
+        assert!(VideoPacketizer::new(sd, 1, 96).is_err());
     }
 
     /// A frame whose every line holds its own line number (first byte).

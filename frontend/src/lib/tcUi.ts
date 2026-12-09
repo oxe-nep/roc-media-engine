@@ -21,20 +21,6 @@ export function shortTcFormat(raw?: string): string | null {
   return raw.trim() || null;
 }
 
-/** True when mode/format looks interlaced (e.g. `1080i50`). */
-export function tcFormatLooksInterlaced(raw?: string): boolean {
-  const s = (raw || "").toLowerCase();
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] !== "i") continue;
-    const prev = s[i - 1];
-    const next = s[i + 1];
-    if (prev >= "0" && prev <= "9" && (next === undefined || (next >= "0" && next <= "9"))) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /** Card footer: source + timecode / state (format is shown on its own row). */
 export function tcCardStatusMeta(tc?: TcLoopInfo, live?: boolean): string {
   const src = tcSourceStatusLabel(tc?.source);
@@ -95,16 +81,6 @@ export function tcStatusPillClass(status?: TcLoopInfo["status"], enabled?: boole
   return "tc-status-pill off";
 }
 
-export function tcBadgeText(tc?: TcLoopInfo): string {
-  if (!tc || (!tc.enabled && tc.status !== "running" && tc.status !== "restarting")) return "";
-  const src = tcSourceShort(tc.source);
-  if (tc.status === "running") return `TC · ${src}`;
-  if (tc.status === "restarting") return `TC · ${src} · …`;
-  if (tc.status === "error") return `TC · ${src} · err`;
-  if (tc.enabled) return `TC · ${src} · …`;
-  return "";
-}
-
 export function tcIsActive(tc?: TcLoopInfo): boolean {
   return !!tc?.enabled || tc?.status === "running" || tc?.status === "restarting";
 }
@@ -120,7 +96,3 @@ const POSITION_GRID: Record<TcLoopPosition, string> = {
   bottom_left: "bl",
   bottom_right: "br",
 };
-
-export function tcPositionCell(pos: TcLoopPosition): string {
-  return POSITION_GRID[pos] ?? "tl";
-}

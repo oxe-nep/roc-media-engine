@@ -968,9 +968,6 @@ pub struct GstRecordDetach {
     pipeline: gstreamer::Pipeline,
     branch: Branch,
     rx: std::sync::mpsc::Receiver<()>,
-    /// Keep probe ids until finish so probes stay installed during wait.
-    eos_probe: Option<gstreamer::PadProbeId>,
-    block_probes: Vec<gstreamer::PadProbeId>,
 }
 
 impl GstRecordDetach {
@@ -1002,8 +999,6 @@ impl GstRecordDetach {
     }
 
     pub fn finish(self) {
-        drop(self.eos_probe);
-        drop(self.block_probes);
         ChannelPipeline::unlink_branch(&self.pipeline, &self.branch);
         for el in self.branch.elements.iter().rev() {
             let _ = el.set_state(gstreamer::State::Null);
@@ -2625,36 +2620,32 @@ impl ChannelPipeline {
         let sink_prefix = format!("fs_{tag}_");
         let queue_prefix = format!("q_{tag}_");
         let (tx, rx) = mpsc::channel::<()>();
-        // Keep probe id alive until after recv — dropping it removes the probe.
-        let eos_probe = branch
+        // The probes stay on the branch's pads (a dropped PadProbeId does not
+        // remove them); they go away with the branch elements in `finish`.
+        let sink_pad = branch
             .elements
             .iter()
             .find(|e| e.name().starts_with(&sink_prefix))
-            .and_then(|sink| sink.static_pad("sink"))
-            .and_then(|pad| {
-                let tx = tx.clone();
-                pad.add_probe(PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
-                    if let Some(ev) = info.event() {
-                        if ev.type_() == gstreamer::EventType::Eos {
-                            let _ = tx.send(());
-                            return PadProbeReturn::Remove;
-                        }
+            .and_then(|sink| sink.static_pad("sink"));
+        if let Some(pad) = sink_pad {
+            pad.add_probe(PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(ev) = info.event() {
+                    if ev.type_() == gstreamer::EventType::Eos {
+                        let _ = tx.send(());
+                        return PadProbeReturn::Remove;
                     }
-                    PadProbeReturn::Ok
-                })
+                }
+                PadProbeReturn::Ok
             });
-        drop(tx);
+        } else {
+            drop(tx);
+        }
 
         // Drop further live buffers on record queues while we finalize.
-        let mut block_probes = Vec::new();
         for el in &branch.elements {
             if el.name().starts_with(&queue_prefix) {
                 if let Some(pad) = el.static_pad("sink") {
-                    if let Some(id) = pad.add_probe(PadProbeType::BUFFER, |_pad, _info| {
-                        PadProbeReturn::Drop
-                    }) {
-                        block_probes.push(id);
-                    }
+                    pad.add_probe(PadProbeType::BUFFER, |_pad, _info| PadProbeReturn::Drop);
                 }
             }
         }
@@ -2677,8 +2668,6 @@ impl ChannelPipeline {
             pipeline,
             branch,
             rx,
-            eos_probe,
-            block_probes,
         })))
     }
 

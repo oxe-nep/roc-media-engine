@@ -120,16 +120,6 @@ fn tc_read_live_format(rt: &TcLoopRuntime) -> Option<crate::InputFormat> {
     crate::format_from_caps(&caps)
 }
 
-#[allow(dead_code)] // kept for future TC signal diagnostics / UI
-fn tc_decklink_signal_present(rt: &TcLoopRuntime) -> Option<bool> {
-    use gstreamer::prelude::*;
-    let pipeline = rt.pipeline.as_ref()?;
-    let dl = pipeline.by_name("dlsrc")?;
-    if dl.find_property("signal").is_none() {
-        return None;
-    }
-    Some(dl.property::<bool>("signal"))
-}
 
 fn tc_alternate_scan(mode: &str) -> Option<&'static str> {
     match mode {

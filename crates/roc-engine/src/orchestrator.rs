@@ -146,7 +146,22 @@ impl Orchestrator {
             }
         };
         cfg.encode_presets = self.presets.lock().clone();
-        cfg.channels = self.channels.lock().clone();
+        // Channels: the engine owns which channels exist and their name, input and
+        // SRT preset. Everything else (srt_url, udp_egress, mode, gpu, …) keeps
+        // what is in the file, so hand edits made while running survive.
+        let mem = self.channels.lock().clone();
+        cfg.channels.retain(|c| mem.iter().any(|m| m.id == c.id));
+        for m in mem {
+            match cfg.channels.iter_mut().find(|c| c.id == m.id) {
+                Some(c) => {
+                    c.name = m.name;
+                    c.device = m.device;
+                    c.srt_preset = m.srt_preset;
+                }
+                None => cfg.channels.push(m),
+            }
+        }
+        cfg.channels.sort_by_key(|c| c.id);
         for snap in self.backend.list_channels() {
             if let Some(ch) = cfg.channels.iter_mut().find(|c| c.id == snap.id) {
                 ch.encode_preset = Some(snap.encode_preset.clone());
@@ -682,15 +697,24 @@ impl Orchestrator {
             bail!("channel {id} is recording: stop REC before changing its input");
         }
         let running = !matches!(snap.status, roc_pipelines::ChannelStatus::Stopped);
-        if moved && running {
-            self.backend.stop_capture(id)?;
-        }
+        // Resolve everything that can fail before touching the running capture.
         let encode = self.preset_or_default(Some(&snap.encode_preset))?;
         let record = self.preset_or_default(Some(&snap.record_preset))?;
         let mut stored = ch.clone();
         stored.encode_preset = Some(snap.encode_preset.clone());
         stored.record_preset = Some(snap.record_preset.clone());
-        self.backend.ensure_channel(&stored, &encode, &record)?;
+        if moved && running {
+            self.backend.stop_capture(id)?;
+        }
+        if let Err(e) = self.backend.ensure_channel(&stored, &encode, &record) {
+            if moved && running {
+                // Back on the old input.
+                let old = self.channel_config(id)?;
+                let _ = self.backend.ensure_channel(&old, &encode, &record);
+                let _ = self.backend.start_capture(id);
+            }
+            return Err(e);
+        }
         if let Some(c) = self.channels.lock().iter_mut().find(|c| c.id == id) {
             *c = stored.clone();
         }

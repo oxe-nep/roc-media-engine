@@ -144,7 +144,6 @@ pub struct Stats {
 enum Msg {
     Video { fmt: Arc<VideoFormat>, ts: u32, tai: u128, frame: FrameRef },
     Audio { ts: u32, tai: u128, pcm: Vec<i32> },
-    Stop(Option<u128>),
 }
 
 struct Ctl {
@@ -155,6 +154,10 @@ struct Ctl {
     done: Mutex<Option<Result<(), String>>>,
     done_cv: Condvar,
     stop_sent: AtomicBool,
+    /// Stop request (`Some(at)`), picked up by the recorder loop. Not sent through
+    /// the queue: a full queue (ffmpeg behind) must never block the caller, who may
+    /// hold the pipeline locks.
+    stop_at: Mutex<Option<Option<u128>>>,
 }
 
 static RECS: LazyLock<Mutex<HashMap<u32, Vec<Arc<Ctl>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -310,8 +313,7 @@ pub struct Recording {
 impl Recording {
     pub fn stop(&self, at_tai_ns: Option<u128>) {
         if !self.ctl.stop_sent.swap(true, Ordering::SeqCst) {
-            // Blocking send: the stop must not be lost in a full queue.
-            let _ = self.ctl.tx.send(Msg::Stop(at_tai_ns));
+            *self.ctl.stop_at.lock() = Some(at_tai_ns);
         }
     }
 
@@ -351,6 +353,7 @@ pub fn start(spec: Spec) -> Result<Recording> {
         done: Mutex::new(None),
         done_cv: Condvar::new(),
         stop_sent: AtomicBool::new(false),
+        stop_at: Mutex::new(None),
     });
     {
         let mut recs = RECS.lock();
@@ -548,9 +551,12 @@ impl Recorder {
                     self.video(fmt, ts, tai, frame)?;
                 }
                 Ok(Msg::Audio { ts, tai, pcm }) => self.audio(ts, tai, pcm)?,
-                Ok(Msg::Stop(at)) => self.request_stop(at),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => self.request_stop(None),
+            }
+            let stop = self.ctl.stop_at.lock().take();
+            if let Some(at) = stop {
+                self.request_stop(at);
             }
             if let Some(r) = self.run.as_mut() {
                 flush_video(r, false)?;
