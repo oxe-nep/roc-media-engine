@@ -114,23 +114,38 @@ pub trait Depacketizer: Send {
 
 /// Rate bookkeeping shared by both depacketizers.
 struct Rate {
+    /// Start of the current measuring window.
     at: Instant,
     units: u64,
+    /// Units at the previous call (for "any new units").
+    last_units: u64,
+    rate: f64,
 }
+
+/// Rates are measured over at least this long: over one 500 ms publish a
+/// 25 fps stream counts 12 or 13 frames and reads 24 or 26 fps.
+const RATE_WINDOW: f64 = 2.0;
 
 impl Rate {
     fn new() -> Self {
-        Rate { at: Instant::now(), units: 0 }
+        Rate { at: Instant::now(), units: 0, last_units: 0, rate: 0.0 }
     }
 
-    /// (units/s since last call, any new units).
+    /// (units/s over the last window, any new units since the previous call).
     fn tick(&mut self, units: u64) -> (f64, bool) {
+        let fresh = units > self.last_units;
+        self.last_units = units;
         let now = Instant::now();
         let dt = now.duration_since(self.at).as_secs_f64();
-        let fresh = units > self.units;
-        let rate = if dt > 0.0 { (units - self.units) as f64 / dt } else { 0.0 };
-        *self = Rate { at: now, units };
-        (rate, fresh)
+        if units < self.units {
+            // Counter reset (stream restarted): start a new window.
+            *self = Rate { at: now, units, last_units: units, rate: 0.0 };
+        } else if dt >= RATE_WINDOW {
+            self.rate = (units - self.units) as f64 / dt;
+            self.at = now;
+            self.units = units;
+        }
+        (self.rate, fresh)
     }
 }
 
