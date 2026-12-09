@@ -10,7 +10,7 @@ export interface Program {
   first: number;
 }
 
-/** One frame from `/api/meter/ws` (25/s). Levels in dBFS / dBTP / LUFS. */
+/** One frame from `/api/meter/ws` (50/s). Levels in dBFS / dBTP / LUFS. */
 export interface MeterFrame {
   t: "m";
   ch: number;
@@ -29,7 +29,7 @@ export interface MeterFrame {
   s_max: number | null;
   tp_max: number | null;
   drop: number;
-  /** Goniometer points of the chosen pair: l, r, l, r … (i16). */
+  /** Goniometer points of the chosen pair: l, r, l, r … (i16, 16 kHz). */
   g: number[];
 }
 
@@ -41,8 +41,8 @@ export interface HistPoint {
   i: number | null;
 }
 
-/** 5 points per second, one hour. */
-const HIST_EVERY = 5;
+/** 5 points per second (frames come 50/s), one hour. */
+const HIST_EVERY = 10;
 const HIST_MAX = 3600 * 5;
 
 /**
@@ -67,7 +67,7 @@ export class MeterStore {
     for (let i = 0; i < CHANNELS; i++) this.bars[i].feed(src[i] ?? null, now, scale);
     if (f.g.length) {
       this.gonio.push(f.g);
-      if (this.gonio.length > 6) this.gonio.shift();
+      if (this.gonio.length > 8) this.gonio.shift();
     }
     // History: max momentary of the last 5 frames, latest short-term / integrated.
     if (f.m != null) this.histM = this.histM == null ? f.m : Math.max(this.histM, f.m);

@@ -266,6 +266,8 @@ export function Bargraph(p: BarProps) {
 /** Stereo vector display (M up, S across), phosphor decay, auto gain. */
 export function Goniometer({ store, agc }: { store: MeterStore; agc: boolean }) {
   const gain = useRef(1);
+  /** Correlation of the shown channels (any pair), smoothed. */
+  const corr = useRef<number | null>(null);
   const ref = useCanvas((ctx, w, h, now) => {
     const size = Math.min(w, h);
     const cx = w / 2;
@@ -300,11 +302,32 @@ export function Goniometer({ store, agc }: { store: MeterStore; agc: boolean }) 
     ctx.fillText("+S", cx + r + 8, cy);
 
     const sets = store.gonio.splice(0);
-    if (!sets.length || now - store.lastFrameAt > 1000) return;
+    if (!sets.length || now - store.lastFrameAt > 1000) {
+      if (now - store.lastFrameAt > 1000) corr.current = null;
+      drawCorr(ctx, w, h, corr.current);
+      return;
+    }
     let peak = 0;
+    let lr = 0;
+    let ll = 0;
+    let rr = 0;
     for (const g of sets) {
       for (let i = 0; i < g.length; i++) peak = Math.max(peak, Math.abs(g[i]));
+      for (let i = 0; i + 1 < g.length; i += 2) {
+        lr += g[i] * g[i + 1];
+        ll += g[i] * g[i];
+        rr += g[i + 1] * g[i + 1];
+      }
     }
+    const n = sets.reduce((a, g) => a + g.length / 2, 0);
+    // Below about -80 dBFS on either side: no reading.
+    if (n && ll / n > 1 && rr / n > 1) {
+      const c = lr / Math.sqrt(ll * rr);
+      corr.current = corr.current == null ? c : corr.current + (c - corr.current) * 0.2;
+    } else {
+      corr.current = null;
+    }
+    drawCorr(ctx, w, h, corr.current);
     const pk = peak / 32768;
     if (agc) {
       // Fast up, slow down; never more than +40 dB.
@@ -334,6 +357,33 @@ export function Goniometer({ store, agc }: { store: MeterStore; agc: boolean }) 
     }
   });
   return <canvas ref={ref} className="am-canvas" />;
+}
+
+/** Correlation bar along the bottom of the goniometer (−1 … +1). */
+function drawCorr(ctx: CanvasRenderingContext2D, w: number, h: number, c: number | null) {
+  const bw = Math.min(w - 90, 220);
+  const x0 = (w - bw) / 2;
+  const y = h - 10;
+  ctx.fillStyle = "#2a0f0d";
+  ctx.fillRect(x0, y - 3, bw / 2, 6);
+  ctx.fillStyle = "#0f1f13";
+  ctx.fillRect(x0 + bw / 2, y - 3, bw / 2, 6);
+  ctx.fillStyle = "#6b7178";
+  ctx.fillRect(x0 + bw / 2 - 0.5, y - 5, 1, 10);
+  ctx.font = "11px system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "right";
+  ctx.fillStyle = C.text;
+  ctx.fillText("−1", x0 - 4, y);
+  ctx.textAlign = "left";
+  ctx.fillText("+1", x0 + bw + 4, y);
+  if (c == null) return;
+  const v = Math.max(-1, Math.min(1, c));
+  ctx.fillStyle = v < 0 ? C.red : v < 0.3 ? C.yellow : C.green;
+  ctx.fillRect(x0 + ((v + 1) / 2) * bw - 3, y - 6, 6, 12);
+  ctx.textAlign = "left";
+  ctx.fillStyle = C.textHi;
+  ctx.fillText(v.toFixed(2).replace("-", "−"), x0 + bw + 22, y);
 }
 
 // ---------------------------------------------------------------- loudness chart

@@ -86,6 +86,7 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
         return;
     }
     crate::multiview::offer_video(device, fmt, &frame);
+    crate::scope::offer(device, fmt, &frame);
     let taps = VIDEO.lock();
     for t in taps.iter().filter(|t| t.device == device && t.fmt.same_raster(fmt)) {
         t.queue.push(frame.clone());
@@ -95,7 +96,7 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
 /// Does any sender use `device`'s video? (Checked per frame on the receive
 /// worker, so the frame is only shared when needed.)
 pub fn wants_video(device: u32) -> bool {
-    VIDEO.lock().iter().any(|t| t.device == device) || crate::multiview::wants(device)
+    VIDEO.lock().iter().any(|t| t.device == device) || crate::multiview::wants(device) || crate::scope::wants(device)
 }
 
 /// From a receive worker: an audio chunk of `device` (interleaved S32LE, 8 channels).

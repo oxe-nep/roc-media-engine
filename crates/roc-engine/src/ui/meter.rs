@@ -1,10 +1,11 @@
 //! `GET /api/meter/ws?input=N`: the audio monitor of ST 2110 input N.
 //!
-//! Server → client, 25/s: `{"t":"m", ...}` (see `roc_st2110::monitor::Frame`).
+//! Server → client, 50/s: `{"t":"m", ...}` (see `roc_st2110::monitor::Frame`).
 //! Client → server:
 //! - `{"cmd":"program","layout":"stereo"|"mono"|"5.1","first":0}` (shared)
 //! - `{"cmd":"start"}` / `{"cmd":"stop"}` / `{"cmd":"reset"}` (shared)
-//! - `{"cmd":"gonio","first":2}` (this viewer's goniometer pair)
+//! - `{"cmd":"gonio","l":2,"r":3}` (this viewer's goniometer channels,
+//!   0-based, any two; `"first":n` = n and n+1)
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, WebSocketUpgrade};
@@ -26,12 +27,13 @@ pub async fn meter_ws(ws: WebSocketUpgrade, Query(q): Query<MeterQuery>) -> impl
 
 async fn session(mut socket: WebSocket, input: u32) {
     let (mon, mut rx) = monitor::subscribe(input);
-    let mut gonio_first = mon.program().first & !1;
+    let first = mon.program().first;
+    let (mut gonio_l, mut gonio_r) = (first, (first + 1).min(15));
     loop {
         tokio::select! {
             f = rx.recv() => match f {
                 Ok(frame) => {
-                    if socket.send(Message::Text(frame.to_json(gonio_first).into())).await.is_err() {
+                    if socket.send(Message::Text(frame.to_json(gonio_l, gonio_r).into())).await.is_err() {
                         break;
                     }
                 }
@@ -51,7 +53,11 @@ async fn session(mut socket: WebSocket, input: u32) {
                         Some("start") => mon.set_running(true),
                         Some("stop") => mon.set_running(false),
                         Some("reset") => mon.reset(),
-                        Some("gonio") => gonio_first = first.unwrap_or(0).min(14),
+                        Some("gonio") => {
+                            let l = v["l"].as_u64().map(|x| x as usize).or(first).unwrap_or(0).min(15);
+                            let r = v["r"].as_u64().map(|x| x as usize).unwrap_or(l + 1).min(15);
+                            (gonio_l, gonio_r) = (l, r);
+                        }
                         _ => {}
                     }
                 }

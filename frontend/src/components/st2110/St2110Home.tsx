@@ -75,6 +75,9 @@ function Shell() {
           <a className="s2-btn" href="/meters" target="_blank" rel="noopener">
             <i className="fa-solid fa-sliders" aria-hidden /> Audio monitor
           </a>
+          <a className="s2-btn" href="/scopes" target="_blank" rel="noopener">
+            <i className="fa-solid fa-wave-square" aria-hidden /> Scopes
+          </a>
           <button type="button" className="s2-btn" onClick={() => setLibrary(true)}>
             <i className="fa-solid fa-folder-open" aria-hidden /> Recordings
           </button>

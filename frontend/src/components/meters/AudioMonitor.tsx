@@ -36,7 +36,9 @@ interface Settings {
   relative: boolean;
   holdMs: number;
   chartMin: number;
-  gonio: number;
+  /** Stereo image channels, 0-based. */
+  gonioL: number;
+  gonioR: number;
   agc: boolean;
   needle: "s" | "m";
 }
@@ -49,7 +51,8 @@ const DEFAULTS: Settings = {
   relative: false,
   holdMs: 2000,
   chartMin: 5,
-  gonio: 0,
+  gonioL: 0,
+  gonioR: 1,
   agc: true,
   needle: "s",
 };
@@ -81,6 +84,7 @@ export default function AudioMonitor() {
   const [menu, setMenu] = useState(false);
   const store = useRef(new MeterStore());
   const ws = useRef<WebSocket | null>(null);
+  const uiTick = useRef(0);
 
   const scale = PEAK_SCALES.find((s) => s.id === cfg.scale) ?? PEAK_SCALES[0];
   const std = STANDARDS.find((s) => s.id === cfg.std) ?? STANDARDS[0];
@@ -154,14 +158,15 @@ export default function AudioMonitor() {
       ws.current = sock;
       sock.onopen = () => {
         setConn("open");
-        sock.send(JSON.stringify({ cmd: "gonio", first: cfg.gonio }));
+        sock.send(JSON.stringify({ cmd: "gonio", l: cfg.gonioL, r: cfg.gonioR }));
       };
       sock.onmessage = (ev) => {
         try {
           const f = JSON.parse(ev.data) as MeterFrame;
           if (f.t !== "m") return;
           store.current.feed(f, scaleRef.current);
-          setFrame(f);
+          // Canvases read the store every frame; the numbers need ~12/s.
+          if (++uiTick.current % 4 === 0 || !f.sig) setFrame(f);
         } catch {
           /* ignore */
         }
@@ -178,7 +183,7 @@ export default function AudioMonitor() {
       ws.current?.close();
       ws.current = null;
     };
-    // cfg.gonio is sent on its own below; reconnecting for it is not needed.
+    // The stereo image channels are sent on their own below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, input]);
 
@@ -187,8 +192,8 @@ export default function AudioMonitor() {
   }, []);
 
   useEffect(() => {
-    send({ cmd: "gonio", first: cfg.gonio });
-  }, [cfg.gonio, send]);
+    send({ cmd: "gonio", l: cfg.gonioL, r: cfg.gonioR });
+  }, [cfg.gonioL, cfg.gonioR, send]);
 
   const prog: Program = frame?.prog ?? { layout: "stereo", first: 0 };
   const progCh = useMemo(() => programChannels(prog), [prog]);
@@ -315,8 +320,27 @@ export default function AudioMonitor() {
         <section className="am-panel am-vector">
           <div className="am-gonio">
             <Goniometer store={store.current} agc={cfg.agc} />
-            <div className="am-gonio-label">
-              {cfg.gonio + 1}/{cfg.gonio + 2}
+            <div className="am-gonio-pick">
+              <label>
+                L
+                <select value={cfg.gonioL} onChange={(e) => update({ gonioL: Number(e.target.value) })}>
+                  {Array.from({ length: Math.max(2, f?.ch ?? 16) }, (_, i) => (
+                    <option key={i} value={i}>
+                      {i + 1}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                R
+                <select value={cfg.gonioR} onChange={(e) => update({ gonioR: Number(e.target.value) })}>
+                  {Array.from({ length: Math.max(2, f?.ch ?? 16) }, (_, i) => (
+                    <option key={i} value={i}>
+                      {i + 1}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
           </div>
           <div className="am-corrs">
@@ -325,9 +349,9 @@ export default function AudioMonitor() {
                 key={p}
                 pair={p}
                 v={f?.sig ? f.corr[p] : null}
-                active={cfg.gonio === p * 2}
+                active={cfg.gonioL === p * 2 && cfg.gonioR === p * 2 + 1}
                 present={p * 2 < (f?.ch ?? 16)}
-                onClick={() => update({ gonio: p * 2 })}
+                onClick={() => update({ gonioL: p * 2, gonioR: p * 2 + 1 })}
               />
             ))}
           </div>

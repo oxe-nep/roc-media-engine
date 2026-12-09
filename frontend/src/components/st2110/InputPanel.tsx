@@ -88,6 +88,10 @@ export default function InputPanel({
                 <a href={`/meters?input=${ch.input}`} target="_blank" rel="noopener">
                   Audio monitor
                 </a>
+                {" · "}
+                <a href={`/scopes?input=${ch.input}`} target="_blank" rel="noopener">
+                  Scopes
+                </a>
               </>
             ) : null}
           </div>

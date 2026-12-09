@@ -98,6 +98,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/metrics", get(crate::ui::metrics::handler))
         .route("/api/meter/ws", get(crate::ui::meter::meter_ws))
+        .route("/api/scope/ws", get(crate::ui::scope_ws::scope_ws))
         .route("/api/system", get(system_status))
         .route("/api/system/history", get(system_history))
         .route("/api/workflows", get(workflows_map))

@@ -3,7 +3,7 @@
 //! The receive worker offers every assembled chunk (`offer`); only inputs
 //! someone watches (`subscribe`) get a copy, sent to that input's meter
 //! thread, so metering never runs on a receive core. The meter thread
-//! publishes a `Frame` every 40 ms (25/s):
+//! publishes a `Frame` every 20 ms (50/s):
 //!
 //! - per channel: sample peak and true peak (ITU-R BS.1770, 4× oversampled)
 //!   since the last frame, dBFS / dBTP; ballistics and hold are the client's
@@ -30,14 +30,14 @@ use tokio::sync::broadcast;
 use crate::audio::{CHUNK, MON_CHANNELS};
 
 /// Chunks (5 ms) per published frame.
-const FRAME_CHUNKS: u32 = 8;
-/// Every Nth sample frame goes to the goniometer (8 kHz of points).
-const GONIO_STEP: usize = 6;
+const FRAME_CHUNKS: u32 = 4;
+/// Every Nth sample frame goes to the goniometer (16 kHz of points).
+const GONIO_STEP: usize = 3;
 const PAIRS: usize = MON_CHANNELS / 2;
 /// Meter thread lingers this long after the last viewer left.
 const IDLE_STOP: Duration = Duration::from_secs(3);
-/// Correlation smoothing per frame (≈ 100 ms time constant at 25/s).
-const CORR_ALPHA: f64 = 0.4;
+/// Correlation smoothing per frame (≈ 100 ms time constant at 50/s).
+const CORR_ALPHA: f64 = 0.2;
 
 struct Chunk {
     kept: usize,
@@ -229,13 +229,13 @@ fn r1(v: Option<f64>) -> Option<f64> {
 
 impl Frame {
     /// JSON for one viewer, with the goniometer points of the pair starting
-    /// at channel `gonio_first` (0-based): `[l, r, l, r, ...]`.
-    pub fn to_json(&self, gonio_first: usize) -> String {
-        let a = gonio_first.min(MON_CHANNELS - 2);
+    /// on channels `l` and `r` (0-based, any two): `[l, r, l, r, ...]`.
+    pub fn to_json(&self, l: usize, r: usize) -> String {
+        let (a, b) = (l.min(MON_CHANNELS - 1), r.min(MON_CHANNELS - 1));
         let g: Vec<i16> = self
             .gonio
             .chunks_exact(MON_CHANNELS)
-            .flat_map(|f| [f[a], f[a + 1]])
+            .flat_map(|f| [f[a], f[b]])
             .collect();
         let db = |v: &[Option<f32>]| -> Vec<Option<f64>> {
             v.iter().map(|x| x.map(|d| (d as f64 * 10.0).round() / 10.0)).collect()
@@ -589,7 +589,7 @@ mod tests {
         let c = f.corr[0].expect("corr");
         assert!(c > 0.95, "corr {c}");
         assert!(f.sample_peak[5].is_none());
-        let js = f.to_json(0);
+        let js = f.to_json(0, 1);
         let v: serde_json::Value = serde_json::from_str(&js).unwrap();
         assert_eq!(v["prog"]["layout"], "stereo");
         assert_eq!(v["g"].as_array().unwrap().len() % 2, 0);

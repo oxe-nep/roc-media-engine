@@ -2,6 +2,7 @@ mod auth;
 mod library;
 pub mod meter;
 pub mod metrics;
+pub mod scope_ws;
 mod playout_media;
 mod routes;
 mod snapshot;

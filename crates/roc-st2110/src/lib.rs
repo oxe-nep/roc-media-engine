@@ -16,6 +16,7 @@ pub mod multiview;
 pub mod pool;
 pub mod rtp;
 pub mod rx;
+pub mod scope;
 mod service;
 pub mod stream;
 pub mod tap;
