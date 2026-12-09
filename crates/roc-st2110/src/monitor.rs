@@ -588,7 +588,9 @@ mod tests {
         assert!(c > 0.95, "corr {c}");
         assert!(f.sample_peak[5].is_none());
         let js = f.to_json(0);
-        assert!(js.contains("\"prog\":{\"layout\":\"stereo\",\"first\":0}"));
+        let v: serde_json::Value = serde_json::from_str(&js).unwrap();
+        assert_eq!(v["prog"]["layout"], "stereo");
+        assert_eq!(v["g"].as_array().unwrap().len() % 2, 0);
         drop(rx);
         drop(mon);
     }
