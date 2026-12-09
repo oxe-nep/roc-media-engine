@@ -96,14 +96,12 @@ const MEZZ_AUDIO_MBPS = (16 * 24 * 48000) / 1e6;
 
 /* ------------------------------------------------------------------ NVENC options */
 
+/** The nvh264enc / nvh265enc presets the engine uses (FFmpeg p1–p7 map onto these). */
 const NVENC_SPEED = [
-  { id: "p1", label: "p1 · fastest" },
-  { id: "p2", label: "p2" },
-  { id: "p3", label: "p3" },
-  { id: "p4", label: "p4 · balanced" },
-  { id: "p5", label: "p5" },
-  { id: "p6", label: "p6" },
-  { id: "p7", label: "p7 · best quality" },
+  { id: "low-latency-hp", label: "Low latency", sub: "fastest" },
+  { id: "low-latency-hq", label: "Low latency HQ", sub: "recommended" },
+  { id: "hp", label: "Fast", sub: "throughput" },
+  { id: "hq", label: "Quality", sub: "best per bit" },
 ];
 
 const GOPS = [
@@ -205,7 +203,7 @@ function blank(kind: PresetEditorKind): EncodePreset {
     label: "",
     video_codec: CODEC_ID.h264,
     ...nvencRates(8),
-    video_preset: "p4",
+    video_preset: "low-latency-hq",
     video_gop: 50,
     audio_bitrate: "192k",
     audio_channels: 2,
@@ -485,10 +483,6 @@ export default function EncodePresetsEditor({ open, kind, onClose, onChanged, em
     </div>
   );
 
-  const speedOptions = NVENC_SPEED.some((s) => s.id === form.video_preset)
-    ? NVENC_SPEED
-    : [...NVENC_SPEED, { id: form.video_preset, label: `${form.video_preset} (current)` }];
-
   const formPanel = (
     <div className="pe-form">
       <div className="pe-form-head">
@@ -577,7 +571,7 @@ export default function EncodePresetsEditor({ open, kind, onClose, onChanged, em
       ) : (
         <>
           <div className="pe-label">
-            Video bitrate <span className="s2-mono pe-val">{rate(videoMbps)}bit/s</span>
+            Video bitrate <span className="s2-mono pe-val">{videoMbps} Mbit/s</span>
           </div>
           <div className="pe-slider">
             <input
@@ -598,24 +592,16 @@ export default function EncodePresetsEditor({ open, kind, onClose, onChanged, em
             </div>
           </div>
 
-          <div className="pe-cols">
-            <div>
-              <div className="pe-label">Keyframe interval</div>
-              {seg(form.video_gop, GOPS.map((g) => ({ v: g.v, label: g.label })), (v) => set({ video_gop: v }))}
-            </div>
-            <label className="s2-field">
-              <span className="pe-label" style={{ margin: 0 }}>
-                Encoder speed
-              </span>
-              <select value={form.video_preset} disabled={busy} onChange={(e) => set({ video_preset: e.target.value })}>
-                {speedOptions.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
+          <div className="pe-label">Keyframe interval</div>
+          {seg(form.video_gop, GOPS.map((g) => ({ v: g.v, label: g.label })), (v) => set({ video_gop: v }))}
+
+          <div className="pe-label">Encoder preset</div>
+          {seg(
+            form.video_preset,
+            NVENC_SPEED.map((o) => ({ v: o.id, label: o.label, sub: o.sub })),
+            (v) => set({ video_preset: v }),
+            "wide",
+          )}
 
           <div className="pe-label">Audio channels</div>
           {seg(
