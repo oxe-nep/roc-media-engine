@@ -700,8 +700,12 @@ pub(crate) mod dpdk {
                 None => {}
             }
 
+            // Where a slow pass spends its time: (µs, what) of the slowest part.
+            let pass_start = Instant::now();
             let t = now();
+            let mut slowest: (u128, &'static str, Option<StreamKey>) = (pass_start.elapsed().as_micros(), "clock read", None);
             for s in streams.iter_mut() {
+                let part = Instant::now();
                 if !s.started {
                     s.start_after(t + lead);
                     s.started = true;
@@ -732,6 +736,11 @@ pub(crate) mod dpdk {
                     s.bytes += total as u64;
                     built += 1;
                 }
+                let us = part.elapsed().as_micros();
+                if us > slowest.0 {
+                    slowest = (us, "build", Some(s.key));
+                }
+                let part = Instant::now();
                 for leg in s.legs.iter_mut() {
                     if leg.pending.is_empty() {
                         continue;
@@ -751,9 +760,28 @@ pub(crate) mod dpdk {
                         s.tx_dropped += drop as u64;
                     }
                 }
-                if s.last_publish.elapsed() >= PUBLISH_EVERY {
-                    s.publish();
+                let us = part.elapsed().as_micros();
+                if us > slowest.0 {
+                    slowest = (us, "send", Some(s.key));
                 }
+                if s.last_publish.elapsed() >= PUBLISH_EVERY {
+                    let part = Instant::now();
+                    s.publish();
+                    let us = part.elapsed().as_micros();
+                    if us > slowest.0 {
+                        slowest = (us, "publish", Some(s.key));
+                    }
+                }
+            }
+            let pass_us = pass_start.elapsed().as_micros();
+            if pass_us > 400 {
+                tracing::warn!(
+                    pass_us,
+                    slowest_us = slowest.0,
+                    slowest = slowest.1,
+                    stream = ?slowest.2,
+                    "ST 2110 transmit: slow pass"
+                );
             }
             // Packets queued this pass whose send time had already passed
             // when the pass ended: the NIC counts these as timestamp_past.
