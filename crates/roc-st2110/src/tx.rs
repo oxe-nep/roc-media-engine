@@ -45,6 +45,36 @@ pub trait AudioSource: Send {
     fn fill(&mut self, first_sample: u64, out: &mut [u8]);
 }
 
+/// Drop a frame the transmit thread is done with on a helper thread.
+///
+/// Dropping the last reference can free the frame's memory (a 5 MB buffer
+/// whose pool is full, or one GStreamer allocated). Unmapping memory makes
+/// the kernel flush the TLB on every CPU the process runs on and wait for all
+/// of them: up to ~1 ms on a 128-CPU host, longer than the send lead, so the
+/// NIC got packets after their send time (mlx5 `tx_pp_timestamp_past_errors`).
+fn reap(f: FrameRef) {
+    use std::sync::mpsc::{sync_channel, SyncSender};
+    use std::sync::OnceLock;
+    static REAPER: OnceLock<Option<SyncSender<FrameRef>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<FrameRef>(64);
+        std::thread::Builder::new()
+            .name("st2110-reaper".into())
+            .spawn(move || {
+                crate::recorder::avoid_reserved_cpus();
+                for f in rx {
+                    drop(f);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        // Full (never expected) or no thread: the frame drops here after all.
+        let _ = tx.try_send(f);
+    }
+}
+
 /// Frames handed from a producer thread (GStreamer) to the transmit thread.
 /// Holds a few frames so production jitter does not show as repeats.
 #[derive(Clone, Default)]
@@ -304,7 +334,9 @@ impl VideoPacketizer {
         let field = self.frame % self.fpu;
         if self.pkt == 0 && field == 0 {
             match src.next_frame() {
-                Some(f) if (*f).as_ref().len() >= self.fmt.stride() * self.fmt.height as usize => self.data = f,
+                Some(f) if (*f).as_ref().len() >= self.fmt.stride() * self.fmt.height as usize => {
+                    reap(std::mem::replace(&mut self.data, f));
+                }
                 _ => self.repeated += u64::from(self.frames > 0),
             }
         }
