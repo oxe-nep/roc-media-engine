@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +272,102 @@ impl EncodePreset {
     }
 }
 
+impl EncodePreset {
+    /// Normalize and check a preset coming from the editor. Rules per family:
+    /// NVENC (proxy/SRT): 0.5–100 Mbit/s, GOP 1–300, audio 2/4/8 channels (1/2/4 AAC pairs).
+    /// DNxHD: class sq/hq/hqx, intra-only (bitrate follows the signal format).
+    /// ProRes: profile proxy/lt/standard/hq, intra-only.
+    pub fn validate(&mut self) -> Result<()> {
+        self.normalize_for_gst();
+        self.label = self.label.trim().to_string();
+        let codec = self.video_codec.clone();
+        if is_mezz_codec(&codec) {
+            self.video_gop = 1;
+            self.video_maxrate = None;
+            self.video_bufsize = None;
+            let p = self.video_preset.trim().to_ascii_lowercase();
+            if codec.contains("dnx") {
+                self.video_preset = if p.contains("hqx") {
+                    "hqx"
+                } else if p.contains("hq") {
+                    "hq"
+                } else if p.contains("sq") || p.is_empty() {
+                    "sq"
+                } else {
+                    bail!("DNxHD class must be sq, hq or hqx (got `{p}`)")
+                }
+                .into();
+                self.video_bitrate = match self.video_preset.as_str() {
+                    "sq" => "120M",
+                    _ => "185M",
+                }
+                .into();
+            } else {
+                let prof = parse_prores_profile(&p);
+                if prof.starts_with("4444") {
+                    bail!("ProRes 4444 is not supported; use proxy, lt, standard or hq");
+                }
+                self.video_preset = prof.into();
+                self.video_bitrate = match prof {
+                    "proxy" => "45M",
+                    "lt" => "102M",
+                    "hq" => "220M",
+                    _ => "147M",
+                }
+                .into();
+            }
+            return Ok(());
+        }
+        let rate = parse_rate_bps(&self.video_bitrate)
+            .ok_or_else(|| anyhow::anyhow!("video bitrate `{}` is not a rate like 8M or 6500k", self.video_bitrate))?;
+        if !(500_000..=100_000_000).contains(&rate) {
+            bail!("video bitrate must be 0.5–100 Mbit/s for NVENC");
+        }
+        for (name, v) in [("maxrate", &mut self.video_maxrate), ("bufsize", &mut self.video_bufsize)] {
+            if v.as_deref().map(|s| s.trim().is_empty()).unwrap_or(false) {
+                *v = None;
+            }
+            if let Some(s) = v.as_deref() {
+                let r = parse_rate_bps(s).ok_or_else(|| anyhow::anyhow!("{name} `{s}` is not a rate"))?;
+                if name == "maxrate" && r < rate {
+                    bail!("maxrate must be at least the video bitrate");
+                }
+            }
+        }
+        if !(1..=300).contains(&self.video_gop) {
+            bail!("GOP must be 1–300 frames");
+        }
+        self.audio_channels = match self.audio_channels {
+            0..=2 => 2,
+            3..=4 => 4,
+            _ => 8,
+        };
+        let a = parse_rate_bps(&self.audio_bitrate)
+            .ok_or_else(|| anyhow::anyhow!("audio bitrate `{}` is not a rate like 192k", self.audio_bitrate))?;
+        if !(64_000..=512_000).contains(&a) {
+            bail!("audio bitrate must be 64–512 kbit/s per stereo pair");
+        }
+        Ok(())
+    }
+}
+
+/// `8M`, `6500k`, `1.5M`, `12000000` → bits per second.
+pub fn parse_rate_bps(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    let s = s.trim_end_matches("bps").trim_end_matches("bit").trim_end_matches("/s");
+    let (num, mul) = match s.chars().last()? {
+        'k' => (&s[..s.len() - 1], 1e3),
+        'm' => (&s[..s.len() - 1], 1e6),
+        'g' => (&s[..s.len() - 1], 1e9),
+        _ => (s, 1.0),
+    };
+    let v: f64 = num.trim().parse().ok()?;
+    (v.is_finite() && v > 0.0).then(|| (v * mul).round() as u64)
+}
+
+/// Retired preset ids and the built-in they were folded into.
+pub const LEGACY_PRESETS: &[(&str, &str)] = &[("dnxhd_145", "dnxhd_sq"), ("dnxhd_185", "dnxhd_hq")];
+
 /// FFmpeg / UI codec ids → GST encoder ids used in capture + REC.
 pub fn map_video_codec(raw: &str) -> String {
     let c = raw.trim().to_ascii_lowercase();
@@ -439,6 +535,24 @@ impl Config {
             let c = p.video_codec.to_ascii_lowercase();
             !id.contains("xavc") && !c.contains("xavc")
         });
+        for (old, new) in LEGACY_PRESETS {
+            cfg.encode_presets.remove(*old);
+            for ch in &mut cfg.channels {
+                for slot in [&mut ch.encode_preset, &mut ch.record_preset, &mut ch.srt_preset] {
+                    if slot.as_deref() == Some(*old) {
+                        *slot = Some((*new).into());
+                    }
+                }
+            }
+            if cfg.default_encode_preset == *old {
+                cfg.default_encode_preset = (*new).into();
+            }
+        }
+        for p in cfg.encode_presets.values_mut() {
+            if let Some(l) = p.label.strip_suffix(" (experimental)") {
+                p.label = l.to_string();
+            }
+        }
         for ch in &mut cfg.channels {
             if ch
                 .record_preset
@@ -662,40 +776,11 @@ fn default_presets() -> std::collections::HashMap<String, EncodePreset> {
             audio_channels: 8,
         },
     );
-    // Legacy ids kept for existing channel configs (class inferred from preset/bitrate).
-    m.insert(
-        "dnxhd_145".into(),
-        EncodePreset {
-            label: "DNxHD SQ (legacy 145)".into(),
-            video_codec: "avenc_dnxhd".into(),
-            video_bitrate: "145M".into(),
-            video_maxrate: None,
-            video_bufsize: None,
-            video_preset: "sq".into(),
-            video_gop: 1,
-            audio_bitrate: "384k".into(),
-            audio_channels: 8,
-        },
-    );
-    m.insert(
-        "dnxhd_185".into(),
-        EncodePreset {
-            label: "DNxHD HQ (legacy 185)".into(),
-            video_codec: "avenc_dnxhd".into(),
-            video_bitrate: "185M".into(),
-            video_maxrate: None,
-            video_bufsize: None,
-            video_preset: "hq".into(),
-            video_gop: 1,
-            audio_bitrate: "384k".into(),
-            audio_channels: 8,
-        },
-    );
     // ProRes mezz REC → QuickTime (.mov). video_preset = encoder profile nick.
     m.insert(
         "prores_proxy".into(),
         EncodePreset {
-            label: "ProRes Proxy (experimental)".into(),
+            label: "ProRes Proxy".into(),
             video_codec: "avenc_prores_ks".into(),
             video_bitrate: "45M".into(),
             video_maxrate: None,
@@ -709,7 +794,7 @@ fn default_presets() -> std::collections::HashMap<String, EncodePreset> {
     m.insert(
         "prores_lt".into(),
         EncodePreset {
-            label: "ProRes LT (experimental)".into(),
+            label: "ProRes LT".into(),
             video_codec: "avenc_prores_ks".into(),
             video_bitrate: "102M".into(),
             video_maxrate: None,
@@ -723,7 +808,7 @@ fn default_presets() -> std::collections::HashMap<String, EncodePreset> {
     m.insert(
         "prores_422".into(),
         EncodePreset {
-            label: "ProRes 422 (experimental)".into(),
+            label: "ProRes 422".into(),
             video_codec: "avenc_prores_ks".into(),
             video_bitrate: "147M".into(),
             video_maxrate: None,
@@ -737,7 +822,7 @@ fn default_presets() -> std::collections::HashMap<String, EncodePreset> {
     m.insert(
         "prores_hq".into(),
         EncodePreset {
-            label: "ProRes HQ (experimental)".into(),
+            label: "ProRes HQ".into(),
             video_codec: "avenc_prores_ks".into(),
             video_bitrate: "220M".into(),
             video_maxrate: None,
@@ -754,6 +839,66 @@ fn default_presets() -> std::collections::HashMap<String, EncodePreset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nvenc(audio: u32) -> EncodePreset {
+        EncodePreset {
+            label: " Proxy ".into(),
+            video_codec: "h264_nvenc".into(),
+            video_bitrate: "6500k".into(),
+            video_maxrate: Some("".into()),
+            video_bufsize: None,
+            video_preset: "p4".into(),
+            video_gop: 50,
+            audio_bitrate: "128k".into(),
+            audio_channels: audio,
+        }
+    }
+
+    #[test]
+    fn rates_parse() {
+        assert_eq!(parse_rate_bps("8M"), Some(8_000_000));
+        assert_eq!(parse_rate_bps("6500k"), Some(6_500_000));
+        assert_eq!(parse_rate_bps("1.5m"), Some(1_500_000));
+        assert_eq!(parse_rate_bps("12000000"), Some(12_000_000));
+        assert_eq!(parse_rate_bps("fast"), None);
+    }
+
+    #[test]
+    fn validate_snaps_proxy_audio_and_checks_rates() {
+        for (inp, out) in [(1, 2), (2, 2), (3, 4), (4, 4), (6, 8), (16, 8)] {
+            let mut p = nvenc(inp);
+            p.validate().unwrap();
+            assert_eq!(p.audio_channels, out);
+            assert_eq!(p.video_codec, "nvh264enc");
+            assert_eq!(p.video_maxrate, None);
+            assert_eq!(p.label, "Proxy");
+        }
+        let mut p = nvenc(2);
+        p.video_bitrate = "200M".into();
+        assert!(p.validate().is_err());
+        let mut p = nvenc(2);
+        p.video_maxrate = Some("4M".into());
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn validate_mezz_classes() {
+        let mut p = nvenc(2);
+        p.video_codec = "dnxhd".into();
+        p.video_preset = "HQX".into();
+        p.video_gop = 50;
+        p.validate().unwrap();
+        assert_eq!((p.video_codec.as_str(), p.video_preset.as_str(), p.video_gop), ("avenc_dnxhd", "hqx", 1));
+        p.video_preset = "ultra".into();
+        assert!(p.validate().is_err());
+        let mut p = nvenc(2);
+        p.video_codec = "prores".into();
+        p.video_preset = "422".into();
+        p.validate().unwrap();
+        assert_eq!(p.video_preset, "standard");
+        p.video_preset = "4444".into();
+        assert!(p.validate().is_err());
+    }
 
     #[test]
     fn example_has_eight_channels() {

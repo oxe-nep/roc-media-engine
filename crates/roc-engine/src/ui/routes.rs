@@ -645,6 +645,7 @@ async fn list_presets_ui(State(st): State<AppState>) -> Json<Value> {
                 "video_gop": p.video_gop,
                 "audio_bitrate": p.audio_bitrate,
                 "audio_channels": p.audio_channels,
+                "used_by": st.orch.preset_users(id),
             })
         })
         .collect();

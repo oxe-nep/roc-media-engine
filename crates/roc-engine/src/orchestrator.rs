@@ -183,10 +183,19 @@ impl Orchestrator {
         if preset.label.trim().is_empty() {
             preset.label = id.to_string();
         }
-        if preset.video_bitrate.trim().is_empty() {
+        if preset.video_bitrate.trim().is_empty() && !roc_config::is_mezz_codec(&preset.video_codec) {
             bail!("video_bitrate is required");
         }
-        preset.normalize_for_gst();
+        preset.validate()?;
+        if roc_config::is_mezz_codec(&preset.video_codec) {
+            let users = self.preset_users(id);
+            if !users.proxy.is_empty() || !users.srt.is_empty() || users.default {
+                bail!(
+                    "`{id}` is the live (proxy/SRT) encode of {} — a DNxHD/ProRes preset can only be a recording encode",
+                    users.describe_live()
+                );
+            }
+        }
         {
             let mut map = self.presets.lock();
             let exists = map.contains_key(id);
@@ -205,6 +214,11 @@ impl Orchestrator {
                         error = %e,
                         "failed to reapply updated encode preset"
                     );
+                }
+            }
+            if self.channels.lock().iter().any(|c| c.id == ch.id && c.srt_preset.as_deref() == Some(id)) {
+                if let Err(e) = self.backend.apply_srt_preset(ch.id, Some(id), Some(&preset)) {
+                    tracing::warn!(channel = ch.id, preset_id = id, error = %e, "failed to reapply updated SRT preset");
                 }
             }
             if ch.record_preset == id {
@@ -235,10 +249,33 @@ impl Orchestrator {
             if map.len() <= 1 {
                 bail!("cannot delete the last encode preset");
             }
-            map.remove(id);
         }
+        let users = self.preset_users(id);
+        if !users.is_empty() {
+            bail!("`{id}` is in use ({}) — move those channels to another preset first", users.describe());
+        }
+        self.presets.lock().remove(id);
         self.persist_config();
         Ok(())
+    }
+
+    /// Which channels use preset `id`, per role.
+    pub fn preset_users(&self, id: &str) -> PresetUsers {
+        let mut u = PresetUsers { default: self.cfg.default_encode_preset == id, ..Default::default() };
+        for ch in self.backend.list_channels() {
+            if ch.encode_preset == id {
+                u.proxy.push(ch.id);
+            }
+            if ch.record_preset == id {
+                u.rec.push(ch.id);
+            }
+        }
+        for c in self.channels.lock().iter() {
+            if c.srt_preset.as_deref() == Some(id) {
+                u.srt.push(c.id);
+            }
+        }
+        u
     }
 
     pub fn health(&self) -> serde_json::Value {
@@ -441,6 +478,9 @@ impl Orchestrator {
             .get(preset_id)
             .cloned()
             .with_context(|| format!("encode preset `{preset_id}` not found"))?;
+        if roc_config::is_mezz_codec(&preset.video_codec) {
+            bail!("`{preset_id}` is a DNxHD/ProRes recording preset — the proxy encode must be H.264/HEVC");
+        }
         self.backend
             .apply_encode_preset(id, preset_id, &preset)?;
         self.persist_config();
@@ -679,7 +719,13 @@ impl Orchestrator {
     pub fn set_srt_preset(&self, id: u32, preset_id: Option<String>) -> Result<ChannelSnapshot> {
         let preset_id = preset_id.filter(|s| !s.trim().is_empty());
         let preset = match &preset_id {
-            Some(p) => Some(self.presets.lock().get(p).cloned().with_context(|| format!("preset `{p}` not found"))?),
+            Some(p) => {
+                let pr = self.presets.lock().get(p).cloned().with_context(|| format!("preset `{p}` not found"))?;
+                if roc_config::is_mezz_codec(&pr.video_codec) {
+                    bail!("`{p}` is a DNxHD/ProRes recording preset — SRT must use H.264/HEVC");
+                }
+                Some(pr)
+            }
             None => None,
         };
         self.backend.apply_srt_preset(id, preset_id.as_deref(), preset.as_ref())?;
@@ -702,5 +748,47 @@ impl Orchestrator {
 
     pub fn playout_config(&self, client_id: &str) -> Option<&roc_config::PlayoutClientConfig> {
         self.cfg.playout.iter().find(|c| c.id == client_id)
+    }
+}
+
+/// Channels using an encode preset, per role (see [`Orchestrator::preset_users`]).
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct PresetUsers {
+    pub proxy: Vec<u32>,
+    pub srt: Vec<u32>,
+    pub rec: Vec<u32>,
+    /// The fallback encode for channels without their own.
+    pub default: bool,
+}
+
+impl PresetUsers {
+    pub fn is_empty(&self) -> bool {
+        self.proxy.is_empty() && self.srt.is_empty() && self.rec.is_empty() && !self.default
+    }
+
+    fn list(role: &str, ids: &[u32]) -> Option<String> {
+        (!ids.is_empty()).then(|| {
+            let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+            format!("{role} on RX {}", ids.join(", "))
+        })
+    }
+
+    pub fn describe_live(&self) -> String {
+        let mut parts: Vec<String> =
+            [Self::list("proxy", &self.proxy), Self::list("SRT", &self.srt)].into_iter().flatten().collect();
+        if self.default {
+            parts.push("the default encode".into());
+        }
+        parts.join("; ")
+    }
+
+    pub fn describe(&self) -> String {
+        let live = self.describe_live();
+        let rec = Self::list("recording", &self.rec);
+        match (live.is_empty(), rec) {
+            (true, Some(r)) => r,
+            (false, Some(r)) => format!("{live}; {r}"),
+            (_, None) => live,
+        }
     }
 }
