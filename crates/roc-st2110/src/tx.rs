@@ -689,6 +689,14 @@ pub(crate) mod dpdk {
     pub struct Pool(pub *mut c_void);
     unsafe impl Send for Pool {}
 
+    /// CLOCK_MONOTONIC in ns, to line slow passes up with `perf -k CLOCK_MONOTONIC`.
+    fn mono_ns() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: plain clock read into a local.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
     /// The thread body. `clock_port`: the port whose clock (PTP, TAI ns) is
     /// "now" and timestamps the packets; `hw` = the NIC paces (tx_pp).
     pub fn run(pool: Pool, clock_port: u16, hw: bool, cmds: Receiver<Cmd>) {
@@ -742,6 +750,7 @@ pub(crate) mod dpdk {
 
             // Where a slow pass spends its time: (µs, what) of the slowest part.
             let pass_start = Instant::now();
+            let pass_mono = mono_ns();
             let t = now();
             let mut slowest: (u128, &'static str, Option<StreamKey>) = (pass_start.elapsed().as_micros(), "clock read", None);
             for s in streams.iter_mut() {
@@ -817,6 +826,7 @@ pub(crate) mod dpdk {
             if pass_us > 400 {
                 tracing::warn!(
                     pass_us,
+                    mono_start_ns = pass_mono,
                     slowest_us = slowest.0,
                     slowest = slowest.1,
                     stream = ?slowest.2,
