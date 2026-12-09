@@ -46,8 +46,12 @@ const TAI_UTC_S: i128 = 37;
 const MAX_VIDEO_INFLIGHT: usize = 8;
 /// Messages queued for the recorder thread (audio is 200 chunks/s).
 const QUEUE: usize = 2048;
-/// Converted frames waiting for ffmpeg.
+/// Frames waiting for the video writer.
 const VIDEO_PIPE_FRAMES: usize = 4;
+/// Frames the recorder thread holds while the writer is busy. It never
+/// blocks on video (audio would stop flowing); beyond this a frame becomes
+/// a repeat of the previous one (the timeline stays exact).
+const VIDEO_BACKLOG: usize = 8;
 /// Audio chunks kept from before the first frame (the first frame's audio
 /// arrives before the frame is assembled).
 const PREROLL_CHUNKS: usize = 400;
@@ -413,6 +417,8 @@ struct Running {
     rate: Rate,
     child: Child,
     vtx: Option<SyncSender<VMsg>>,
+    /// Video the writer has not taken yet.
+    backlog: VecDeque<VMsg>,
     atx: Option<SyncSender<Vec<u8>>>,
     writers: Vec<std::thread::JoinHandle<()>>,
     /// Next frame / sample to write (absolute numbers).
@@ -444,7 +450,9 @@ impl Recorder {
         let device = self.spec.device;
         tracing::info!(device, path = %self.spec.path, enc = %self.spec.encoding.label, "mezz recording armed");
         loop {
-            match self.rx.recv_timeout(Duration::from_millis(100)) {
+            let busy = self.run.as_ref().is_some_and(|r| !r.backlog.is_empty());
+            let wait = if busy { Duration::from_millis(2) } else { Duration::from_millis(100) };
+            match self.rx.recv_timeout(wait) {
                 Ok(Msg::Video { fmt, ts, tai, frame }) => {
                     self.ctl.inflight.fetch_sub(1, Ordering::Relaxed);
                     self.video(fmt, ts, tai, frame)?;
@@ -453,6 +461,9 @@ impl Recorder {
                 Ok(Msg::Stop(at)) => self.request_stop(at),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => self.request_stop(None),
+            }
+            if let Some(r) = self.run.as_mut() {
+                flush_video(r, false)?;
             }
             if self.finished()? {
                 return self.close();
@@ -495,7 +506,7 @@ impl Recorder {
         // Pad the missing tail.
         if r.n_next < n_end && r.have_frame {
             let k = (n_end - r.n_next) as u64;
-            send_video(r, VMsg::Repeat(k))?;
+            queue_video(r, VMsg::Repeat(k))?;
             self.ctl.stats.lock().repeated += k;
             r.n_next = n_end;
         }
@@ -559,7 +570,7 @@ impl Recorder {
         if n > r.n_next && r.have_frame {
             let gap = n - r.n_next;
             if gap <= MAX_FILL_S * r.rate.per_second() {
-                send_video(r, VMsg::Repeat(gap as u64))?;
+                queue_video(r, VMsg::Repeat(gap as u64))?;
                 self.ctl.stats.lock().repeated += gap as u64;
             } else {
                 // The input was gone for long: continue the file after the gap
@@ -569,10 +580,17 @@ impl Recorder {
             }
         }
         r.n_next = n;
-        send_video(r, VMsg::Frame(frame))?;
-        r.have_frame = true;
+        if r.backlog.len() >= VIDEO_BACKLOG && r.have_frame {
+            // Writer far behind: this slot repeats the previous frame.
+            drop(frame);
+            queue_video(r, VMsg::Repeat(1))?;
+            self.ctl.stats.lock().overload += 1;
+        } else {
+            queue_video(r, VMsg::Frame(frame))?;
+            r.have_frame = true;
+            self.ctl.stats.lock().frames += 1;
+        }
         r.n_next += 1;
-        self.ctl.stats.lock().frames += 1;
         // Audio that stopped arriving: silence up to a little behind the picture.
         let s_video = r.rate.sample_of(r.n_next);
         let lag = AUDIO_STALL_NS * AUDIO_RATE / NS;
@@ -670,6 +688,7 @@ impl Recorder {
             rate,
             child,
             vtx: Some(vtx),
+            backlog: VecDeque::new(),
             atx: Some(atx),
             writers,
             n_next: n0,
@@ -696,6 +715,7 @@ impl Recorder {
             bail!("no picture on input {} — nothing recorded", self.spec.device);
         };
         self.ctl.stats.lock().state = "closing";
+        flush_video(&mut r, true)?;
         r.vtx = None;
         r.atx = None;
         for w in r.writers.drain(..) {
@@ -736,9 +756,35 @@ impl Recorder {
     }
 }
 
-fn send_video(r: &mut Running, m: VMsg) -> Result<()> {
+/// Queue video for the writer (never blocks).
+fn queue_video(r: &mut Running, m: VMsg) -> Result<()> {
+    // Consecutive repeats merge.
+    if let (VMsg::Repeat(k), Some(VMsg::Repeat(prev))) = (&m, r.backlog.back_mut()) {
+        *prev += *k;
+        return Ok(());
+    }
+    r.backlog.push_back(m);
+    flush_video(r, false)
+}
+
+/// Hand backlog to the writer; `block` = wait until all is taken (closing).
+fn flush_video(r: &mut Running, block: bool) -> Result<()> {
     let tx = r.vtx.as_ref().ok_or_else(|| anyhow!("video pipe closed"))?;
-    tx.send(m).map_err(|_| anyhow!("ffmpeg stopped taking video"))
+    while let Some(m) = r.backlog.pop_front() {
+        if block {
+            tx.send(m).map_err(|_| anyhow!("ffmpeg stopped taking video"))?;
+            continue;
+        }
+        match tx.try_send(m) {
+            Ok(()) => {}
+            Err(TrySendError::Full(m)) => {
+                r.backlog.push_front(m);
+                break;
+            }
+            Err(TrySendError::Disconnected(_)) => bail!("ffmpeg stopped taking video"),
+        }
+    }
+    Ok(())
 }
 
 fn send_audio(r: &mut Running, bytes: Vec<u8>) -> Result<()> {
@@ -804,6 +850,9 @@ fn ffmpeg_args(fmt: &VideoFormat, enc: &Encoding, tc: &str, path: &str) -> Vec<S
     let pix = if enc.ten_bit { "yuv422p10le" } else { "yuv422p" };
     let mut a: Vec<String> = [
         "-nostdin", "-hide_banner", "-nostats", "-loglevel", "warning",
+        // Raw inputs with explicit parameters: no probing. (Probing one
+        // input blocks reading the other while it opens.)
+        "-probesize", "32", "-analyzeduration", "0",
         "-thread_queue_size", "64", "-f", "rawvideo", "-pix_fmt", pix,
     ]
     .iter()
@@ -818,7 +867,7 @@ fn ffmpeg_args(fmt: &VideoFormat, enc: &Encoding, tc: &str, path: &str) -> Vec<S
         "pipe:0".into(),
     ]);
     a.extend(
-        ["-thread_queue_size", "4096", "-f", "s32le", "-ar", "48000", "-ch_layout", "hexadecagonal", "-i", "pipe:3"]
+        ["-probesize", "32", "-analyzeduration", "0", "-thread_queue_size", "4096", "-f", "s32le", "-ar", "48000", "-ch_layout", "hexadecagonal", "-i", "pipe:3"]
             .iter()
             .map(|s| s.to_string()),
     );
@@ -874,6 +923,8 @@ fn spawn_ffmpeg(args: &[String]) -> Result<(Child, ChildStdin, std::fs::File)> {
             if ok < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // Nothing else of the engine's (DPDK memfds, sockets) goes along.
+            libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32);
             Ok(())
         });
     }
