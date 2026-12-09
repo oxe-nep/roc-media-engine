@@ -1109,22 +1109,30 @@ impl PipelineBackend for GstBackend {
     }
 
     fn start_hq_recording(&self, channel_id: u32, path: &str) -> Result<()> {
+        self.start_hq_recording_at(channel_id, path, None)
+    }
+
+    fn start_hq_recording_at(&self, channel_id: u32, path: &str, start_at_tai_ns: Option<u128>) -> Result<()> {
         let _gst = self.gst_op.lock();
         let mut map = self.channels.lock();
         let pipe = map
             .get_mut(&channel_id)
             .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
-        pipe.start_hq_recording(path)
+        pipe.start_hq_recording_at(path, start_at_tai_ns)
     }
 
     fn stop_hq_recording(&self, channel_id: u32) -> Result<()> {
+        self.stop_hq_recording_at(channel_id, None)
+    }
+
+    fn stop_hq_recording_at(&self, channel_id: u32, at_tai_ns: Option<u128>) -> Result<()> {
         let pending = {
             let _gst = self.gst_op.lock();
             let mut map = self.channels.lock();
             let pipe = map
                 .get_mut(&channel_id)
                 .ok_or_else(|| anyhow!("channel {channel_id} not registered"))?;
-            pipe.begin_stop_hq_recording()?
+            pipe.begin_stop_hq_recording_at(at_tai_ns)?
         };
         // ProRes / qtmux drain can take seconds — never hold gst_op across wait.
         if let Some(pending) = pending {

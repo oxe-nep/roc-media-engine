@@ -61,6 +61,20 @@ pub trait PipelineBackend: Send + Sync {
     fn start_hq_recording(&self, channel_id: u32, path: &str) -> Result<()>;
     fn stop_hq_recording(&self, channel_id: u32) -> Result<()>;
 
+    /// HQ REC starting on the frame at/after PTP time `start_at_tai_ns`
+    /// (ganged ISO: every channel gets the same value). Only ST 2110 mezz
+    /// recordings are frame-exact; others start now.
+    fn start_hq_recording_at(&self, channel_id: u32, path: &str, start_at_tai_ns: Option<u128>) -> Result<()> {
+        let _ = start_at_tai_ns;
+        self.start_hq_recording(channel_id, path)
+    }
+
+    /// HQ REC stop on the frame boundary at/after `at_tai_ns` (ganged stop).
+    fn stop_hq_recording_at(&self, channel_id: u32, at_tai_ns: Option<u128>) -> Result<()> {
+        let _ = at_tai_ns;
+        self.stop_hq_recording(channel_id)
+    }
+
     fn start_srt(&self, channel_id: u32, url: &str) -> Result<()>;
     fn stop_srt(&self, channel_id: u32) -> Result<()>;
 

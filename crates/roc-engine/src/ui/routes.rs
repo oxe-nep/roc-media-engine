@@ -40,6 +40,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/streams/{id}/encode-preset", put(set_stream_preset))
         .route("/api/streams/{id}/record-preset", put(set_stream_record_preset))
         .route("/api/recordings", get(list_recordings))
+        .route("/api/recordings/gang/start", post(gang_start))
+        .route("/api/recordings/gang/stop", post(gang_stop))
         // `/start` + `/stop` stay as HQ aliases for older UI builds.
         .route("/api/recordings/{id}/start", post(start_recording))
         .route("/api/recordings/{id}/stop", post(stop_recording))
@@ -260,6 +262,100 @@ fn start_role_recording(
         st.ui.as_ref(),
         id,
     )))
+}
+
+/// Path for a new recording of channel `id` (category + name from its REC meta).
+fn recording_path(st: &AppState, id: u32, role: RecordingRole, stamp: &str) -> Result<String, UiError> {
+    let meta = st.ui.rec_meta(id);
+    let name = if meta.name.is_empty() { format!("ch{id}") } else { meta.name.clone() };
+    let cat = library::sanitize_segment(&meta.category)
+        .map_err(|_| UiError::bad(format!("invalid recording category {:?}", meta.category)))?;
+    let dir = st.ui.recordings_dir().join(&cat);
+    std::fs::create_dir_all(&dir).map_err(UiError::from)?;
+    let safe = library::safe_file_label(&name);
+    Ok(dir.join(st.orch.recording_file_name(id, role, &safe, stamp)).to_string_lossy().into_owned())
+}
+
+#[derive(Deserialize)]
+struct GangBody {
+    ids: Vec<u32>,
+    /// Also start / stop the proxy recordings (not frame-exact).
+    #[serde(default)]
+    proxy: bool,
+}
+
+/// Ganged start lead: every channel is armed before its first frame arrives.
+const GANG_LEAD_NS: u128 = 600_000_000;
+const GANG_STOP_LEAD_NS: u128 = 200_000_000;
+
+/// `POST /api/recordings/gang/start` — ISO recordings of several channels
+/// starting on the same frame (same timecode, same length when stopped
+/// together). ST 2110 mezz HQ is frame-exact; proxies start best-effort.
+async fn gang_start(State(st): State<AppState>, Json(body): Json<GangBody>) -> Result<Json<Value>, UiError> {
+    if body.ids.is_empty() {
+        return Err(UiError::bad("no channels"));
+    }
+    let st2 = st.clone();
+    run_blocking(move || {
+        let tai = roc_st2110::clock::tai_now_ns().ok_or_else(|| UiError::bad("no system clock"))?;
+        let start_at = tai + GANG_LEAD_NS;
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
+        let mut results = Vec::new();
+        for &id in &body.ids {
+            let r = recording_path(&st2, id, RecordingRole::Hq, &stamp).and_then(|path| {
+                st2.orch.start_hq_recording_at(id, path, Some(start_at)).map_err(UiError::from)
+            });
+            match r {
+                Ok(_) => {
+                    st2.ui.mark_recording_started_role(id, RecordingRole::Hq);
+                    results.push(json!({"id": id, "ok": true}));
+                }
+                Err(e) => results.push(json!({"id": id, "ok": false, "error": e.message})),
+            }
+            if body.proxy {
+                if let Err(e) = start_role_recording(&st2, id, RecordingRole::Proxy) {
+                    tracing::warn!(channel = id, error = %e.message, "gang: proxy start failed");
+                }
+            }
+        }
+        tracing::info!(channels = ?body.ids, start_at_tai_ns = %start_at, "ganged recording armed");
+        Ok(Json(json!({"start_at_tai_ns": start_at.to_string(), "results": results})))
+    })
+    .await
+}
+
+/// `POST /api/recordings/gang/stop` — end several recordings on the same frame.
+async fn gang_stop(State(st): State<AppState>, Json(body): Json<GangBody>) -> Result<Json<Value>, UiError> {
+    let st2 = st.clone();
+    run_blocking(move || {
+        let tai = roc_st2110::clock::tai_now_ns().ok_or_else(|| UiError::bad("no system clock"))?;
+        let at = tai + GANG_STOP_LEAD_NS;
+        // Each stop waits for its file to close: all in parallel.
+        let results: Vec<Value> = std::thread::scope(|sc| {
+            let handles: Vec<_> = body
+                .ids
+                .iter()
+                .map(|&id| {
+                    let st3 = &st2;
+                    let proxy = body.proxy;
+                    sc.spawn(move || {
+                        let r = st3.orch.stop_hq_recording_at(id, Some(at));
+                        st3.ui.mark_recording_stopped_role(id, RecordingRole::Hq);
+                        if proxy {
+                            let _ = stop_role_recording(st3, id, RecordingRole::Proxy);
+                        }
+                        match r {
+                            Ok(_) => json!({"id": id, "ok": true}),
+                            Err(e) => json!({"id": id, "ok": false, "error": e.to_string()}),
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| json!({"ok": false}))).collect()
+        });
+        Ok(Json(json!({"stop_at_tai_ns": at.to_string(), "results": results})))
+    })
+    .await
 }
 
 fn stop_role_recording(

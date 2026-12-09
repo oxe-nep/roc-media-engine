@@ -327,6 +327,24 @@ impl Orchestrator {
         self.start_role_recording(id, RecordingRole::Hq, path, label, category)
     }
 
+    /// HQ REC on the frame at/after PTP time `start_at_tai_ns` (ganged ISO).
+    pub fn start_hq_recording_at(&self, id: u32, path: String, start_at_tai_ns: Option<u128>) -> Result<ChannelSnapshot> {
+        let pb = PathBuf::from(&path);
+        check_recording_path(&pb)?;
+        if let Some(parent) = pb.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create recording parent {}", parent.display()))?;
+        }
+        self.backend.start_hq_recording_at(id, &path, start_at_tai_ns)?;
+        self.backend.channel_snapshot(id)
+    }
+
+    /// HQ REC stop on the frame boundary at/after `at_tai_ns` (ganged stop).
+    pub fn stop_hq_recording_at(&self, id: u32, at_tai_ns: Option<u128>) -> Result<ChannelSnapshot> {
+        self.backend.stop_hq_recording_at(id, at_tai_ns)?;
+        self.backend.channel_snapshot(id)
+    }
+
     fn start_role_recording(
         &self,
         id: u32,
