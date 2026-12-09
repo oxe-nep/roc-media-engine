@@ -94,14 +94,22 @@ impl FrameQueue {
     const DEPTH: usize = 3;
 
     pub fn push(&self, f: FrameRef) {
-        let mut q = self.inner.lock();
-        q.pushed += 1;
-        q.latest = Some(f.clone());
-        if q.frames.len() >= Self::DEPTH {
-            q.frames.pop_front();
-            q.dropped += 1;
+        // Frames this replaces are dropped after the lock is released: freeing
+        // one can take ~1 ms (TLB shootdown), and the transmit thread takes
+        // this lock for every frame.
+        let (_old_latest, _old_front);
+        {
+            let mut q = self.inner.lock();
+            q.pushed += 1;
+            _old_latest = q.latest.replace(f.clone());
+            _old_front = if q.frames.len() >= Self::DEPTH {
+                q.dropped += 1;
+                q.frames.pop_front()
+            } else {
+                None
+            };
+            q.frames.push_back(f);
         }
-        q.frames.push_back(f);
     }
 
     /// The newest frame produced (for snapshots).
