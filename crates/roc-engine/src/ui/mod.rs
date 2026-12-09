@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use axum::extract::Request;
 use axum::middleware::{from_fn, Next};
-use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use chrono::Utc;

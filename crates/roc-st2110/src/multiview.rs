@@ -83,7 +83,7 @@ impl Picture {
     pub(crate) fn dim(&mut self, x: usize, y: usize, w: usize, h: usize, amount: f32) {
         let stride = self.stride();
         let k = ((1.0 - amount.clamp(0.0, 1.0)) * 256.0) as i32;
-        let f = |v: u16, base: i32| (base + ((v as i32 - base) * k >> 8)) as u16;
+        let f = |v: u16, base: i32| (base + (((v as i32 - base) * k) >> 8)) as u16;
         for row in y..(y + h).min(self.h) {
             for col in x..(x + w).min(self.w_pg) {
                 let o = row * stride + col * 5;
