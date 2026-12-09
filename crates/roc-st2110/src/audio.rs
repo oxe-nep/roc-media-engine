@@ -6,7 +6,8 @@
 //! is simply skipped when the other leg delivers it again, and a sample no leg
 //! delivered stays silent. Output is fixed-size chunks of 8 channels S32LE
 //! 48 kHz (the first 8 source channels, padded with silence if fewer), the
-//! layout the channel capture graph expects.
+//! layout the channel capture graph expects; `push_full` also hands over the
+//! first 16 channels (for the audio monitor).
 
 use serde::Serialize;
 
@@ -15,6 +16,8 @@ use crate::rtp::parse_rtp;
 
 /// Channels delivered to the capture graph.
 pub const OUT_CHANNELS: usize = 8;
+/// Channels kept in the ring and offered to the audio monitor.
+pub const MON_CHANNELS: usize = 16;
 /// Frames per output chunk (5 ms at 48 kHz).
 pub const CHUNK: u32 = 240;
 /// How far behind the newest sample a chunk is held for the other leg (3 ms).
@@ -115,6 +118,9 @@ pub struct AudioAssembler {
     /// One past the newest frame written.
     head: u32,
     leg_seq: [Option<u16>; LEGS],
+    /// The last chunk, all kept channels (`CHUNK` × `MON_CHANNELS`, samples
+    /// in the top 24 bits).
+    full: Vec<i32>,
     pub stats: AudioStats,
 }
 
@@ -122,11 +128,12 @@ impl AudioAssembler {
     pub fn new(fmt: AudioFormat) -> Self {
         AudioAssembler {
             fmt,
-            ring: vec![0; (RING as usize) * OUT_CHANNELS],
+            ring: vec![0; (RING as usize) * MON_CHANNELS],
             written: vec![false; RING as usize],
             read_ts: None,
             head: 0,
             leg_seq: [None; LEGS],
+            full: vec![0; CHUNK as usize * MON_CHANNELS],
             stats: AudioStats::default(),
         }
     }
@@ -146,6 +153,17 @@ impl AudioAssembler {
     /// timestamp of the first frame, interleaved S32LE bytes: `CHUNK` frames ×
     /// `OUT_CHANNELS`).
     pub fn push(&mut self, leg: usize, pkt: &[u8], emit: &mut impl FnMut(u32, Vec<u8>)) {
+        self.push_full(leg, pkt, &mut |ts, c, _| emit(ts, c));
+    }
+
+    /// Source channels kept (at most `MON_CHANNELS`).
+    pub fn kept_channels(&self) -> usize {
+        (self.fmt.channels as usize).min(MON_CHANNELS)
+    }
+
+    /// As `push`; `emit` also gets the chunk's first `MON_CHANNELS` channels
+    /// (interleaved i32, samples in the top 24 bits).
+    pub fn push_full(&mut self, leg: usize, pkt: &[u8], emit: &mut impl FnMut(u32, Vec<u8>, &[i32])) {
         let leg = leg.min(LEGS - 1);
         let Some(rtp) = parse_rtp(pkt) else {
             self.stats.packets_bad += 1;
@@ -214,7 +232,7 @@ impl AudioAssembler {
         self.stats.legs[leg].used += 1;
 
         let ch_in = self.fmt.channels as usize;
-        let ch = ch_in.min(OUT_CHANNELS);
+        let ch = ch_in.min(MON_CHANNELS);
         let bps = self.fmt.bytes as usize;
         let p = rtp.payload;
         for i in 0..n as usize {
@@ -224,7 +242,7 @@ impl AudioAssembler {
             }
             self.written[idx] = true;
             let src = &p[i * frame_bytes..];
-            let dst = &mut self.ring[idx * OUT_CHANNELS..idx * OUT_CHANNELS + ch];
+            let dst = &mut self.ring[idx * MON_CHANNELS..idx * MON_CHANNELS + ch];
             for (c, d) in dst.iter_mut().enumerate() {
                 let s = &src[c * bps..c * bps + bps];
                 *d = if bps == 3 {
@@ -244,23 +262,25 @@ impl AudioAssembler {
                 break;
             }
             let chunk = self.take_chunk(r);
-            emit(r, chunk);
+            emit(r, chunk, &self.full);
             self.read_ts = Some(r.wrapping_add(CHUNK));
         }
     }
 
     fn take_chunk(&mut self, from: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity(CHUNK as usize * OUT_CHANNELS * 4);
-        for f in 0..CHUNK {
-            let idx = (from.wrapping_add(f) & MASK) as usize;
+        for f in 0..CHUNK as usize {
+            let idx = (from.wrapping_add(f as u32) & MASK) as usize;
             if !self.written[idx] {
                 self.stats.frames_lost += 1;
             }
             self.written[idx] = false;
-            for s in &mut self.ring[idx * OUT_CHANNELS..(idx + 1) * OUT_CHANNELS] {
+            let src = &mut self.ring[idx * MON_CHANNELS..(idx + 1) * MON_CHANNELS];
+            for s in &src[..OUT_CHANNELS] {
                 out.extend_from_slice(&s.to_le_bytes());
-                *s = 0;
             }
+            self.full[f * MON_CHANNELS..(f + 1) * MON_CHANNELS].copy_from_slice(src);
+            src.iter_mut().for_each(|s| *s = 0);
         }
         self.stats.chunks += 1;
         out
@@ -309,6 +329,20 @@ mod tests {
     fn sample(chunk: &[u8], f: usize, c: usize) -> i32 {
         let o = (f * OUT_CHANNELS + c) * 4;
         i32::from_le_bytes(chunk[o..o + 4].try_into().unwrap()) >> 8
+    }
+
+    #[test]
+    fn full_chunk_keeps_16_channels() {
+        let mut a = AudioAssembler::new(fmt(16));
+        let mut full = Vec::new();
+        for k in 0..120u32 {
+            a.push_full(0, &pkt(k as u16, 1000 + k * 6, 6, 16, 1), &mut |_, _, f| full.push(f.to_vec()));
+        }
+        assert_eq!(a.kept_channels(), 16);
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].len(), CHUNK as usize * MON_CHANNELS);
+        assert_eq!(full[0][3 * MON_CHANNELS + 15] >> 8, 1003 * 256 + 15);
+        assert_eq!(full[1][0] >> 8, 1240 * 256);
     }
 
     #[test]

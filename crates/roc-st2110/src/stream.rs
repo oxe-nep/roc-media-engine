@@ -376,11 +376,13 @@ impl Depacketizer for AudioDepay {
         let latency = &mut self.latency;
         let rate = self.asm.format().rate;
         let device = self.device;
-        self.asm.push(leg, rtp, &mut |ts, c| {
+        let kept = self.asm.kept_channels();
+        self.asm.push_full(leg, rtp, &mut |ts, c, full| {
             if let Some(age) = media_age_ns(ts, rate) {
                 latency.add(age);
             }
             crate::tap::offer_audio(device, &c);
+            crate::monitor::offer(device, kept, full);
             sink.chunk(ts, c)
         });
     }

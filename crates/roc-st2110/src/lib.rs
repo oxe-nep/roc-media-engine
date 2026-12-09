@@ -11,6 +11,7 @@ pub mod assembler;
 pub mod audio;
 pub mod clock;
 pub mod format;
+pub mod monitor;
 pub mod multiview;
 pub mod pool;
 pub mod rtp;

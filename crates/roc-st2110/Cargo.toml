@@ -29,6 +29,8 @@ libc = { version = "0.2", optional = true }
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
 chrono.workspace = true
+# EBU R128 / BS.1770 loudness and true peak for the audio monitor.
+ebur128 = "0.1.11"
 ab_glyph = "0.2"
 
 [build-dependencies]
