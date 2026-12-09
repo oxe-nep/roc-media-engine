@@ -37,6 +37,17 @@ pub struct LegStats {
     /// Sequence numbers this leg skipped (lost on this leg alone).
     pub lost: u64,
     pub ssrc: Option<u32>,
+    /// Audio: packets that arrived after their samples were played out.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub late: u64,
+    /// Audio: how far the latest late packet trailed the newest sample
+    /// (worst of the last ~10 s), µs.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub late_max_us: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

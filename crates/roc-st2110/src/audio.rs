@@ -218,6 +218,10 @@ impl AudioAssembler {
             } else {
                 // Its chunk already went out.
                 self.stats.packets_late += 1;
+                let ls = &mut self.stats.legs[leg];
+                ls.late += 1;
+                let behind_us = self.head.wrapping_sub(ts) as u64 * 1_000_000 / self.fmt.rate as u64;
+                ls.late_max_us = ls.late_max_us.max(behind_us);
                 return;
             }
         }

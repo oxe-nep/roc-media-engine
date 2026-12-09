@@ -338,6 +338,7 @@ pub struct AudioDepay {
     latency: Latency,
     problems: Problems,
     started: Instant,
+    publishes: u64,
 }
 
 impl AudioDepay {
@@ -351,12 +352,15 @@ impl AudioDepay {
             latency: Latency::default(),
             problems: Problems::new(),
             started: Instant::now(),
+            publishes: 0,
         }
     }
 
     fn stats_json(&mut self, rate: f64) -> Value {
         let st = &self.asm.stats;
-        self.problems.update(st.frames_lost + st.packets_late + st.resets);
+        // Late packets alone are not a problem: the other leg had those
+        // samples (if it had not, they count as frames_lost).
+        self.problems.update(st.frames_lost + st.resets);
         let mut v = serde_json::to_value(st).unwrap_or(Value::Null);
         if let Some(o) = v.as_object_mut() {
             o.insert("latency_ms".into(), self.latency.take());
@@ -394,6 +398,11 @@ impl Depacketizer for AudioDepay {
     fn publish(&mut self) {
         let (rate, _) = self.rate.tick(self.asm.stats.chunks);
         let stats = self.stats_json(rate);
+        // Worst lateness is a ~10 s window (publish runs once a second).
+        self.publishes += 1;
+        if self.publishes % 10 == 0 {
+            self.asm.stats.legs.iter_mut().for_each(|l| l.late_max_us = 0);
+        }
         let mut s = self.status.lock();
         s.units_per_sec = rate;
         s.stats = stats;
