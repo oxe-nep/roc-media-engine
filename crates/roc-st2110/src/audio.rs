@@ -20,8 +20,11 @@ pub const OUT_CHANNELS: usize = 8;
 pub const MON_CHANNELS: usize = 16;
 /// Frames per output chunk (5 ms at 48 kHz).
 pub const CHUNK: u32 = 240;
-/// How far behind the newest sample a chunk is held for the other leg (3 ms).
-pub const DELAY: u32 = 144;
+/// How far behind the newest sample a chunk is held for the other leg
+/// (10 ms). The legs' paths can differ by several ms (3 ms was too short:
+/// the later leg's packets arrived after their chunk was played out); the
+/// channel graph allows 100 ms.
+pub const DELAY: u32 = 480;
 /// Ring size in frames (power of two; ~1.4 s at 48 kHz).
 const RING: u32 = 1 << 16;
 const MASK: u32 = RING - 1;
@@ -339,7 +342,7 @@ mod tests {
     fn full_chunk_keeps_16_channels() {
         let mut a = AudioAssembler::new(fmt(16));
         let mut full = Vec::new();
-        for k in 0..120u32 {
+        for k in 0..160u32 {
             a.push_full(0, &pkt(k as u16, 1000 + k * 6, 6, 16, 1), &mut |_, _, f| full.push(f.to_vec()));
         }
         assert_eq!(a.kept_channels(), 16);
@@ -354,12 +357,12 @@ mod tests {
         let mut a = AudioAssembler::new(fmt(16));
         let mut out = Vec::new();
         let mut seq = 0u16;
-        // 125 µs packets: 6 frames each. Feed 120 packets = 720 frames.
-        for k in 0..120u32 {
+        // 125 µs packets: 6 frames each. Feed 160 packets = 960 frames.
+        for k in 0..160u32 {
             a.push(0, &pkt(seq, 1000 + k * 6, 6, 16, 1), &mut |_, c| out.push(c));
             seq = seq.wrapping_add(1);
         }
-        // head = 1720; chunks while head - read >= 384: 1000, 1240 → 2 chunks
+        // head = 1960; chunks while head - read >= 720: 1000, 1240 → 2 chunks
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].len(), CHUNK as usize * OUT_CHANNELS * 4);
         assert_eq!(sample(&out[0], 0, 0), 1000 * 256);
@@ -373,7 +376,7 @@ mod tests {
     fn two_legs_fill_each_others_gaps() {
         let mut a = AudioAssembler::new(fmt(2));
         let mut out = Vec::new();
-        for k in 0..120u32 {
+        for k in 0..160u32 {
             let p = pkt(k as u16, k * 6, 6, 2, 9);
             // Red and blue each lose every 10th packet, never the same one.
             if k % 10 != 3 {
@@ -385,7 +388,7 @@ mod tests {
         }
         assert_eq!(a.stats.frames_lost, 0);
         assert!(a.stats.packets_dup > 90);
-        assert_eq!(a.stats.legs[0].lost, 12);
+        assert_eq!(a.stats.legs[0].lost, 16);
         assert!(out.len() >= 2);
         for (i, ch) in out.iter().enumerate() {
             for f in 0..CHUNK as usize {
@@ -400,7 +403,7 @@ mod tests {
     fn loss_on_both_legs_is_silence() {
         let mut a = AudioAssembler::new(fmt(2));
         let mut out = Vec::new();
-        for k in 0..80u32 {
+        for k in 0..160u32 {
             if k == 4 {
                 continue;
             }
@@ -415,14 +418,16 @@ mod tests {
     fn late_packet_after_emit_is_dropped_and_jump_resyncs() {
         let mut a = AudioAssembler::new(fmt(2));
         let mut out = 0;
-        for k in 0..80u32 {
+        for k in 0..120u32 {
             a.push(0, &pkt(k as u16, k * 6, 6, 2, 9), &mut |_, _| out += 1);
         }
         assert_eq!(out, 1);
         a.push(1, &pkt(0, 0, 6, 2, 9), &mut |_, _| out += 1);
         assert_eq!(a.stats.packets_late, 1);
+        assert_eq!(a.stats.legs[1].late, 1);
+        assert_eq!(a.stats.legs[1].late_max_us, 15_000, "720 frames behind the newest sample");
         // Source jumps far ahead (new timeline): resync instead of emitting a second of silence.
-        a.push(0, &pkt(80, 10_000_000, 6, 2, 9), &mut |_, _| out += 1);
+        a.push(0, &pkt(120, 10_000_000, 6, 2, 9), &mut |_, _| out += 1);
         assert_eq!(a.stats.resets, 1);
         assert_eq!(out, 1);
     }
@@ -432,7 +437,7 @@ mod tests {
         let mut a = AudioAssembler::new(fmt(2));
         let mut out = Vec::new();
         let base = u32::MAX - 300;
-        for k in 0..100u32 {
+        for k in 0..120u32 {
             a.push(0, &pkt(k as u16, base.wrapping_add(k * 6), 6, 2, 9), &mut |_, c| out.push(c));
         }
         assert_eq!(out.len(), 1);
