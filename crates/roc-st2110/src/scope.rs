@@ -2,8 +2,8 @@
 //! vectorscope of one input, on demand.
 //!
 //! The receive worker offers each assembled frame by reference (no copy);
-//! while someone watches the input, the scope thread takes one about every
-//! 80 ms, reads every second line (all pixels), and publishes the traces as
+//! while someone watches the input, the scope thread analyses every frame
+//! (about 270 lines of it, all pixels), and publishes the traces as
 //! small PNGs (the browser decodes them) plus a few levels for the readout.
 //! The graticule is drawn by the viewer.
 //!
@@ -30,9 +30,9 @@ use crate::tx::FrameRef;
 pub const WFM_W: usize = 768;
 pub const WFM_H: usize = 256;
 pub const VEC: usize = 256;
-/// Time between analysed frames (12.5/s; a little short of 80 ms so a
-/// 25/50 Hz source is not rounded down to every third frame).
-const INTERVAL: Duration = Duration::from_millis(75);
+/// Every frame (full frame rate); a frame that arrives while the previous
+/// one is still being analysed is skipped.
+const INTERVAL: Duration = Duration::ZERO;
 const IDLE_STOP: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -232,7 +232,7 @@ impl Accum {
         }
     }
 
-    /// Count every pixel of every second line (every line below 720).
+    /// Count every pixel of about 270 lines (every 4th line of 1080).
     fn analyse(&mut self, fmt: &VideoFormat, data: &[u8], modes: &[WfmMode]) -> Levels {
         self.luma.iter_mut().for_each(|c| *c = 0);
         self.parade.iter_mut().for_each(|c| *c = 0);
@@ -247,7 +247,7 @@ impl Accum {
         let pgs = w / 2;
         let stride = fmt.stride();
         let h = fmt.height as usize;
-        let step = if h >= 720 { 2 } else { 1 };
+        let step = (h / 270).max(1);
         let third = WFM_W / 3;
         // Column per pgroup (both pixels of a pgroup share the chroma column).
         let col_full: Vec<usize> = (0..pgs).map(|i| i * WFM_W / pgs).collect();

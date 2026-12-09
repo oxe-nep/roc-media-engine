@@ -1,5 +1,5 @@
 //! `GET /api/scope/ws?input=N&mode=luma|ycbcr|rgb`: waveform and
-//! vectorscope of ST 2110 input N, ~12.5/s.
+//! vectorscope of ST 2110 input N, at the source frame rate.
 //!
 //! Server → client per analysed frame:
 //! - text `{"t":"s","format":..,"levels":{..},"mode":..}`
