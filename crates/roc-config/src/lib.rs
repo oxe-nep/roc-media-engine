@@ -195,13 +195,13 @@ fn default_nmos_port() -> u16 {
     80
 }
 fn default_nmos_node_label() -> String {
-    "DeckLink IP 100G (1)".into()
+    "ROC Media Engine (1)".into()
 }
 fn default_nmos_hostname() -> String {
-    "DeckLink-IP-100G-1".into()
+    "ROC-Media-Engine-1".into()
 }
 fn default_nmos_device_prefix() -> String {
-    "DeckLink IP 100G".into()
+    "ROC Media Engine".into()
 }
 fn default_nmos_device_count() -> u32 {
     8
