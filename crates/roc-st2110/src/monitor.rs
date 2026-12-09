@@ -580,7 +580,9 @@ mod tests {
         let f = last.expect("frames");
         let m = f.momentary.expect("momentary");
         assert!((m - (-20.0)).abs() < 0.5, "momentary {m}");
-        let i = f.integrated.expect("integrated");
+        let i = f
+            .integrated
+            .unwrap_or_else(|| panic!("integrated: m {:?} s {:?} dur {} run {} drop {}", f.momentary, f.short_term, f.integrated_s, f.running, f.dropped));
         assert!((i - (-20.0)).abs() < 0.5, "integrated {i}");
         let sp = f.sample_peak[0].expect("peak");
         assert!((sp - (-20.0)).abs() < 0.2, "sample peak {sp}");
