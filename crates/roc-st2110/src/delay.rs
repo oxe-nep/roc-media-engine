@@ -167,15 +167,6 @@ impl VideoDelay {
     /// The frame in one of our own buffers.
     fn copy(&mut self, f: &FrameRef) -> Arc<Vec<u8>> {
         let src = (**f).as_ref();
-        // Buffers the sender has let go of are free again.
-        let mut i = 0;
-        while i < self.lent.len() {
-            if Arc::strong_count(&self.lent[i]) == 1 {
-                self.spare.push(self.lent.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
         let mut buf = loop {
             match self.spare.pop() {
                 Some(mut b) => {
@@ -203,8 +194,20 @@ impl VideoDelay {
                 Held::Passed(f) => self.out.push(f),
             }
         }
-        // A steady stream reuses what the sender let go of; spares beyond a
-        // few are memory a lowered delay no longer needs.
+        self.reclaim();
+    }
+
+    /// Buffers the sender has let go of become spares; spares beyond a few
+    /// (a lowered delay, or delay 0 passing frames through) are freed.
+    fn reclaim(&mut self) {
+        let mut i = 0;
+        while i < self.lent.len() {
+            if Arc::strong_count(&self.lent[i]) == 1 {
+                self.spare.push(self.lent.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         self.spare.truncate(8);
     }
 
