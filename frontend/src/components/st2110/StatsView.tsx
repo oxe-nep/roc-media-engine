@@ -21,15 +21,29 @@ function legKey(s: St2110Stream, i: number) {
   return `${s.device}-${s.kind}-${i}`;
 }
 
-/** Mb/s per leg from the oldest sample in the window to the newest. */
-function useLegRates(status: St2110StatusWithSenders | null): Map<string, number> {
+/** Byte counters the page turns into rates: legs, DPDK ports, host interfaces. */
+function counters(status: St2110StatusWithSenders): Map<string, number> {
+  const bytes = new Map<string, number>();
+  status.streams.forEach((s) => s.status.stats?.legs.forEach((l, i) => bytes.set(legKey(s, i), l.bytes)));
+  status.rx?.ports.forEach((p) => {
+    if (p.ibytes != null) bytes.set(`port-rx-${p.pci}`, p.ibytes);
+    if (p.obytes != null) bytes.set(`port-tx-${p.pci}`, p.obytes);
+  });
+  status.host_interfaces?.forEach((h) => {
+    bytes.set(`if-rx-${h.name}`, h.rx_bytes);
+    bytes.set(`if-tx-${h.name}`, h.tx_bytes);
+  });
+  return bytes;
+}
+
+/** Mb/s per counter from the oldest sample in the window to the newest. */
+function useRates(status: St2110StatusWithSenders | null): Map<string, number> {
   const hist = useRef<Sample[]>([]);
   const [rates, setRates] = useState<Map<string, number>>(new Map());
   useEffect(() => {
     if (!status) return;
     const now = performance.now();
-    const bytes = new Map<string, number>();
-    status.streams.forEach((s) => s.status.stats?.legs.forEach((l, i) => bytes.set(legKey(s, i), l.bytes)));
+    const bytes = counters(status);
     const h = hist.current;
     h.push({ at: now, bytes });
     while (h.length > 2 && now - h[1].at >= WINDOW_MS) h.shift();
@@ -48,6 +62,7 @@ function useLegRates(status: St2110StatusWithSenders | null): Map<string, number
 
 function mbps(v: number | undefined): string {
   if (v == null) return "…";
+  if (v >= 1000) return `${(v / 1000).toFixed(2)} Gb/s`;
   if (v >= 100) return `${v.toFixed(0)} Mb/s`;
   if (v >= 0.05) return `${v.toFixed(1)} Mb/s`;
   return "0";
@@ -57,7 +72,7 @@ type Sev = "ok" | "warn" | "bad" | "off";
 
 export default function StatsView() {
   const { status } = useSt2110();
-  const rates = useLegRates(status);
+  const rates = useRates(status);
   if (!status) return <div className="s2-empty">Loading…</div>;
 
   const inputs = new Map<number, { video?: St2110Stream; audio?: St2110Stream }>();
@@ -90,7 +105,8 @@ export default function StatsView() {
               <div className="s2-stat-label">NIC {LEGS[i] ?? i}</div>
               <div className={`s2-stat-value ${drops ? "warn" : "ok"}`}>{drops ? `${n(drops)} dropped` : "No drops"}</div>
               <div className="s2-muted s2-small">
-                {n(p.ipackets)} packets{drops ? ` · missed ${n(p.imissed)} · err ${n(p.ierrors)} · nobuf ${n(p.rx_nombuf)}` : ""}
+                {p.link_up === false ? <span className="s2-err">link down · </span> : null}
+                RX {mbps(rates.get(`port-rx-${p.pci}`))} · TX {mbps(rates.get(`port-tx-${p.pci}`))}
               </div>
             </div>
           );
@@ -147,6 +163,8 @@ export default function StatsView() {
           </tbody>
         </table>
       </div>
+
+      <Interfaces status={status} rates={rates} />
 
       <h3 className="s2-h2">Outputs</h3>
       <div className="s2-tablewrap">
@@ -211,6 +229,161 @@ export default function StatsView() {
         </table>
       </div>
     </div>
+  );
+}
+
+function speed(mb?: number | null): string {
+  if (!mb) return "";
+  return mb >= 1000 ? `${mb / 1000} G` : `${mb} M`;
+}
+
+/** DPDK ports (the ST 2110 legs) and the host's kernel interfaces. */
+function Interfaces({ status, rates }: { status: St2110StatusWithSenders; rates: Map<string, number> }) {
+  const ports = status.rx?.ports ?? [];
+  const txPorts = status.rx?.tx?.ports ?? [];
+  const host = status.host_interfaces ?? [];
+  const netdev = (pci: string) => host.find((h) => h.pci === pci)?.name;
+  return (
+    <>
+      <h3 className="s2-h2">Network interfaces</h3>
+      <div className="s2-tablewrap">
+        <table className="s2-table s2-if-table">
+          <thead>
+            <tr>
+              <th>ST 2110 port</th>
+              <th>Link</th>
+              <th className="num">RX</th>
+              <th className="num">TX</th>
+              <th className="num">RX packets</th>
+              <th className="num" title="Missed (queue full) · errors · no mbuf">
+                RX drops
+              </th>
+              <th className="num">TX packets</th>
+              <th className="num">TX errors</th>
+              <th title="mlx5 send scheduler (hardware pacing): error counters, jitter and wander">Pacing</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ports.map((p, i) => {
+              const drops = p.imissed + p.ierrors + p.rx_nombuf;
+              const sch = txPorts.find((t) => t.pci === p.pci)?.scheduler ?? {};
+              const schErr = Object.entries(sch)
+                .filter(([k]) => k.endsWith("errors") || k === "sync_lost")
+                .reduce((a, [, v]) => a + v, 0);
+              const dev = netdev(p.pci);
+              return (
+                <tr key={p.pci}>
+                  <td>
+                    <b>{LEGS[i] ?? `Port ${i}`}</b>{" "}
+                    <span className="s2-muted s2-small">
+                      {p.pci}
+                      {dev ? ` · ${dev}` : ""}
+                      {p.mac ? ` · ${p.mac}` : ""}
+                    </span>
+                  </td>
+                  <td>
+                    {p.link_up == null ? (
+                      "—"
+                    ) : (
+                      <>
+                        <Dot sev={p.link_up ? "ok" : "bad"} /> {p.link_up ? `Up ${speed(p.speed_mbps)}` : "Down"}
+                      </>
+                    )}
+                  </td>
+                  <td className="num">{mbps(rates.get(`port-rx-${p.pci}`))}</td>
+                  <td className="num">{mbps(rates.get(`port-tx-${p.pci}`))}</td>
+                  <td className="num">{n(p.ipackets)}</td>
+                  <td className="num" title={`missed ${n(p.imissed)} · errors ${n(p.ierrors)} · no mbuf ${n(p.rx_nombuf)}`}>
+                    {drops ? <span className="s2-warn-txt">{n(drops)}</span> : <span className="s2-muted">0</span>}
+                  </td>
+                  <td className="num">{n(p.opackets)}</td>
+                  <td className="num">
+                    {p.oerrors ? <span className="s2-warn-txt">{n(p.oerrors)}</span> : <span className="s2-muted">0</span>}
+                  </td>
+                  <td className="s2-small">
+                    {Object.keys(sch).length ? (
+                      <>
+                        {schErr ? <span className="s2-warn-txt">{n(schErr)} errors</span> : <span className="s2-muted">no errors</span>}
+                        {sch.jitter != null ? ` · jitter ${n(sch.jitter)} ns` : ""}
+                        {sch.wander != null ? ` · wander ${n(sch.wander)} ns` : ""}
+                      </>
+                    ) : status.rx?.tx ? (
+                      <span className="s2-muted">{status.rx.tx.hardware_pacing ? "hardware" : "software"}</span>
+                    ) : (
+                      <span className="s2-muted">—</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+            {!ports.length ? (
+              <tr>
+                <td colSpan={9} className="s2-muted">
+                  No DPDK ports.
+                </td>
+              </tr>
+            ) : null}
+          </tbody>
+        </table>
+      </div>
+
+      {host.length ? (
+        <div className="s2-tablewrap">
+          <table className="s2-table s2-if-table">
+            <thead>
+              <tr>
+                <th>Host interface</th>
+                <th>State</th>
+                <th>Addresses</th>
+                <th className="num">RX</th>
+                <th className="num">TX</th>
+                <th className="num" title="Receive dropped · receive + transmit errors">
+                  Drops · errors
+                </th>
+                <th className="num">MTU</th>
+              </tr>
+            </thead>
+            <tbody>
+              {host.map((h) => {
+                const legIdx = ports.findIndex((p) => p.pci === h.pci);
+                const up = h.operstate === "up";
+                const bad = h.rx_dropped + h.rx_errors + h.tx_errors;
+                return (
+                  <tr key={h.name}>
+                    <td>
+                      <b>{h.name}</b>{" "}
+                      {legIdx >= 0 ? <span className="s2-if-tag">{LEGS[legIdx] ?? "ST 2110"} · kernel side</span> : null}{" "}
+                      <span className="s2-muted s2-small">{h.mac}</span>
+                    </td>
+                    <td>
+                      <Dot sev={up ? "ok" : h.operstate === "down" ? "bad" : "off"} /> {up ? "Up" : h.operstate}{" "}
+                      {up && h.speed_mbps ? <span className="s2-muted">{speed(h.speed_mbps)}</span> : null}
+                    </td>
+                    <td className="s2-small">{h.addresses.length ? h.addresses.join(", ") : <span className="s2-muted">—</span>}</td>
+                    <td className="num">{mbps(rates.get(`if-rx-${h.name}`))}</td>
+                    <td className="num">{mbps(rates.get(`if-tx-${h.name}`))}</td>
+                    <td className="num" title={`RX dropped ${n(h.rx_dropped)} · RX errors ${n(h.rx_errors)} · TX errors ${n(h.tx_errors)}`}>
+                      {bad ? (
+                        <span className="s2-warn-txt">
+                          {n(h.rx_dropped)} · {n(h.rx_errors + h.tx_errors)}
+                        </span>
+                      ) : (
+                        <span className="s2-muted">0</span>
+                      )}
+                    </td>
+                    <td className="num s2-muted">{h.mtu}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <div className="s2-muted s2-small s2-if-note">
+            The ST 2110 ports also show up here as kernel interfaces; their kernel counters only cover what the kernel
+            handles (PTP, IGMP), not the media DPDK receives and sends.
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 }
 

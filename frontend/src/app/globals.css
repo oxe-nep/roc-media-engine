@@ -4788,3 +4788,6 @@ pre.s2-err { white-space: pre-wrap; font: inherit; font-size: 0.85rem; }
 .s2-stats-table td, .s2-stats-table th { white-space: nowrap; }
 .s2-warn-txt { color: var(--orange); }
 .s2-err-txt { color: var(--red); }
+
+.s2-if-tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--bg-elevated, rgba(127,127,127,.15)); color: var(--text-secondary, inherit); }
+.s2-if-note { padding: 8px 12px; border-top: 1px solid var(--border-subtle); }

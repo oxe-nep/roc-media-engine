@@ -650,6 +650,7 @@ impl Service {
             "failed": failed,
             "senders": senders,
             "senders_failed": send_failed,
+            "host_interfaces": crate::netif::host_interfaces(),
         })
     }
 }

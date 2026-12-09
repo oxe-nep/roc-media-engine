@@ -6,6 +6,7 @@
 //! 5 ms chunks, and both are pushed, timestamped from their RTP (PTP) time,
 //! into the `appsrc`s of the `ST 2110 (N)` channel graph (A/V sync preserved).
 
+pub mod netif;
 pub mod assembler;
 pub mod audio;
 pub mod clock;

@@ -233,6 +233,27 @@ int roc_dpdk_port_stats(uint16_t port, uint64_t *ipackets, uint64_t *imissed, ui
     return 0;
 }
 
+// Byte/packet totals of both directions plus link state, for the NIC view.
+int roc_dpdk_port_info(uint16_t port, uint64_t *ibytes, uint64_t *obytes, uint64_t *opackets,
+                       uint64_t *oerrors, int *link_up, uint32_t *speed_mbps)
+{
+    struct rte_eth_stats st;
+    struct rte_eth_link link;
+    int rc = rte_eth_stats_get(port, &st);
+    if (rc != 0)
+        return rc;
+    *ibytes = st.ibytes;
+    *obytes = st.obytes;
+    *opackets = st.opackets;
+    *oerrors = st.oerrors;
+    memset(&link, 0, sizeof(link));
+    if (rte_eth_link_get_nowait(port, &link) == 0) {
+        *link_up = link.link_status == RTE_ETH_LINK_UP;
+        *speed_mbps = link.link_speed == RTE_ETH_SPEED_NUM_UNKNOWN ? 0 : link.link_speed;
+    }
+    return 0;
+}
+
 // ---- transmit ----
 
 struct rte_mempool *roc_dpdk_tx_pool(uint32_t n, uint16_t port, char *err, size_t errlen)

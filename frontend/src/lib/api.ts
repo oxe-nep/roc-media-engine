@@ -1099,13 +1099,55 @@ export interface St2110Status {
   rx: {
     ready: boolean;
     error: string | null;
-    ports: { pci: string; ipackets: number; imissed: number; ierrors: number; rx_nombuf: number }[];
+    ports: St2110Port[];
     /** Busy-polling receive cores; busy_pct near 100 = saturated. */
     workers?: { cpu: number; streams: number; busy_pct: number }[];
+    tx?: {
+      cpu: number;
+      hardware_pacing: boolean;
+      streams: number;
+      ports: { pci: string; opackets: number; oerrors: number; scheduler: Record<string, number> }[];
+      error: string | null;
+    } | null;
   } | null;
   init_error: string | null;
   streams: St2110Stream[];
   failed: { device: number; kind: string; receiver_id: string; error: string }[];
+  /** Kernel network interfaces of the host. */
+  host_interfaces?: HostInterface[];
+}
+
+/** One DPDK port (ST 2110 leg), counters since start. */
+export interface St2110Port {
+  pci: string;
+  ipackets: number;
+  imissed: number;
+  ierrors: number;
+  rx_nombuf: number;
+  ibytes?: number;
+  opackets?: number;
+  obytes?: number;
+  oerrors?: number;
+  link_up?: boolean;
+  speed_mbps?: number;
+  mac?: string;
+}
+
+export interface HostInterface {
+  name: string;
+  pci: string | null;
+  mac: string;
+  operstate: string;
+  speed_mbps: number | null;
+  mtu: number;
+  addresses: string[];
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_packets: number;
+  tx_packets: number;
+  rx_dropped: number;
+  rx_errors: number;
+  tx_errors: number;
 }
 
 /** ST 2110 receive status, or `null` if this engine has no ST 2110 input. */

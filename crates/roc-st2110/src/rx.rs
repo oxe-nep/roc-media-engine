@@ -18,6 +18,15 @@ pub struct PortStatus {
     pub imissed: u64,
     pub ierrors: u64,
     pub rx_nombuf: u64,
+    pub ibytes: u64,
+    /// Both directions of the port (senders share it).
+    pub opackets: u64,
+    pub obytes: u64,
+    pub oerrors: u64,
+    pub link_up: bool,
+    /// 0 = unknown.
+    pub speed_mbps: u32,
+    pub mac: String,
 }
 
 /// One busy-polling receive thread.
@@ -195,6 +204,15 @@ mod dpdk {
         fn roc_dpdk_pkt(m: *const c_void, len: *mut u32, nb_segs: *mut u32) -> *const u8;
         fn roc_dpdk_free_bulk(bufs: *mut Mbuf, n: u32);
         fn roc_dpdk_port_stats(port: u16, ipackets: *mut u64, imissed: *mut u64, ierrors: *mut u64, rx_nombuf: *mut u64) -> c_int;
+        fn roc_dpdk_port_info(
+            port: u16,
+            ibytes: *mut u64,
+            obytes: *mut u64,
+            opackets: *mut u64,
+            oerrors: *mut u64,
+            link_up: *mut c_int,
+            speed_mbps: *mut u32,
+        ) -> c_int;
         fn roc_dpdk_thread_register() -> c_int;
         fn sched_setaffinity(pid: c_int, size: usize, mask: *const u8) -> c_int;
     }
@@ -674,7 +692,20 @@ mod dpdk {
                 Ok(p) => {
                     let mut s = status.lock();
                     s.ready = true;
-                    s.ports = cfg.pci.iter().map(|p| PortStatus { pci: p.clone(), ..Default::default() }).collect();
+                    s.ports = cfg
+                        .pci
+                        .iter()
+                        .zip(&p)
+                        .map(|(pci, &port)| {
+                            let mut mac = [0u8; 6];
+                            let mac = if unsafe { roc_dpdk_mac(port, mac.as_mut_ptr()) } == 0 {
+                                mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+                            } else {
+                                String::new()
+                            };
+                            PortStatus { pci: pci.clone(), mac, ..Default::default() }
+                        })
+                        .collect();
                     drop(s);
                     let _ = ready.send(Ok(p.clone()));
                     p
@@ -760,6 +791,17 @@ mod dpdk {
                         let p = &mut st.ports[i];
                         unsafe {
                             roc_dpdk_port_stats(port, &mut p.ipackets, &mut p.imissed, &mut p.ierrors, &mut p.rx_nombuf);
+                            let mut up: c_int = 0;
+                            roc_dpdk_port_info(
+                                port,
+                                &mut p.ibytes,
+                                &mut p.obytes,
+                                &mut p.opackets,
+                                &mut p.oerrors,
+                                &mut up,
+                                &mut p.speed_mbps,
+                            );
+                            p.link_up = up != 0;
                         }
                     }
                 }
