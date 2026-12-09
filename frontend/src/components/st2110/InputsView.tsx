@@ -5,12 +5,45 @@ import { useDashboard, useMeterLevels } from "@/hooks/useDashboard";
 import { fmtDuration, inputStream, signalOf, snapshotURL, useSt2110 } from "./useSt2110";
 import InputPanel from "./InputPanel";
 import ScheduleDialog, { fmtTime } from "./ScheduleDialog";
-import { addSt2110Channel, startHqRecording, stopHqRecording, type RecordingInfo, type St2110ChannelInput } from "@/lib/api";
+import {
+  addSt2110Channel,
+  fetchMezzRecorders,
+  gangStart,
+  gangStop,
+  startHqRecording,
+  stopHqRecording,
+  type GangResult,
+  type MezzRecorderStatus,
+  type RecordingInfo,
+  type St2110ChannelInput,
+} from "@/lib/api";
+import { idRanges } from "@/components/EncodePresetsEditor";
 
 type Size = "s" | "m" | "l";
 const SIZE_PX: Record<Size, number> = { s: 220, m: 300, l: 420 };
 
 const isRec = (r?: RecordingInfo) => r?.hq?.status === "recording" || r?.proxy?.status === "recording";
+const hqOn = (r?: RecordingInfo) => r?.hq?.status === "recording";
+
+/** Channels started together (same first frame); kept across reloads. */
+type Gang = { ids: number[]; proxy: boolean; armedAt: number };
+const GANG_KEY = "s2-gang";
+
+function loadGang(): Gang | null {
+  try {
+    const g = JSON.parse(window.localStorage.getItem(GANG_KEY) ?? "null");
+    return g && Array.isArray(g.ids) ? (g as Gang) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveGang(g: Gang | null) {
+  if (g) window.localStorage.setItem(GANG_KEY, JSON.stringify(g));
+  else window.localStorage.removeItem(GANG_KEY);
+}
+
+const baseName = (p?: string | null) => (p ?? "").split("/").pop() ?? "";
 
 /** All channels as live tiles: REC on each tile, select several for bulk REC / schedule. */
 export default function InputsView() {
@@ -22,7 +55,38 @@ export default function InputsView() {
   const [size, setSize] = useState<Size>("m");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [gang, setGang] = useState<Gang | null>(null);
+  const [withProxy, setWithProxy] = useState(false);
+  const [phase, setPhase] = useState<"arming" | "stopping" | null>(null);
+  const [mezz, setMezz] = useState<MezzRecorderStatus[]>([]);
   const channels = useMemo(() => outputs?.channels ?? [], [outputs]);
+
+  useEffect(() => {
+    setGang(loadGang());
+    setWithProxy(window.localStorage.getItem("s2-gang-proxy") === "1");
+  }, []);
+
+  // The group ends when none of its channels records any more (a few seconds of grace after arming).
+  const gangLive = gang ? gang.ids.filter((id) => hqOn(recordings[id])) : [];
+  useEffect(() => {
+    if (gang && gangLive.length === 0 && Date.now() - gang.armedAt > 5000 && phase == null) {
+      setGang(null);
+      saveGang(null);
+    }
+  }, [gang, gangLive.length, phase]);
+
+  // Recorder health (start timecode, repeated frames, audio gaps) while a group runs.
+  useEffect(() => {
+    if (!gang) return;
+    let alive = true;
+    const tick = () => fetchMezzRecorders().then((m) => alive && setMezz(m)).catch(() => {});
+    tick();
+    const t = window.setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(t);
+    };
+  }, [gang]);
 
   useEffect(() => {
     const s = window.localStorage.getItem("s2-tile-size");
@@ -68,8 +132,66 @@ export default function InputsView() {
     if (failed.length) setError(failed.join(" · "));
   };
 
-  const recSel = sel.filter((id) => recordings[id]?.hq?.status !== "recording");
-  const stopSel = sel.filter((id) => recordings[id]?.hq?.status === "recording");
+  const recSel = sel.filter((id) => !hqOn(recordings[id]));
+  const stopSel = sel.filter((id) => hqOn(recordings[id]));
+
+  const failures = (results: GangResult[]) =>
+    results.filter((r) => !r.ok).map((r) => `${names[r.id] ?? r.id}: ${r.error ?? "failed"}`);
+
+  /** Start the selected channels on one common frame. */
+  const recGang = async (ids: number[]) => {
+    if (ids.length === 1) return bulk(ids, startHqRecording);
+    setBusy(true);
+    setPhase("arming");
+    setError(null);
+    try {
+      const r = await gangStart(ids, withProxy);
+      const started = r.results.filter((x) => x.ok).map((x) => x.id);
+      const g = started.length ? { ids: started, proxy: withProxy, armedAt: Date.now() } : null;
+      setGang(g);
+      saveGang(g);
+      const f = failures(r.results);
+      if (f.length) setError(f.join(" · "));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      setPhase(null);
+    }
+  };
+
+  /** Stop channels on one common frame (waits until every file is closed). */
+  const stopGang = async (ids: number[], proxy: boolean) => {
+    if (!ids.length) return;
+    if (!window.confirm(`Stop recording on ${ids.length} channel(s) together?`)) return;
+    setBusy(true);
+    setPhase("stopping");
+    setError(null);
+    try {
+      const r = await gangStop(ids, proxy);
+      const f = failures(r.results);
+      if (f.length) setError(f.join(" · "));
+      if (gang && gang.ids.every((id) => ids.includes(id) || !hqOn(recordings[id]))) {
+        setGang(null);
+        saveGang(null);
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      setPhase(null);
+    }
+  };
+
+  const mezzOf = (id: number) => {
+    const f = baseName(recordings[id]?.hq?.file_path);
+    return f ? mezz.find((m) => baseName(m.path) === f) : undefined;
+  };
+  const gangMezz = gang ? gang.ids.map(mezzOf).filter((m): m is MezzRecorderStatus => !!m) : [];
+  const tcs = [...new Set(gangMezz.map((m) => m.start_tc).filter(Boolean))];
+  const repeated = gangMezz.reduce((a, m) => a + m.repeated, 0);
+  const audioGaps = gangMezz.reduce((a, m) => a + m.audio_filled, 0);
+  const elapsed = gang ? Math.max(0, ...gang.ids.map((id) => recordings[id]?.hq?.elapsed_sec ?? 0)) : 0;
   const openChannel = channels.find((c) => c.id === open);
 
   return (
@@ -105,18 +227,28 @@ export default function InputsView() {
         </label>
         {sel.length ? (
           <>
-            <button type="button" className="s2-btn rec" disabled={busy || !recSel.length} onClick={() => bulk(recSel, startHqRecording)}>
-              <i className="fa-solid fa-circle" aria-hidden /> REC {recSel.length}
-            </button>
             <button
               type="button"
-              className="s2-btn"
-              disabled={busy || !stopSel.length}
-              onClick={() => {
-                if (window.confirm(`Stop recording on ${stopSel.length} channel(s)?`)) bulk(stopSel, stopHqRecording);
-              }}
+              className="s2-btn rec"
+              disabled={busy || !recSel.length}
+              title={recSel.length > 1 ? "Start all on the same frame (same start timecode)" : "Start recording"}
+              onClick={() => recGang(recSel)}
             >
-              <i className="fa-solid fa-stop" aria-hidden /> Stop {stopSel.length}
+              <i className="fa-solid fa-circle" aria-hidden /> {phase === "arming" ? "Arming…" : recSel.length > 1 ? `ISO REC ${recSel.length}` : `REC ${recSel.length}`}
+            </button>
+            <label className="s2-check s2-small" title="Also start the H.264 proxy file on each channel (not frame-exact)">
+              <input
+                type="checkbox"
+                checked={withProxy}
+                onChange={(e) => {
+                  setWithProxy(e.target.checked);
+                  window.localStorage.setItem("s2-gang-proxy", e.target.checked ? "1" : "0");
+                }}
+              />{" "}
+              + proxy
+            </label>
+            <button type="button" className="s2-btn" disabled={busy || !stopSel.length} onClick={() => stopGang(stopSel, withProxy)}>
+              <i className="fa-solid fa-stop" aria-hidden /> {phase === "stopping" ? "Stopping…" : `Stop ${stopSel.length}`}
             </button>
             <button type="button" className="s2-btn" disabled={busy} onClick={() => setSchedule(sel)}>
               <i className="fa-regular fa-clock" aria-hidden /> Schedule…
@@ -126,10 +258,49 @@ export default function InputsView() {
             </button>
           </>
         ) : (
-          <span className="s2-muted s2-small">Tick tiles to record or schedule several channels at once.</span>
+          <span className="s2-muted s2-small">
+            Tick tiles to record several channels as ISOs — they start and stop on the same frame — or to schedule them.
+          </span>
         )}
         {error ? <span className="s2-err">{error}</span> : null}
       </div>
+
+      {gang ? (
+        <div className="s2-gang">
+          <span className="s2-gang-tag">
+            <i className="fa-solid fa-link" aria-hidden /> ISO group
+          </span>
+          <span>
+            RX {idRanges(gang.ids)}
+            {gang.proxy ? " + proxy" : ""}
+          </span>
+          <span className="s2-mono">{fmtDuration(elapsed)}</span>
+          {tcs.length ? (
+            <span title="Start timecode of the first frame">
+              Start TC <b className="s2-mono">{tcs.join(" / ")}</b>
+              {tcs.length > 1 ? <span className="s2-err"> — not aligned</span> : null}
+            </span>
+          ) : null}
+          <span className={gangLive.length < gang.ids.length ? "s2-warn" : "s2-muted"}>
+            {gangLive.length}/{gang.ids.length} recording
+          </span>
+          {gangMezz.length ? (
+            <span className={repeated || audioGaps ? "s2-warn" : "s2-ok"}>
+              {repeated || audioGaps
+                ? `${repeated} repeated frames · ${Math.round(audioGaps / 48)} ms audio filled`
+                : "no dropped frames"}
+            </span>
+          ) : null}
+          <span className="s2-gang-actions">
+            <button type="button" className="s2-link s2-small" onClick={() => setSelected(new Set(gang.ids))}>
+              Select group
+            </button>
+            <button type="button" className="s2-btn" disabled={busy || !gangLive.length} onClick={() => stopGang(gangLive, gang.proxy)}>
+              <i className="fa-solid fa-stop" aria-hidden /> {phase === "stopping" ? "Stopping…" : "Stop group"}
+            </button>
+          </span>
+        </div>
+      ) : null}
 
       {channels.length === 0 ? <div className="s2-empty">No channels. Add one with “Add channel”.</div> : null}
       <div className={`s2-split${openChannel ? " with-panel" : ""}`}>
@@ -141,6 +312,7 @@ export default function InputsView() {
             name={names[c.id]}
             open={open === c.id}
             selected={selected.has(c.id)}
+            ganged={!!gang?.ids.includes(c.id)}
             compact={size === "s"}
             onOpen={() => setOpen(c.id)}
             onToggle={() => toggle(c.id)}
@@ -160,6 +332,7 @@ function InputTile(props: {
   name: string;
   open: boolean;
   selected: boolean;
+  ganged: boolean;
   compact: boolean;
   onOpen: () => void;
   onToggle: () => void;
@@ -204,7 +377,8 @@ function InputTile(props: {
         )}
         {hq || proxy ? (
           <span className="s2-rec">
-            ● {hq && proxy ? "REC" : hq ? "REC" : "PROXY"} {fmtDuration(elapsed)}
+            ● {hq ? "REC" : "PROXY"} {fmtDuration(elapsed)}
+            {hq && props.ganged ? <i className="fa-solid fa-link s2-rec-link" title="ISO group" aria-hidden /> : null}
           </span>
         ) : null}
         {sched && !(hq || proxy) ? (

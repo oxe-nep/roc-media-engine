@@ -5087,3 +5087,12 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
 .pe-summary p { margin: 8px 0 0; }
 .pe-notice { margin-top: 8px; color: var(--green); }
 @media (max-width: 1000px) { .pe { grid-template-columns: 1fr; } .pe-list { position: static; max-height: none; } }
+
+/* ---- Ganged (ISO) recording -------------------------------------------- */
+.s2-gang { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; margin-bottom: 12px; border: 1px solid rgba(231,76,60,.55); border-radius: 6px; background: rgba(231,76,60,.08); font-size: 0.875rem; }
+.s2-gang-tag { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px; border-radius: 3px; background: var(--red); color: #fff; font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+.s2-gang b { font-weight: 600; }
+.s2-gang-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 12px; }
+.s2-warn { color: var(--orange); }
+.s2-ok { color: var(--green); }
+.s2-rec-link { margin-left: 6px; font-size: 0.65rem; }

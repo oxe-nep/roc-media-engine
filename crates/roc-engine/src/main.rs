@@ -182,6 +182,11 @@ async fn main() -> Result<()> {
         }
         // ST 2110 mezz REC (DNxHD / ProRes) records from the receive path.
         roc_pipelines::set_st2110_mezz_recorder(roc_st2110::recorder::start_mezz);
+        // Live ST 2110 mezz recordings: start timecode, repeated frames, audio gaps.
+        extra = extra.route(
+            "/api/st2110/recorders",
+            axum::routing::get(|| async { axum::Json(roc_st2110::recorder::status_json()) }),
+        );
         extra = extra.route(
             "/api/st2110",
             axum::routing::get(move || {

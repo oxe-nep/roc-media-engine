@@ -1315,3 +1315,46 @@ export async function sendPlaybackCmd(
   });
   return jsonOrThrow(res, "playback");
 }
+
+/* ---- Ganged (ISO) recording ------------------------------------------------ */
+
+export interface GangResult {
+  id: number;
+  ok: boolean;
+  error?: string;
+}
+
+/** Start HQ recordings on several channels on the same frame (same start timecode). */
+export async function gangStart(ids: number[], proxy: boolean): Promise<{ start_at_tai_ns: string; results: GangResult[] }> {
+  const res = await apiFetch("/api/recordings/gang/start", { method: "POST", body: JSON.stringify({ ids, proxy }) });
+  return jsonOrThrow(res, "ganged start");
+}
+
+/** Stop several HQ recordings on the same frame; resolves when every file is closed. */
+export async function gangStop(ids: number[], proxy: boolean): Promise<{ stop_at_tai_ns: string; results: GangResult[] }> {
+  const res = await apiFetch("/api/recordings/gang/stop", { method: "POST", body: JSON.stringify({ ids, proxy }) });
+  return jsonOrThrow(res, "ganged stop");
+}
+
+/** A live ST 2110 mezz (DNxHD / ProRes) recording. */
+export interface MezzRecorderStatus {
+  device: string;
+  state: string;
+  label: string;
+  path: string;
+  start_tc?: string | null;
+  start_tai_ns?: number | null;
+  frames: number;
+  repeated: number;
+  late: number;
+  overload: number;
+  audio_filled: number;
+  audio_late: number;
+  unaligned: number;
+  error?: string | null;
+}
+
+export async function fetchMezzRecorders(): Promise<MezzRecorderStatus[]> {
+  const res = await apiFetch("/api/st2110/recorders");
+  return jsonOrThrow(res, "recorder status");
+}
