@@ -55,3 +55,7 @@ roc-devices = { path = "crates/roc-devices" }
 roc-pipelines = { path = "crates/roc-pipelines" }
 roc-nmos = { path = "crates/roc-nmos" }
 roc-st2110 = { path = "crates/roc-st2110" }
+
+# The audio monitor (true peak, R128) is too slow unoptimised for its tests to keep up.
+[profile.dev.package.ebur128]
+opt-level = 3

@@ -557,7 +557,7 @@ mod tests {
         for _ in 0..700 {
             offer(901, 2, &sine_chunk(t, amp, &[0, 1, 2, 3], false));
             t += CHUNK as usize;
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(2));
         }
         let mut last = None;
         let deadline = Instant::now() + Duration::from_secs(20);
