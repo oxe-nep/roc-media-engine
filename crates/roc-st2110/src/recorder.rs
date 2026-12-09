@@ -219,6 +219,29 @@ pub(crate) fn avoid_reserved_cpus() {
     }
 }
 
+/// Move the calling thread to every online CPU except the reserved ones,
+/// whatever its current affinity (a thread started from a pinned worker
+/// inherits that worker's single CPU, which `avoid_reserved_cpus` would keep).
+pub(crate) fn run_off_reserved_cpus() {
+    let reserved = RESERVED.lock().clone();
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    let cpus: Vec<u32> = parse_cpu_list(online.trim()).into_iter().filter(|c| !reserved.contains(c)).collect();
+    if cpus.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: affinity of the calling thread with a locally built set.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for c in cpus {
+            if (c as usize) < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(c as usize, &mut set);
+            }
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
 /// Last format seen per device (so the receive worker does not clone it per frame).
 static FMTS: LazyLock<Mutex<HashMap<u32, Arc<VideoFormat>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 

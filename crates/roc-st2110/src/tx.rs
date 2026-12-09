@@ -61,7 +61,7 @@ fn reap(f: FrameRef) {
         std::thread::Builder::new()
             .name("st2110-reaper".into())
             .spawn(move || {
-                crate::recorder::avoid_reserved_cpus();
+                crate::recorder::run_off_reserved_cpus();
                 for f in rx {
                     drop(f);
                 }
