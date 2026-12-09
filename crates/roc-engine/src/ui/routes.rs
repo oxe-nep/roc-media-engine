@@ -40,6 +40,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/streams/{id}/encode-preset", put(set_stream_preset))
         .route("/api/streams/{id}/record-preset", put(set_stream_record_preset))
         .route("/api/recordings", get(list_recordings))
+        .route("/api/recordings/gang", get(gang_status))
         .route("/api/recordings/gang/start", post(gang_start))
         .route("/api/recordings/gang/stop", post(gang_stop))
         // `/start` + `/stop` stay as HQ aliases for older UI builds.
@@ -288,6 +289,39 @@ struct GangBody {
 const GANG_LEAD_NS: u128 = 600_000_000;
 const GANG_STOP_LEAD_NS: u128 = 200_000_000;
 
+/// The current ISO group, shared by every browser.
+struct Gang {
+    ids: Vec<u32>,
+    proxy: bool,
+    start_at_tai_ns: u128,
+    armed: std::time::Instant,
+    started_at: DateTime<Utc>,
+}
+
+static GANG: std::sync::Mutex<Option<Gang>> = std::sync::Mutex::new(None);
+
+/// `GET /api/recordings/gang` — the ISO group and which of its channels still record.
+/// The group ends once none of them records (after a short grace while arming).
+async fn gang_status(State(st): State<AppState>) -> Json<Value> {
+    let hq: Vec<u32> = st.orch.list_channels().iter().filter(|c| c.hq_recording).map(|c| c.id).collect();
+    let mut g = GANG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gang) = g.as_ref() else {
+        return Json(json!({ "gang": null }));
+    };
+    let live: Vec<u32> = gang.ids.iter().copied().filter(|id| hq.contains(id)).collect();
+    if live.is_empty() && gang.armed.elapsed() > std::time::Duration::from_secs(5) {
+        *g = None;
+        return Json(json!({ "gang": null }));
+    }
+    Json(json!({ "gang": {
+        "ids": gang.ids,
+        "proxy": gang.proxy,
+        "recording": live,
+        "start_at_tai_ns": gang.start_at_tai_ns.to_string(),
+        "started_at": gang.started_at.to_rfc3339(),
+    }}))
+}
+
 /// `POST /api/recordings/gang/start` — ISO recordings of several channels
 /// starting on the same frame (same timecode, same length when stopped
 /// together). ST 2110 mezz HQ is frame-exact; proxies start best-effort.
@@ -317,6 +351,17 @@ async fn gang_start(State(st): State<AppState>, Json(body): Json<GangBody>) -> R
                     tracing::warn!(channel = id, error = %e.message, "gang: proxy start failed");
                 }
             }
+        }
+        let started: Vec<u32> =
+            results.iter().filter(|r| r["ok"] == true).filter_map(|r| r["id"].as_u64().map(|i| i as u32)).collect();
+        if !started.is_empty() {
+            *GANG.lock().unwrap_or_else(|e| e.into_inner()) = Some(Gang {
+                ids: started,
+                proxy: body.proxy,
+                start_at_tai_ns: start_at,
+                armed: std::time::Instant::now(),
+                started_at: Utc::now(),
+            });
         }
         tracing::info!(channels = ?body.ids, start_at_tai_ns = %start_at, "ganged recording armed");
         Ok(Json(json!({"start_at_tai_ns": start_at.to_string(), "results": results})))

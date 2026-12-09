@@ -1,17 +1,19 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useDashboard, useMeterLevels } from "@/hooks/useDashboard";
 import { fmtDuration, inputStream, signalOf, snapshotURL, useSt2110 } from "./useSt2110";
 import InputPanel from "./InputPanel";
 import ScheduleDialog, { fmtTime } from "./ScheduleDialog";
 import {
   addSt2110Channel,
+  fetchGang,
   fetchMezzRecorders,
   gangStart,
   gangStop,
   startHqRecording,
   stopHqRecording,
+  type GangInfo,
   type GangResult,
   type MezzRecorderStatus,
   type RecordingInfo,
@@ -25,24 +27,6 @@ const SIZE_PX: Record<Size, number> = { s: 220, m: 300, l: 420 };
 const isRec = (r?: RecordingInfo) => r?.hq?.status === "recording" || r?.proxy?.status === "recording";
 const hqOn = (r?: RecordingInfo) => r?.hq?.status === "recording";
 
-/** Channels started together (same first frame); kept across reloads. */
-type Gang = { ids: number[]; proxy: boolean; armedAt: number };
-const GANG_KEY = "s2-gang";
-
-function loadGang(): Gang | null {
-  try {
-    const g = JSON.parse(window.localStorage.getItem(GANG_KEY) ?? "null");
-    return g && Array.isArray(g.ids) ? (g as Gang) : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveGang(g: Gang | null) {
-  if (g) window.localStorage.setItem(GANG_KEY, JSON.stringify(g));
-  else window.localStorage.removeItem(GANG_KEY);
-}
-
 const baseName = (p?: string | null) => (p ?? "").split("/").pop() ?? "";
 
 /** All channels as live tiles: REC on each tile, select several for bulk REC / schedule. */
@@ -55,29 +39,27 @@ export default function InputsView() {
   const [size, setSize] = useState<Size>("m");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [gang, setGang] = useState<Gang | null>(null);
+  const [gang, setGang] = useState<GangInfo | null>(null);
   const [withProxy, setWithProxy] = useState(false);
   const [phase, setPhase] = useState<"arming" | "stopping" | null>(null);
   const [mezz, setMezz] = useState<MezzRecorderStatus[]>([]);
   const channels = useMemo(() => outputs?.channels ?? [], [outputs]);
 
-  useEffect(() => {
-    setGang(loadGang());
-    setWithProxy(window.localStorage.getItem("s2-gang-proxy") === "1");
-  }, []);
+  useEffect(() => setWithProxy(window.localStorage.getItem("s2-gang-proxy") === "1"), []);
 
-  // The group ends when none of its channels records any more (a few seconds of grace after arming).
-  const gangLive = gang ? gang.ids.filter((id) => hqOn(recordings[id])) : [];
+  // The ISO group lives on the server so every operator sees it.
+  const refreshGang = useCallback(() => fetchGang().then(setGang).catch(() => {}), []);
   useEffect(() => {
-    if (gang && gangLive.length === 0 && Date.now() - gang.armedAt > 5000 && phase == null) {
-      setGang(null);
-      saveGang(null);
-    }
-  }, [gang, gangLive.length, phase]);
+    refreshGang();
+    const t = window.setInterval(refreshGang, 2000);
+    return () => window.clearInterval(t);
+  }, [refreshGang]);
+  const gangLive = gang?.recording ?? [];
 
   // Recorder health (start timecode, repeated frames, audio gaps) while a group runs.
+  const hasGang = gang != null;
   useEffect(() => {
-    if (!gang) return;
+    if (!hasGang) return;
     let alive = true;
     const tick = () => fetchMezzRecorders().then((m) => alive && setMezz(m)).catch(() => {});
     tick();
@@ -86,7 +68,7 @@ export default function InputsView() {
       alive = false;
       window.clearInterval(t);
     };
-  }, [gang]);
+  }, [hasGang]);
 
   useEffect(() => {
     const s = window.localStorage.getItem("s2-tile-size");
@@ -146,10 +128,7 @@ export default function InputsView() {
     setError(null);
     try {
       const r = await gangStart(ids, withProxy);
-      const started = r.results.filter((x) => x.ok).map((x) => x.id);
-      const g = started.length ? { ids: started, proxy: withProxy, armedAt: Date.now() } : null;
-      setGang(g);
-      saveGang(g);
+      await refreshGang();
       const f = failures(r.results);
       if (f.length) setError(f.join(" · "));
     } catch (e) {
@@ -171,10 +150,7 @@ export default function InputsView() {
       const r = await gangStop(ids, proxy);
       const f = failures(r.results);
       if (f.length) setError(f.join(" · "));
-      if (gang && gang.ids.every((id) => ids.includes(id) || !hqOn(recordings[id]))) {
-        setGang(null);
-        saveGang(null);
-      }
+      await refreshGang();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {

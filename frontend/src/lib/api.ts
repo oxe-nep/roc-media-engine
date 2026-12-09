@@ -1336,6 +1336,22 @@ export async function gangStop(ids: number[], proxy: boolean): Promise<{ stop_at
   return jsonOrThrow(res, "ganged stop");
 }
 
+/** The current ISO group (server-side, shared by every browser). */
+export interface GangInfo {
+  ids: number[];
+  proxy: boolean;
+  /** Channels of the group still recording HQ. */
+  recording: number[];
+  start_at_tai_ns: string;
+  started_at: string;
+}
+
+export async function fetchGang(): Promise<GangInfo | null> {
+  const res = await apiFetch("/api/recordings/gang");
+  const body = await jsonOrThrow<{ gang: GangInfo | null }>(res, "ISO group");
+  return body.gang;
+}
+
 /** A live ST 2110 mezz (DNxHD / ProRes) recording. */
 export interface MezzRecorderStatus {
   device: string;
