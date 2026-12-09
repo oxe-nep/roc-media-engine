@@ -9,6 +9,8 @@
 //!
 //! Waveform rows are 10-bit code values / 4 (row 0 = code 1023 at the top);
 //! RGB is BT.709 limited range scaled like luma (64 = 0 %, 940 = 100 %).
+//! All traces are grayscale; the parade panels never overlap, so the viewer
+//! tints each third (R, G, B) itself.
 //! Vectorscope: x = Cb, y = Cr (up), 10-bit code / 4.
 
 use std::collections::HashMap;
@@ -28,8 +30,9 @@ use crate::tx::FrameRef;
 pub const WFM_W: usize = 768;
 pub const WFM_H: usize = 256;
 pub const VEC: usize = 256;
-/// Time between analysed frames (12.5/s).
-const INTERVAL: Duration = Duration::from_millis(80);
+/// Time between analysed frames (12.5/s; a little short of 80 ms so a
+/// 25/50 Hz source is not rounded down to every third frame).
+const INTERVAL: Duration = Duration::from_millis(75);
 const IDLE_STOP: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,7 +201,8 @@ fn run(scope: Arc<Scope>, rx: Receiver<Offered>) {
 struct Accum {
     luma: Vec<u32>,
     parade: Vec<u32>,
-    rgb: [Vec<u32>; 3],
+    /// RGB parade: one map, R / G / B in the left / middle / right third.
+    rgb: Vec<u32>,
     vec: Vec<u32>,
 }
 
@@ -223,7 +227,7 @@ impl Accum {
         Accum {
             luma: vec![0; WFM_W * WFM_H],
             parade: vec![0; WFM_W * WFM_H],
-            rgb: [vec![0; WFM_W * WFM_H], vec![0; WFM_W * WFM_H], vec![0; WFM_W * WFM_H]],
+            rgb: vec![0; WFM_W * WFM_H],
             vec: vec![0; VEC * VEC],
         }
     }
@@ -232,7 +236,7 @@ impl Accum {
     fn analyse(&mut self, fmt: &VideoFormat, data: &[u8], modes: &[WfmMode]) -> Levels {
         self.luma.iter_mut().for_each(|c| *c = 0);
         self.parade.iter_mut().for_each(|c| *c = 0);
-        self.rgb.iter_mut().for_each(|v| v.iter_mut().for_each(|c| *c = 0));
+        self.rgb.iter_mut().for_each(|c| *c = 0);
         self.vec.iter_mut().for_each(|c| *c = 0);
         let want_luma = modes.contains(&WfmMode::Luma);
         let want_parade = modes.contains(&WfmMode::YCbCr);
@@ -292,7 +296,7 @@ impl Accum {
                     if want_rgb {
                         for (k, v) in rgb.iter().enumerate() {
                             let code = (64.0 + v * 876.0) as i32;
-                            self.rgb[k][row(code) * WFM_W + k * third + col_third[i]] += 1;
+                            self.rgb[row(code) * WFM_W + k * third + col_third[i]] += 1;
                         }
                     }
                 }
@@ -316,7 +320,7 @@ impl Accum {
             let png = match m {
                 WfmMode::Luma => gray_png(&self.luma, WFM_W, WFM_H),
                 WfmMode::YCbCr => gray_png(&self.parade, WFM_W, WFM_H),
-                WfmMode::Rgb => rgb_png(&self.rgb, WFM_W, WFM_H),
+                WfmMode::Rgb => gray_png(&self.rgb, WFM_W, WFM_H),
             };
             wfm.insert(*m, Arc::new(png));
         }
@@ -325,28 +329,20 @@ impl Accum {
 }
 
 /// Hits → brightness: one hit is already visible, ~15 hits are full.
+/// 32 steps: indistinguishable on a trace, and the PNG compresses far better.
 #[inline]
 fn intensity(c: u32) -> u8 {
     if c == 0 {
         0
     } else {
-        (64.0 * (1.0 + c as f32).log2()).min(255.0) as u8
+        let v = (64.0 * (1.0 + c as f32).log2()).min(255.0) as u8;
+        (v & 0xF8) | 0x07
     }
 }
 
 fn gray_png(counts: &[u32], w: usize, h: usize) -> Vec<u8> {
     let px: Vec<u8> = counts.iter().map(|&c| intensity(c)).collect();
     encode(&px, w, h, png::ColorType::Grayscale)
-}
-
-fn rgb_png(counts: &[Vec<u32>; 3], w: usize, h: usize) -> Vec<u8> {
-    let mut px = vec![0u8; w * h * 3];
-    for (k, c) in counts.iter().enumerate() {
-        for (i, &v) in c.iter().enumerate() {
-            px[i * 3 + k] = px[i * 3 + k].max(intensity(v));
-        }
-    }
-    encode(&px, w, h, png::ColorType::Rgb)
 }
 
 fn encode(px: &[u8], w: usize, h: usize, color: png::ColorType) -> Vec<u8> {

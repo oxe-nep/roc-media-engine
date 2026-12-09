@@ -158,7 +158,18 @@ function Waveform({ img, mode, units, gain }: { img: React.RefObject<ImageBitmap
     // Plot −7 % … 109 % of the code range over the panel (full 0–1023 image).
     const yOf = (code: number) => top + (1 - code / 1023) * ph;
     const bmp = img.current;
-    if (bmp) drawTrace(ctx, bmp, 0, 0, bmp.width, bmp.height, left, top, pw, ph, gain, mode === "rgb" ? null : "#7dff9a");
+    if (bmp) {
+      if (mode === "rgb") {
+        // One grayscale map; R / G / B panels are its thirds.
+        const tints = ["#ff5a50", "#5aff78", "#5a9cff"];
+        for (let k = 0; k < 3; k++) {
+          const sw = bmp.width / 3;
+          drawTrace(ctx, bmp, k * sw, 0, sw, bmp.height, left + (pw * k) / 3, top, pw / 3, ph, gain, tints[k]);
+        }
+      } else {
+        drawTrace(ctx, bmp, 0, 0, bmp.width, bmp.height, left, top, pw, ph, gain, "#7dff9a");
+      }
+    }
     ctx.font = "11px system-ui, sans-serif";
     ctx.textBaseline = "middle";
     ctx.textAlign = "right";
