@@ -26,7 +26,8 @@ const TAI_UTC_S: u128 = 37;
 const AGE_MIN_NS: i64 = -50_000_000;
 const AGE_MAX_NS: i64 = 2_000_000_000;
 
-fn tai_now_ns() -> Option<u128> {
+/// TAI now, ns since 1970 (host clock locked to PTP).
+pub fn tai_now_ns() -> Option<u128> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
     Some(now.as_nanos() + TAI_UTC_S * 1_000_000_000)
 }

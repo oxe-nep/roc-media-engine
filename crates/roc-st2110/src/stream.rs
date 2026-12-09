@@ -269,9 +269,15 @@ impl Depacketizer for VideoDepay {
             if let Some(age) = media_age_ns(f.rtp_ts, 90_000) {
                 latency.add(age);
             }
-            // A sender uses this input: share the frame (no copy, no work here).
-            if crate::tap::wants_video(device) {
+            // A sender or a recording uses this input: share the frame (no
+            // copy, no work here).
+            let rec = crate::recorder::wants(device);
+            if rec || crate::tap::wants_video(device) {
                 let shared = f.buf.share();
+                if rec {
+                    let r: crate::tx::FrameRef = shared.clone();
+                    crate::recorder::offer_video(device, fmt, f.rtp_ts, &r);
+                }
                 crate::tap::offer_video(device, fmt, shared);
             }
             sink.frame(f)
@@ -387,6 +393,7 @@ impl Depacketizer for AudioDepay {
             }
             crate::tap::offer_audio(device, &c);
             crate::monitor::offer(device, kept, full);
+            crate::recorder::offer_audio(device, ts, full);
             sink.chunk(ts, c)
         });
     }

@@ -869,6 +869,8 @@ pub struct ChannelPipeline {
     proxy_branch: Option<Branch>,
     /// Dynamic HQ REC branch (tee `t` for mezz, tee `e` for encoded).
     hq_branch: Option<Branch>,
+    /// ST 2110 mezz HQ REC, recorded outside this graph (see `mezz_ext`).
+    hq_external: Option<Box<dyn crate::MezzRecording>>,
     /// On-demand WebRTC encode preview (modal). At most one per channel.
     webrtc_preview: Option<crate::gst::preview_webrtc::WebRtcPreview>,
     /// Avoid relaunch storms: last adapt / re-probe attempt.
@@ -929,8 +931,38 @@ struct Branch {
     elements: Vec<gstreamer::Element>,
 }
 
-/// In-flight REC finalize: EOS wait can run outside the global `gst_op` lock.
-pub struct PendingRecordDetach {
+/// In-flight REC finalize: the wait can run outside the global `gst_op` lock.
+pub enum PendingRecordDetach {
+    Gst(GstRecordDetach),
+    /// ST 2110 mezz recorder: stop already requested; wait for the file to close.
+    External { channel_id: u32, rec: Box<dyn crate::MezzRecording> },
+}
+
+impl PendingRecordDetach {
+    /// Wait for the file to be finished. On timeout returns `Err` (caller should still `finish`).
+    pub fn wait_eos(&self) -> Result<()> {
+        match self {
+            Self::Gst(g) => g.wait_eos(),
+            Self::External { channel_id, rec } => {
+                let r = rec.wait(std::time::Duration::from_secs(60));
+                match &r {
+                    Ok(()) => tracing::info!(channel = channel_id, "mezz recording closed"),
+                    Err(e) => tracing::warn!(channel = channel_id, error = %e, "mezz recording did not close cleanly"),
+                }
+                r
+            }
+        }
+    }
+
+    pub fn finish(self) {
+        if let Self::Gst(g) = self {
+            g.finish();
+        }
+    }
+}
+
+/// GStreamer REC branch being finalized.
+pub struct GstRecordDetach {
     channel_id: u32,
     tag: String,
     pipeline: gstreamer::Pipeline,
@@ -941,7 +973,7 @@ pub struct PendingRecordDetach {
     block_probes: Vec<gstreamer::PadProbeId>,
 }
 
-impl PendingRecordDetach {
+impl GstRecordDetach {
     /// Wait for filesink EOS. On timeout returns `Err` (caller should still `finish`).
     pub fn wait_eos(&self) -> Result<()> {
         // ProRes/qtmux drain over NFS can exceed 15s after a long encode.
@@ -1038,6 +1070,7 @@ impl ChannelPipeline {
             pipeline: None,
             proxy_branch: None,
             hq_branch: None,
+            hq_external: None,
             srt_preset: None,
             srt_preset_id: None,
             live_open: false,
@@ -1181,7 +1214,9 @@ impl ChannelPipeline {
         } else {
             None
         };
-        let hq_path = if self.hq_recording {
+        // An external (ST 2110 mezz) recording does not use this graph: it keeps running.
+        let external_path = self.hq_external.as_ref().and(self.hq_recording_path.clone());
+        let hq_path = if self.hq_recording && self.hq_external.is_none() {
             self.hq_recording_path.clone()
         } else {
             None
@@ -1197,9 +1232,9 @@ impl ChannelPipeline {
             super::release_pipeline(p);
         }
         self.proxy_recording = false;
-        self.hq_recording = false;
+        self.hq_recording = self.hq_external.is_some();
         self.proxy_recording_path = None;
-        self.hq_recording_path = None;
+        self.hq_recording_path = external_path;
         self.srt_bitrate = None;
         if mode != "auto" && !mode.is_empty() {
             self.locked_mode = mode.to_string();
@@ -1370,6 +1405,16 @@ impl ChannelPipeline {
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        if let Some(rec) = self.hq_external.take() {
+            // Normally stopped (and waited for) before; never leave it running.
+            rec.stop(None);
+            let id = self.id;
+            std::thread::spawn(move || {
+                if let Err(e) = rec.wait(std::time::Duration::from_secs(60)) {
+                    tracing::warn!(channel = id, error = %e, "mezz recording did not close cleanly");
+                }
+            });
+        }
         self.dispose_webrtc_preview();
         let _ = self.detach_recording(RecordingRole::Proxy, false);
         let _ = self.detach_recording(RecordingRole::Hq, false);
@@ -1450,6 +1495,12 @@ impl ChannelPipeline {
     /// HQ REC: mezz from raw tee `t` when the record preset is mezz, otherwise
     /// the encoded bitstream from tee `e`.
     pub fn start_hq_recording(&mut self, path: &str) -> Result<()> {
+        self.start_hq_recording_at(path, None)
+    }
+
+    /// HQ REC; ST 2110 mezz starts on the first frame at/after `start_at_tai_ns`
+    /// (ganged ISO recordings share it). Other recordings ignore it.
+    pub fn start_hq_recording_at(&mut self, path: &str, start_at_tai_ns: Option<u128>) -> Result<()> {
         if self.pipeline.is_none() {
             bail!("capture not running");
         }
@@ -1457,6 +1508,27 @@ impl ChannelPipeline {
             bail!("already recording hq");
         }
         let mezz = roc_config::is_mezz_codec(&self.record_preset.video_codec);
+        if mezz {
+            if let (Some(device), Some(start)) =
+                (crate::st2110_input_number(&self.device), crate::st2110_mezz_recorder())
+            {
+                let rec = start(crate::MezzRequest {
+                    channel_id: self.id,
+                    device,
+                    path: path.to_string(),
+                    video_codec: self.record_preset.video_codec.clone(),
+                    video_preset: self.record_preset.video_preset.clone(),
+                    label: self.record_preset.label.clone(),
+                    video_bitrate: self.record_preset.video_bitrate.clone(),
+                    format: self.detected.clone(),
+                    start_at_tai_ns,
+                })?;
+                self.hq_external = Some(rec);
+                self.hq_recording = true;
+                self.hq_recording_path = Some(path.to_string());
+                return Ok(());
+            }
+        }
         // Proxy already owns an AAC encode from tee `a`; a second encoded HQ
         // would run another full voaacenc bank (8ch → 4× encoders).
         if self.proxy_recording && !mezz {
@@ -1484,11 +1556,21 @@ impl ChannelPipeline {
     /// Begin HQ REC stop (inject EOS). Caller must `wait_eos` then `finish`
     /// — preferably outside the global `gst_op` lock.
     pub fn begin_stop_hq_recording(&mut self) -> Result<Option<PendingRecordDetach>> {
+        self.begin_stop_hq_recording_at(None)
+    }
+
+    /// As `begin_stop_hq_recording`; an ST 2110 mezz recording ends on the
+    /// frame boundary at/after `at_tai_ns` (ganged stop).
+    pub fn begin_stop_hq_recording_at(&mut self, at_tai_ns: Option<u128>) -> Result<Option<PendingRecordDetach>> {
         if !self.hq_recording {
             return Ok(None);
         }
         self.hq_recording = false;
         self.hq_recording_path = None;
+        if let Some(rec) = self.hq_external.take() {
+            rec.stop(at_tai_ns);
+            return Ok(Some(PendingRecordDetach::External { channel_id: self.id, rec }));
+        }
         self.begin_detach_recording(RecordingRole::Hq, true)
     }
 
@@ -2589,7 +2671,7 @@ impl ChannelPipeline {
             }
         }
 
-        Ok(Some(PendingRecordDetach {
+        Ok(Some(PendingRecordDetach::Gst(GstRecordDetach {
             channel_id,
             tag,
             pipeline,
@@ -2597,7 +2679,7 @@ impl ChannelPipeline {
             rx,
             eos_probe,
             block_probes,
-        }))
+        })))
     }
 
     /// Unlink and release the branch's request pads: the video pad on
@@ -2869,9 +2951,12 @@ impl ChannelPipeline {
             super::release_pipeline(p);
         }
         self.proxy_recording = false;
-        self.hq_recording = false;
+        // An external (ST 2110 mezz) recording follows the input by itself.
+        self.hq_recording = self.hq_external.is_some();
         self.proxy_recording_path = None;
-        self.hq_recording_path = None;
+        if self.hq_external.is_none() {
+            self.hq_recording_path = None;
+        }
         self.srt_bitrate = None;
         self.status = ChannelStatus::Waiting;
         self.last_adapt = Some(std::time::Instant::now());

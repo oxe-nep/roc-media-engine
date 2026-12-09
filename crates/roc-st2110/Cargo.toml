@@ -9,7 +9,7 @@ description = "ST 2110-20 video receive path: DPDK RX, ST 2022-7 merge, frame as
 default = []
 # DPDK receive (Linux, needs libdpdk via pkg-config). Without it the crate
 # builds (assembler, SDP, stats) but cannot open ports.
-dpdk = ["dep:libc"]
+dpdk = []
 # GStreamer bridge: timestamped frames/audio into the ST 2110 channel graph + JPEG snapshot.
 gst = ["dep:gstreamer", "dep:gstreamer-app", "roc-pipelines/gst"]
 
@@ -25,7 +25,8 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
-libc = { version = "0.2", optional = true }
+# Pipes for the mezz recorder (fd 3 into ffmpeg); also the DPDK shim.
+libc = "0.2"
 gstreamer = { workspace = true, optional = true }
 gstreamer-app = { workspace = true, optional = true }
 chrono.workspace = true

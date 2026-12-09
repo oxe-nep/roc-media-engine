@@ -180,6 +180,8 @@ async fn main() -> Result<()> {
             let svc = svc.clone();
             ui::metrics::set_st2110_source(move || svc.status_json());
         }
+        // ST 2110 mezz REC (DNxHD / ProRes) records from the receive path.
+        roc_pipelines::set_st2110_mezz_recorder(roc_st2110::recorder::start_mezz);
         extra = extra.route(
             "/api/st2110",
             axum::routing::get(move || {
