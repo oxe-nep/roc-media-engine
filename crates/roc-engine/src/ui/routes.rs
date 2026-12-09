@@ -96,6 +96,7 @@ pub fn router() -> Router<AppState> {
             "/api/settings/recordings-path",
             get(get_rec_path).put(set_rec_path),
         )
+        .route("/metrics", get(crate::ui::metrics::handler))
         .route("/api/system", get(system_status))
         .route("/api/system/history", get(system_history))
         .route("/api/workflows", get(workflows_map))

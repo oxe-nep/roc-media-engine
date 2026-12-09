@@ -176,6 +176,10 @@ async fn main() -> Result<()> {
                 roc_st2110::multiview::set_tallies(t);
             }
         });
+        {
+            let svc = svc.clone();
+            ui::metrics::set_st2110_source(move || svc.status_json());
+        }
         extra = extra.route(
             "/api/st2110",
             axum::routing::get(move || {

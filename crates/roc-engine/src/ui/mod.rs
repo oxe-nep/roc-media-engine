@@ -1,5 +1,6 @@
 mod auth;
 mod library;
+pub mod metrics;
 mod playout_media;
 mod routes;
 mod snapshot;
