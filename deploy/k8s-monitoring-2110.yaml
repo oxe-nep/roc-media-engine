@@ -1,0 +1,264 @@
+# roc-media-engine 2110 – metrics and dashboards (k3s)
+#
+#   VictoriaMetrics  scrapes the engine's /metrics every 5 s (90 days kept)
+#   Grafana          https://recording-2110.nepsweden.tech/grafana/
+#                    anonymous viewers; admin login from secret grafana-admin
+#   VictoriaLogs     runs on the engine host (deploy/install-victorialogs.sh);
+#                    Grafana reads it on BACKEND_HOST:9428
+#
+# The engine address and API key come from the existing
+# roc-media-engine-secrets (BACKEND_HOST, BACKEND_PORT, API_KEY).
+#
+# Apply:
+#   kubectl -n roc-media-engine-2110 create secret generic grafana-admin \
+#     --from-literal=password="$(openssl rand -base64 18)"        # once
+#   kubectl -n roc-media-engine-2110 create configmap grafana-dashboards \
+#     --from-file=deploy/grafana/roc-2110-overview.json --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f deploy/k8s-monitoring-2110.yaml
+# The dashboard is generated: python3 deploy/grafana/gen_dashboard.py .
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: victoriametrics-scrape
+  namespace: roc-media-engine-2110
+data:
+  # %{VAR} is expanded by VictoriaMetrics from its environment.
+  scrape.yml: |
+    global:
+      scrape_interval: 5s
+    scrape_configs:
+      - job_name: roc-media-engine
+        metrics_path: /metrics
+        headers:
+          - "X-API-Key: %{API_KEY}"
+        static_configs:
+          - targets: ["%{BACKEND_HOST}:%{BACKEND_PORT}"]
+            labels:
+              instance: recording-2110
+      - job_name: victoria-logs
+        static_configs:
+          - targets: ["%{BACKEND_HOST}:9428"]
+            labels:
+              instance: recording-2110
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: victoriametrics-data
+  namespace: roc-media-engine-2110
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: victoriametrics
+  namespace: roc-media-engine-2110
+  labels:
+    app: victoriametrics
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: victoriametrics
+  template:
+    metadata:
+      labels:
+        app: victoriametrics
+    spec:
+      containers:
+        - name: victoriametrics
+          image: victoriametrics/victoria-metrics:v1.158.0
+          args:
+            - -storageDataPath=/storage
+            - -retentionPeriod=90d
+            - -promscrape.config=/config/scrape.yml
+            - -promscrape.config.strictParse=true
+            - -httpListenAddr=:8428
+            - -search.latencyOffset=5s
+          env:
+            - name: API_KEY
+              valueFrom: { secretKeyRef: { name: roc-media-engine-secrets, key: API_KEY } }
+            - name: BACKEND_HOST
+              valueFrom: { secretKeyRef: { name: roc-media-engine-secrets, key: BACKEND_HOST } }
+            - name: BACKEND_PORT
+              valueFrom: { secretKeyRef: { name: roc-media-engine-secrets, key: BACKEND_PORT } }
+          ports:
+            - name: http
+              containerPort: 8428
+          readinessProbe:
+            httpGet: { path: /health, port: 8428 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - { name: data, mountPath: /storage }
+            - { name: config, mountPath: /config }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: victoriametrics-data }
+        - name: config
+          configMap: { name: victoriametrics-scrape }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: victoriametrics
+  namespace: roc-media-engine-2110
+spec:
+  selector:
+    app: victoriametrics
+  ports:
+    - name: http
+      port: 8428
+      targetPort: 8428
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  namespace: roc-media-engine-2110
+data:
+  # $VAR is expanded by Grafana from its environment.
+  datasources.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: VictoriaMetrics
+        uid: vm
+        type: prometheus
+        access: proxy
+        url: http://victoriametrics:8428
+        isDefault: true
+        jsonData:
+          timeInterval: 5s
+      - name: VictoriaLogs
+        uid: vl
+        type: victoriametrics-logs-datasource
+        access: proxy
+        url: http://$BACKEND_HOST:9428
+  dashboards.yaml: |
+    apiVersion: 1
+    providers:
+      - name: roc
+        folder: ROC
+        type: file
+        allowUiUpdates: true
+        options:
+          path: /var/lib/grafana-dashboards
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: grafana-data
+  namespace: roc-media-engine-2110
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: roc-media-engine-2110
+  labels:
+    app: grafana
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      securityContext:
+        fsGroup: 472
+      containers:
+        - name: grafana
+          image: grafana/grafana:13.4.0
+          env:
+            - { name: GF_SERVER_ROOT_URL, value: "https://recording-2110.nepsweden.tech/grafana/" }
+            - { name: GF_SERVER_SERVE_FROM_SUB_PATH, value: "true" }
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "true" }
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: "Viewer" }
+            - { name: GF_SECURITY_ALLOW_EMBEDDING, value: "true" }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+            - { name: GF_PLUGINS_PREINSTALL, value: "victoriametrics-logs-datasource" }
+            - { name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: "/var/lib/grafana-dashboards/roc-2110-overview.json" }
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: grafana-admin, key: password } }
+            - name: BACKEND_HOST
+              valueFrom: { secretKeyRef: { name: roc-media-engine-secrets, key: BACKEND_HOST } }
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /api/health, port: 3000 }
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/grafana }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/datasources/roc.yaml, subPath: datasources.yaml }
+            - { name: provisioning, mountPath: /etc/grafana/provisioning/dashboards/roc.yaml, subPath: dashboards.yaml }
+            - { name: dashboards, mountPath: /var/lib/grafana-dashboards }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: grafana-data }
+        - name: provisioning
+          configMap: { name: grafana-provisioning }
+        - name: dashboards
+          configMap: { name: grafana-dashboards }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: roc-media-engine-2110
+spec:
+  selector:
+    app: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: roc-media-engine-grafana
+  namespace: roc-media-engine-2110
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - match: Host(`recording-2110.nepsweden.tech`) && PathPrefix(`/grafana`)
+      kind: Rule
+      services:
+        - name: grafana
+          port: 3000
+  tls:
+    certResolver: letsencrypt
