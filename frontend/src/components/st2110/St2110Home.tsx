@@ -40,12 +40,6 @@ function Shell() {
   const [library, setLibrary] = useState(false);
 
   useEffect(() => {
-    const open = () => setLibrary(true);
-    window.addEventListener("roc-open-library", open);
-    return () => window.removeEventListener("roc-open-library", open);
-  }, []);
-
-  useEffect(() => {
     setTab(tabFromHash());
     const onHash = () => setTab(tabFromHash());
     window.addEventListener("hashchange", onHash);

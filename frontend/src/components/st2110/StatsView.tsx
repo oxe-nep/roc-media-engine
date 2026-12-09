@@ -139,7 +139,7 @@ export default function StatsView() {
               <th>Audio</th>
               <th>Audio loss</th>
               {LEGS.map((l) => (
-                <th key={l} title={`${l} leg: video + audio bit rate, packets lost on this leg (recovered from the other)`}>
+                <th key={l} title={`${l} leg: video + audio bit rate, hover a cell for packets lost on this leg`}>
                   {l}
                 </th>
               ))}
@@ -189,7 +189,7 @@ export default function StatsView() {
               <tr key={`${s.device}-${s.kind}`}>
                 <td className="num">{s.device}</td>
                 <td>{s.kind === "video" ? "Video" : "Audio"}</td>
-                <td className="s2-muted">{s.source}</td>
+                <td className="s2-muted" title={s.source}>{sourceName(s.source)}</td>
                 <td>
                   <Dot sev={s.status.running ? (s.status.error ? "warn" : "ok") : "bad"} />{" "}
                   {s.status.running ? "Sending" : s.status.error ?? "Stopped"}
@@ -243,6 +243,10 @@ function Interfaces({ status, rates }: { status: St2110StatusWithSenders; rates:
   const txPorts = status.rx?.tx?.ports ?? [];
   const host = status.host_interfaces ?? [];
   const netdev = (pci: string) => host.find((h) => h.pci === pci)?.name;
+  const [showIdle, setShowIdle] = useState(false);
+  // Unused ports: not up, no address, not an ST 2110 leg.
+  const idle = host.filter((h) => h.operstate !== "up" && !h.addresses.length && !ports.some((p) => p.pci === h.pci));
+  const shownHost = showIdle ? host : host.filter((h) => !idle.includes(h));
   return (
     <>
       <h3 className="s2-h2">Network interfaces</h3>
@@ -344,7 +348,7 @@ function Interfaces({ status, rates }: { status: St2110StatusWithSenders; rates:
               </tr>
             </thead>
             <tbody>
-              {host.map((h) => {
+              {shownHost.map((h) => {
                 const legIdx = ports.findIndex((p) => p.pci === h.pci);
                 const up = h.operstate === "up";
                 const bad = h.rx_dropped + h.rx_errors + h.tx_errors;
@@ -380,11 +384,29 @@ function Interfaces({ status, rates }: { status: St2110StatusWithSenders; rates:
           <div className="s2-muted s2-small s2-if-note">
             The ST 2110 ports also show up here as kernel interfaces; their kernel counters only cover what the kernel
             handles (PTP, IGMP), not the media DPDK receives and sends.
+            {idle.length ? (
+              <>
+                {" "}
+                <button type="button" className="s2-link s2-small" onClick={() => setShowIdle((v) => !v)}>
+                  {showIdle ? "Hide" : "Show"} {idle.length} unused
+                </button>
+              </>
+            ) : null}
           </div>
         </div>
       ) : null}
     </>
   );
+}
+
+/** "channel:5" → "RX 5" etc.; the raw value stays in the cell's tooltip. */
+function sourceName(src: string): string {
+  if (src === "multiview") return "Multiviewer";
+  if (src === "playback") return "File playback";
+  if (src === "test") return "Test signal";
+  if (src === "tc" || src.startsWith("tc:")) return "Timecode inserter";
+  const m = /^channel:(\d+)$/.exec(src);
+  return m ? `RX ${m[1]}` : src;
 }
 
 function Dot({ sev }: { sev: Sev }) {
@@ -463,14 +485,16 @@ function InputRow({ dev, video, audio, rates }: { dev: number; video?: St2110Str
         const dead = total != null && total < 0.05;
         const spec = video?.legs[i] ?? audio?.legs[i];
         return (
-          <td key={i} title={spec ? `${spec.source ?? "*"} → ${spec.group}:${spec.port}` : ""}>
+          <td
+            key={i}
+            title={[
+              spec ? `${spec.source ?? "*"} → ${spec.group}:${spec.port}` : "",
+              lost ? `${n(lost)} packets lost on this leg, ${n(rec)} of the video ones recovered from the other leg` : "",
+            ]
+              .filter(Boolean)
+              .join("\n")}
+          >
             {dead ? <span className="s2-err-txt">no packets</span> : mbps(total)}
-            {lost ? (
-              <span className="s2-muted s2-small">
-                {" "}
-                · {n(lost)} lost{rec ? ` (${n(rec)} rec.)` : ""}
-              </span>
-            ) : null}
           </td>
         );
       })}

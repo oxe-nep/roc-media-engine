@@ -3889,8 +3889,9 @@ body:has(.commentator-root) .container {
 .s2-tile.selected { border-color: #8fb8dc; box-shadow: 0 0 0 2px rgba(91,159,212,.5); }
 .s2-tile.rec { border-color: var(--red); }
 button.s2-tile-pic { display: block; width: 100%; padding: 0; border: none; cursor: pointer; font: inherit; color: inherit; }
-.s2-tile-check { position: absolute; top: 6px; left: 6px; z-index: 2; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 4px; background: rgba(0,0,0,.55); cursor: pointer; opacity: .55; transition: var(--transition); }
-.s2-tile:hover .s2-tile-check, .s2-tile.selected .s2-tile-check { opacity: 1; }
+.s2-tile-check { position: absolute; top: 6px; left: 6px; z-index: 2; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 4px; background: rgba(0,0,0,.55); cursor: pointer; opacity: 0; transition: var(--transition); }
+.s2-tile:hover .s2-tile-check, .s2-tiles.selecting .s2-tile-check { opacity: .7; }
+.s2-tile-check:hover, .s2-tile.selected .s2-tile-check, .s2-tile-check:focus-within { opacity: 1; }
 .s2-tile-check input { width: 15px; height: 15px; cursor: pointer; }
 .s2-meters { left: auto; right: 8px; top: auto; bottom: 8px; height: 40%; }
 .s2-sched { position: absolute; top: 8px; right: 8px; padding: 2px 8px; border-radius: 3px; background: rgba(240,173,78,.9); color: #1e1e1e; font-size: 0.75rem; font-weight: 600; }

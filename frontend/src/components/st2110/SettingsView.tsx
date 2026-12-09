@@ -170,7 +170,7 @@ function ChannelEncodes({ presets }: { presets: EncodePreset[] }) {
                 </td>
                 <td>
                   <select value={s?.srt_preset ?? ""} disabled={busy != null || recOn} onChange={(e) => apply("srt", [c.id], e.target.value)}>
-                    <option value="">Same as proxy ({label(s?.encode_preset)})</option>
+                    <option value="">Same as proxy</option>
                     {presetOptions(live)}
                   </select>
                   {err("srt") ? <div className="s2-err">{err("srt")}</div> : null}

@@ -146,15 +146,14 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
           </label>
         </div>
 
-        <div className="s2-muted s2-small">
-          {o.source !== o.configured_source ? (
-            <>
-              <button type="button" className="s2-link" disabled={busy} onClick={() => run(() => setSt2110OutputSource(o.device, null))}>
-                back to config ({o.configured_source})
-              </button>
-            </>
-          ) : null}
-        </div>
+        {o.source !== o.configured_source ? (
+          <div className="s2-muted s2-small">
+            Startup source is {o.configured_source} ·{" "}
+            <button type="button" className="s2-link" disabled={busy} onClick={() => run(() => setSt2110OutputSource(o.device, null))}>
+              switch back
+            </button>
+          </div>
+        ) : null}
 
         {kind === "channel" ? <DelayControls o={o} onChanged={refresh} /> : null}
         {kind === "tc" ? <TcControls inputs={inputs} /> : null}

@@ -189,7 +189,8 @@ export default function InputsView() {
         </div>
       </div>
 
-      <div className={`s2-bulk${sel.length ? " on" : ""}`}>
+      {sel.length || error ? (
+      <div className="s2-bulk on">
         <label className="s2-check">
           <input
             type="checkbox"
@@ -233,13 +234,10 @@ export default function InputsView() {
               Clear selection
             </button>
           </>
-        ) : (
-          <span className="s2-muted s2-small">
-            Tick tiles to record several channels as ISOs — they start and stop on the same frame — or to schedule them.
-          </span>
-        )}
+        ) : null}
         {error ? <span className="s2-err">{error}</span> : null}
       </div>
+      ) : null}
 
       {gang ? (
         <div className="s2-gang">
@@ -280,7 +278,7 @@ export default function InputsView() {
 
       {channels.length === 0 ? <div className="s2-empty">No channels. Add one with “Add channel”.</div> : null}
       <div className={`s2-split${openChannel ? " with-panel" : ""}`}>
-      <div className="s2-tiles" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${SIZE_PX[size]}px, 1fr))` }}>
+      <div className={`s2-tiles${sel.length ? " selecting" : ""}`} style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${SIZE_PX[size]}px, 1fr))` }}>
         {channels.map((c) => (
           <InputTile
             key={c.id}
@@ -364,7 +362,7 @@ function InputTile(props: {
         ) : null}
         <TileMeters id={ch.id} />
       </button>
-      <label className="s2-tile-check" title="Select" onClick={(e) => e.stopPropagation()}>
+      <label className="s2-tile-check" title="Select — tick several to record them as ISOs on the same frame, or to schedule them" onClick={(e) => e.stopPropagation()}>
         <input type="checkbox" checked={selected} onChange={props.onToggle} />
       </label>
       <div className="s2-tile-foot">

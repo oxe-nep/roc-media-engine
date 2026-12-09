@@ -147,27 +147,22 @@ export default function InputPanel({
             title={!encodeOn ? "Proxy recording needs the encoder" : undefined}
             onClick={() => run(() => (proxy ? stopProxyRecording(ch.id) : startProxyRecording(ch.id)))}
           />
-        </div>
-        <div className="s2-row">
           <button type="button" className="s2-btn" onClick={onSchedule}>
             <i className="fa-regular fa-clock" aria-hidden /> {rec?.schedule ? "Edit schedule" : "Schedule…"}
           </button>
-          {rec?.schedule ? (
-            <span className="s2-small">
+        </div>
+        {rec?.schedule ? (
+          <div className="s2-small">
               {rec.schedule.phase === "active" ? "Recording until " : "Armed "}
               {rec.schedule.phase === "active"
                 ? fmtTime(rec.schedule.stop_at)
                 : `${fmtTime(rec.schedule.start_at)}–${fmtTime(rec.schedule.stop_at)}`}
               {" · "}
               {[rec.schedule.arm_hq !== false ? "HQ" : null, rec.schedule.arm_proxy ? "proxy" : null].filter(Boolean).join(" + ")}
-            </span>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
         {rec?.hq?.file_path && hq ? <div className="s2-muted s2-path">{rec.hq.file_path}</div> : null}
         {rec?.proxy?.file_path && proxy ? <div className="s2-muted s2-path">{rec.proxy.file_path}</div> : null}
-        <button type="button" className="s2-link s2-small" onClick={() => window.dispatchEvent(new Event("roc-open-library"))}>
-          <i className="fa-solid fa-folder-open" aria-hidden /> Browse recordings
-        </button>
 
         <SrtSection id={ch.id} encodeOn={encodeOn} recording={hq || proxy} run={run} />
 
