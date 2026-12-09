@@ -5,6 +5,7 @@ import { useDashboard } from "@/hooks/useDashboard";
 import {
   fetchPlayoutMedia,
   sendPlaybackCmd,
+  setSt2110OutputDelay,
   setSt2110OutputFormat,
   setSt2110OutputSource,
   updateTcLoop,
@@ -155,11 +156,99 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
           ) : null}
         </div>
 
+        {kind === "channel" ? <DelayControls o={o} onChanged={refresh} /> : null}
         {kind === "tc" ? <TcControls inputs={inputs} /> : null}
         {kind === "playback" ? <PlaybackControls o={o} media={media} /> : null}
         {error ? <div className="s2-err">{error}</div> : null}
       </div>
     </article>
+  );
+}
+
+const DELAY_PRESETS = [0, 1, 2, 5, 10];
+
+/** Frames per second of a mode like `1080p50`, `1080i50`, `1080i59.94`. */
+function frameRate(mode: string): number {
+  const m = mode.match(/(\d{3,4})([ip])([\d.]+)/);
+  if (!m) return 25;
+  const r = Number(m[3]);
+  const fps = r > 1000 ? r / 100 : r;
+  return m[2] === "i" ? fps / 2 : fps;
+}
+
+/** Input outputs: delay picture and sound (0–10 s), changed live. */
+function DelayControls({ o, onChanged }: { o: St2110Output; onChanged: () => void }) {
+  const [draft, setDraft] = useState(() => (o.delay_ms / 1000).toString());
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setDraft((o.delay_ms / 1000).toString()), [o.delay_ms]);
+
+  const apply = async (sec: number) => {
+    if (!Number.isFinite(sec) || sec < 0 || sec > 10) {
+      setError("Delay is 0–10 s");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await setSt2110OutputDelay(o.device, sec * 1000);
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const d = o.delay;
+  const state =
+    o.delay_ms === 0
+      ? "Off — passes the input straight through"
+      : d?.filling
+        ? `Filling — ${(d.buffered_ms / 1000).toFixed(1)} of ${(o.delay_ms / 1000).toFixed(1)} s buffered, holding the last picture`
+        : `Delayed ${(o.delay_ms / 1000).toFixed(2)} s (${Math.round((o.delay_ms / 1000) * frameRate(o.video_format))} frames) · audio follows`;
+
+  return (
+    <div className="s2-sub">
+      <div className="s2-field">
+        <span>Delay</span>
+        <div className="s2-delay">
+          <div className="pe-seg" role="radiogroup" aria-label="Delay presets">
+            {DELAY_PRESETS.map((p) => (
+              <button
+                key={p}
+                type="button"
+                role="radio"
+                aria-checked={o.delay_ms === p * 1000}
+                className={o.delay_ms === p * 1000 ? "on" : ""}
+                disabled={busy}
+                onClick={() => apply(p)}
+              >
+                <span>{p === 0 ? "Off" : `${p} s`}</span>
+              </button>
+            ))}
+          </div>
+          <form
+            className="s2-delay-exact"
+            onSubmit={(e) => {
+              e.preventDefault();
+              apply(Number(draft.replace(",", ".")));
+            }}
+          >
+            <input value={draft} inputMode="decimal" aria-label="Delay in seconds" onChange={(e) => setDraft(e.target.value)} />
+            <span className="s2-muted">s</span>
+            <button type="submit" className="s2-btn sm" disabled={busy || Number(draft.replace(",", ".")) * 1000 === o.delay_ms}>
+              Set
+            </button>
+          </form>
+        </div>
+      </div>
+      <div className={`s2-small ${d?.filling ? "s2-warn" : "s2-muted"}`} style={{ marginTop: 6 }}>
+        {state}
+        {d && d.dropped > 0 ? <span className="s2-warn"> · {d.dropped} frames dropped</span> : null}
+      </div>
+      {error ? <div className="s2-err">{error}</div> : null}
+    </div>
   );
 }
 

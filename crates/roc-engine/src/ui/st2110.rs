@@ -22,6 +22,9 @@ pub struct OutputState {
     /// Format set in the UI, e.g. `1080i50` (else the config's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Video delay (input sources), ms; audio follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
     /// What the player was playing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playlist: Option<Playlist>,
@@ -65,6 +68,9 @@ pub fn init(node: Arc<NmosNode>, data_dir: &Path) {
         }
         if let Some(m) = o.format.as_deref().and_then(VideoMode::parse) {
             roc_st2110::set_sender_format(*dev, Some(m));
+        }
+        if let Some(ms) = o.delay_ms {
+            roc_st2110::delay::set_sender_delay(*dev, ms);
         }
     }
     let _ = STORE.set(Store { path, node, outputs: Mutex::new(outputs) });
@@ -120,6 +126,21 @@ pub fn set_format(device: u32, format: Option<&str>) -> Result<Option<String>, S
     s.outputs.lock().entry(device).or_default().format = name.clone();
     save(s);
     Ok(name)
+}
+
+/// Delay sender `device`'s picture and sound by `ms` (input sources; 0 = off).
+pub fn set_delay(device: u32, ms: u64) -> Result<u64, String> {
+    let s = store()?;
+    if ms > roc_st2110::delay::MAX_DELAY_MS {
+        return Err(format!("delay is at most {} s", roc_st2110::delay::MAX_DELAY_MS / 1000));
+    }
+    if !s.node.sender_outputs().iter().any(|o| o.device == device) {
+        return Err(format!("no sender device {device}"));
+    }
+    roc_st2110::delay::set_sender_delay(device, ms);
+    s.outputs.lock().entry(device).or_default().delay_ms = (ms > 0).then_some(ms);
+    save(s);
+    Ok(ms)
 }
 
 /// Remember sender `device`'s playlist (`None` = stopped).
@@ -182,6 +203,8 @@ pub fn outputs_json(orch: &Orchestrator) -> Value {
                 "configured_source": o.configured_source,
                 "video_format": o.video_format,
                 "format_override": ui.format,
+                "delay_ms": roc_st2110::delay::sender_delay(o.device),
+                "delay": roc_st2110::delay::status(o.device),
                 "audio_channels": o.audio_channels,
                 "enabled": o.enabled,
                 "video_legs": o.video_legs,

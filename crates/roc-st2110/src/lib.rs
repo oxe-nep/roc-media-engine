@@ -14,6 +14,7 @@ pub mod format;
 pub mod monitor;
 pub mod multiview;
 pub mod pool;
+pub mod delay;
 pub mod recorder;
 pub mod rtp;
 pub mod rx;

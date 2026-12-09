@@ -4260,3 +4260,9 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
 .s2-warn { color: var(--orange); }
 .s2-ok { color: var(--green); }
 .s2-rec-link { margin-left: 6px; font-size: 0.65rem; }
+
+/* ---- Output delay ------------------------------------------------------ */
+.s2-delay { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.s2-delay .pe-seg button { min-height: 1.9rem; padding: 3px 12px; }
+.s2-delay-exact { display: inline-flex; align-items: center; gap: 6px; }
+.s2-delay-exact input { width: 4.5rem; height: 1.9rem; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--border-radius); background: var(--bg-base); color: var(--text-primary); font: inherit; font-variant-numeric: tabular-nums; }

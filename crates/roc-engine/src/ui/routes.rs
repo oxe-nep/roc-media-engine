@@ -30,6 +30,7 @@ pub fn router() -> Router<AppState> {
     r
         .route("/api/st2110/outputs", get(st2110_outputs))
         .route("/api/st2110/outputs/{device}/source", put(st2110_output_source))
+        .route("/api/st2110/outputs/{device}/delay", put(st2110_output_delay))
         .route("/api/st2110/channels", axum::routing::post(st2110_channel_add))
         .route("/api/st2110/channels/{id}", put(st2110_channel_update).delete(st2110_channel_remove))
         .route("/api/st2110/channels/{id}/srt-preset", put(st2110_channel_srt_preset))
@@ -1806,6 +1807,21 @@ async fn st2110_sender_format(
 ) -> Result<Json<Value>, UiError> {
     let name = crate::ui::st2110::set_format(device, body.format.as_deref()).map_err(UiError::bad)?;
     Ok(Json(json!({ "device": device, "format": name })))
+}
+
+#[derive(Debug, Deserialize)]
+struct OutputDelayBody {
+    /// 0–10000; 0 = no delay.
+    delay_ms: u64,
+}
+
+/// `PUT /api/st2110/outputs/{device}/delay` — delay an input-sourced output (audio follows).
+async fn st2110_output_delay(
+    Path(device): Path<u32>,
+    Json(body): Json<OutputDelayBody>,
+) -> Result<Json<Value>, UiError> {
+    let ms = crate::ui::st2110::set_delay(device, body.delay_ms).map_err(UiError::bad)?;
+    Ok(Json(json!({ "device": device, "delay_ms": ms })))
 }
 
 async fn delete_playout_media(

@@ -409,7 +409,7 @@ impl Service {
                     source_dropped = Some(Box::new(move || qd.counts()));
                     crate::tx::Media::Video(pk, Box::new(q))
                 } else if let SenderSource::Input(n) = source {
-                    let (q, guard) = crate::tap::tap_video(n, &fmt);
+                    let (q, guard) = crate::tap::tap_video_delayed(n, &fmt, s.device);
                     snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
@@ -448,7 +448,12 @@ impl Service {
                         tap = Some(guard);
                         Box::new(ring)
                     }
-                    SenderSource::Input(n) | SenderSource::Multiview(n) => {
+                    SenderSource::Input(n) => {
+                        let (ring, guard) = crate::tap::tap_audio_delayed(n, fmt.channels as u16, s.device);
+                        tap = Some(guard);
+                        Box::new(ring)
+                    }
+                    SenderSource::Multiview(n) => {
                         let (ring, guard) = crate::tap::tap_audio(n, fmt.channels as u16);
                         tap = Some(guard);
                         Box::new(ring)

@@ -1119,6 +1119,19 @@ export interface St2110Output {
   enabled: boolean;
   video_legs: (string | null)[];
   playback: PlaybackStatus | null;
+  /** Video delay (input sources), ms; audio follows. */
+  delay_ms: number;
+  /** What the delay is doing (input sources only). */
+  delay: OutputDelayStatus | null;
+}
+
+export interface OutputDelayStatus {
+  delay_ms: number;
+  /** How far back the buffer reaches, ms. */
+  buffered_ms: number;
+  /** Still filling: the output holds its last picture. */
+  filling: boolean;
+  dropped: number;
 }
 
 export interface St2110ChannelInput {
@@ -1172,6 +1185,15 @@ export async function fetchSt2110Full(): Promise<St2110StatusWithSenders | null>
 
 export async function fetchSt2110Outputs(): Promise<St2110Outputs> {
   return jsonOrThrow(await apiFetch("/api/st2110/outputs"), "st2110 outputs");
+}
+
+/** Delay an input-sourced output by `ms` (0–10000); audio follows. */
+export async function setSt2110OutputDelay(device: number, ms: number): Promise<{ device: number; delay_ms: number }> {
+  const res = await apiFetch(`/api/st2110/outputs/${device}/delay`, {
+    method: "PUT",
+    body: JSON.stringify({ delay_ms: Math.round(ms) }),
+  });
+  return jsonOrThrow(res, "set output delay");
 }
 
 export async function setSt2110OutputSource(device: number, source: string | null): Promise<St2110Outputs> {

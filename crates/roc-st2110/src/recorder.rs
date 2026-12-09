@@ -198,7 +198,7 @@ fn parse_cpu_list(s: &str) -> Vec<u32> {
 
 /// Keep the calling thread (and every thread / process it starts) off the
 /// reserved CPUs.
-fn avoid_reserved_cpus() {
+pub(crate) fn avoid_reserved_cpus() {
     let reserved = RESERVED.lock().clone();
     if reserved.is_empty() {
         return;

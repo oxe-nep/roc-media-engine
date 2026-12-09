@@ -16,7 +16,10 @@ use crate::tx::{AudioSource, FrameQueue};
 struct VideoTap {
     device: u32,
     fmt: VideoFormat,
+    /// The sender's queue (also identifies the tap).
     queue: FrameQueue,
+    /// Through the sender's delay instead of straight into `queue`.
+    delay: Option<crate::delay::VideoIn>,
 }
 
 struct AudioTap {
@@ -24,6 +27,7 @@ struct AudioTap {
     /// Follow the timecode output's input (`device` is its default).
     follow_tc: bool,
     ring: AudioRing,
+    delay: Option<crate::delay::AudioIn>,
 }
 
 static VIDEO: LazyLock<Mutex<Vec<VideoTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -54,8 +58,33 @@ pub fn tap_video(device: u32, fmt: &VideoFormat) -> (FrameQueue, TapGuard) {
         device,
         fmt: fmt.clone(),
         queue: queue.clone(),
+        delay: None,
     });
     (queue.clone(), TapGuard::Video(queue))
+}
+
+/// Like [`tap_video`], through sender `sender`'s delay ([`crate::delay`]).
+pub fn tap_video_delayed(device: u32, fmt: &VideoFormat, sender: u32) -> (FrameQueue, TapGuard) {
+    let queue = FrameQueue::default();
+    VIDEO.lock().push(VideoTap {
+        device,
+        fmt: fmt.clone(),
+        queue: queue.clone(),
+        delay: Some(crate::delay::video(sender, queue.clone())),
+    });
+    (queue.clone(), TapGuard::Video(queue))
+}
+
+/// Like [`tap_audio`], through sender `sender`'s delay.
+pub fn tap_audio_delayed(device: u32, channels: u16, sender: u32) -> (AudioRing, TapGuard) {
+    let ring = AudioRing::new(channels);
+    AUDIO.lock().push(AudioTap {
+        device,
+        follow_tc: false,
+        ring: ring.clone(),
+        delay: Some(crate::delay::audio(sender, ring.clone())),
+    });
+    (ring.clone(), TapGuard::Audio(ring))
 }
 
 /// Audio of receiver `device`, as L24 with `channels` channels.
@@ -65,6 +94,7 @@ pub fn tap_audio(device: u32, channels: u16) -> (AudioRing, TapGuard) {
         device,
         follow_tc: false,
         ring: ring.clone(),
+        delay: None,
     });
     (ring.clone(), TapGuard::Audio(ring))
 }
@@ -76,6 +106,7 @@ pub fn tap_audio_following_tc(device: u32, channels: u16) -> (AudioRing, TapGuar
         device,
         follow_tc: true,
         ring: ring.clone(),
+        delay: None,
     });
     (ring.clone(), TapGuard::Audio(ring))
 }
@@ -89,7 +120,10 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
     crate::scope::offer(device, fmt, &frame);
     let taps = VIDEO.lock();
     for t in taps.iter().filter(|t| t.device == device && t.fmt.same_raster(fmt)) {
-        t.queue.push(frame.clone());
+        match &t.delay {
+            Some(d) => d.offer(frame.clone()),
+            None => t.queue.push(frame.clone()),
+        }
     }
 }
 
@@ -108,7 +142,10 @@ pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
         let want = if t.follow_tc { tc_input.flatten().unwrap_or(t.device) } else { t.device };
         want == device
     }) {
-        t.ring.push_s32le_8ch(s32le_8ch);
+        match &t.delay {
+            Some(d) => d.offer(s32le_8ch),
+            None => t.ring.push_s32le_8ch(s32le_8ch),
+        }
     }
 }
 
