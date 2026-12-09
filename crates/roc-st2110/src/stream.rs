@@ -296,6 +296,7 @@ impl Depacketizer for VideoDepay {
             s.units_per_sec = rate;
             s.stats = stats;
         }
+        crate::recorder::note_format(self.device, self.asm.format());
         publish_video_input(self.device, self.asm.format(), fresh);
     }
 

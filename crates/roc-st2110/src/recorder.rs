@@ -20,7 +20,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, LazyLock};
@@ -58,6 +57,13 @@ const PREROLL_CHUNKS: usize = 400;
 /// No audio this long behind the picture: write silence (the input has no
 /// audio, or lost it).
 const AUDIO_STALL_NS: u128 = 500_000_000;
+/// A recording on an input of known format starts this far ahead, so
+/// ffmpeg is running when its first frame arrives.
+const START_LEAD_NS: u128 = 120_000_000;
+/// Threads unpacking one frame (2110 pgroups → planar).
+const UNPACK_THREADS: usize = 4;
+/// Threads per encoder (ffmpeg's automatic choice is slow for DNxHD).
+pub const ENCODER_THREADS: u32 = 8;
 /// After a stop request, wait this long for the last frame / samples.
 const STOP_GRACE: Duration = Duration::from_millis(1500);
 /// A gap longer than this is not filled with repeats (the input was gone);
@@ -151,6 +157,15 @@ static FMTS: LazyLock<Mutex<HashMap<u32, Arc<VideoFormat>>>> = LazyLock::new(|| 
 
 fn tai_now() -> u128 {
     crate::clock::tai_now_ns().unwrap_or(0)
+}
+
+/// The receive path's current format of `device` (about once a second), so
+/// a recording can start ffmpeg before its first frame.
+pub fn note_format(device: u32, fmt: &VideoFormat) {
+    let mut f = FMTS.lock();
+    if f.get(&device).is_none_or(|a| a.as_ref() != fmt) {
+        f.insert(device, Arc::new(fmt.clone()));
+    }
 }
 
 /// Is `device` being recorded? (Checked per frame on the receive worker.)
@@ -415,7 +430,7 @@ enum VMsg {
 struct Running {
     fmt: Arc<VideoFormat>,
     rate: Rate,
-    child: Child,
+    child: Proc,
     vtx: Option<SyncSender<VMsg>>,
     /// Video the writer has not taken yet.
     backlog: VecDeque<VMsg>,
@@ -449,6 +464,14 @@ impl Recorder {
     fn run(mut self) -> Result<()> {
         let device = self.spec.device;
         tracing::info!(device, path = %self.spec.path, enc = %self.spec.encoding.label, "mezz recording armed");
+        // Known format: start ffmpeg now, on a frame a little ahead.
+        let known = FMTS.lock().get(&device).cloned();
+        if let Some(fmt) = known {
+            let rate = Rate::of(&fmt);
+            let soon = tai_now() + START_LEAD_NS;
+            let at = self.spec.start_at_tai_ns.map_or(soon, |t| t.max(soon));
+            self.begin(fmt, rate.frame_at_or_after(at))?;
+        }
         loop {
             let busy = self.run.as_ref().is_some_and(|r| !r.backlog.is_empty());
             let wait = if busy { Duration::from_millis(2) } else { Duration::from_millis(100) };
@@ -561,7 +584,10 @@ impl Recorder {
         r.n_last = n;
         let n_end = self.end.map(|e| e.0);
         if n < r.n_next {
-            self.ctl.stats.lock().late += 1;
+            // Before the first frame: not yet in the recording.
+            if r.have_frame {
+                self.ctl.stats.lock().late += 1;
+            }
             return Ok(());
         }
         if n_end.is_some_and(|e| n >= e) {
@@ -578,6 +604,15 @@ impl Recorder {
                 tracing::warn!(device = self.spec.device, gap_frames = gap as u64, "long input gap — not filled");
                 r.s_next = r.s_next.max(r.rate.sample_of(n));
             }
+        }
+        if n > r.n_next && !r.have_frame {
+            // The first frame came late: it also fills the slots before it
+            // (the timecode and audio start at the planned frame).
+            let gap = n - r.n_next;
+            queue_video(r, VMsg::Frame(frame.clone()))?;
+            queue_video(r, VMsg::Repeat(gap as u64 - 1))?;
+            r.have_frame = true;
+            self.ctl.stats.lock().repeated += gap as u64;
         }
         r.n_next = n;
         if r.backlog.len() >= VIDEO_BACKLOG && r.have_frame {
@@ -639,8 +674,8 @@ impl Recorder {
             path = %self.spec.path,
             "mezz recording started"
         );
-        let (mut child, stdin, audio_pipe) = spawn_ffmpeg(&args)?;
-        if let Some(err) = child.stderr.take() {
+        let (child, stdin, audio_pipe, err) = spawn_ffmpeg(&args)?;
+        {
             let ctl = self.ctl.clone();
             let device = self.spec.device;
             std::thread::Builder::new()
@@ -727,7 +762,7 @@ impl Recorder {
                 break s;
             }
             if Instant::now() > deadline {
-                let _ = r.child.kill();
+                r.child.kill();
                 bail!("ffmpeg did not finish {} — killed", self.spec.path);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -744,8 +779,8 @@ impl Recorder {
             timecode = ?st.start_tc,
             "mezz recording closed"
         );
-        if !status.success() {
-            bail!("ffmpeg exited with {status} ({})", st.ffmpeg.unwrap_or_default());
+        if status != 0 {
+            bail!("ffmpeg exited with status {status} ({})", st.ffmpeg.unwrap_or_default());
         }
         if let Some(e) = self.ctl.stats.lock().error.clone() {
             if st.frames == 0 {
@@ -902,54 +937,149 @@ fn ffmpeg_args(fmt: &VideoFormat, enc: &Encoding, tc: &str, path: &str) -> Vec<S
     a
 }
 
-#[cfg(unix)]
-fn spawn_ffmpeg(args: &[String]) -> Result<(Child, ChildStdin, std::fs::File)> {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
+/// ffmpeg child process (spawned without fork: see `spawn_ffmpeg`).
+struct Proc {
+    pid: i32,
+}
 
-    let mut fds = [0i32; 2];
-    // SAFETY: plain pipe creation into a local array.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        bail!("pipe: {}", std::io::Error::last_os_error());
-    }
-    let (r, w) = (fds[0], fds[1]);
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-    // SAFETY: only async-signal-safe calls between fork and exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            // The audio pipe becomes fd 3 (`pipe:3`), without close-on-exec.
-            let ok = if r == 3 { libc::fcntl(3, libc::F_SETFD, 0) } else { libc::dup2(r, 3) };
-            if ok < 0 {
-                return Err(std::io::Error::last_os_error());
+impl Proc {
+    /// Exit status once it has exited (non-zero / signal = failure).
+    fn try_wait(&mut self) -> Result<Option<i32>> {
+        #[cfg(unix)]
+        {
+            let mut st = 0;
+            // SAFETY: waitpid on our own child.
+            let r = unsafe { libc::waitpid(self.pid, &mut st, libc::WNOHANG) };
+            if r < 0 {
+                bail!("waitpid: {}", std::io::Error::last_os_error());
             }
-            // Nothing else of the engine's (DPDK memfds, sockets) goes along.
-            libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32);
-            Ok(())
-        });
+            if r == 0 {
+                return Ok(None);
+            }
+            Ok(Some(if libc::WIFEXITED(st) { libc::WEXITSTATUS(st) } else { 128 + libc::WTERMSIG(st) }))
+        }
+        #[cfg(not(unix))]
+        Ok(Some(1))
     }
-    let spawned = cmd.spawn();
-    // SAFETY: our copy of the read end; the child has its own.
-    unsafe { libc::close(r) };
-    // SAFETY: we own `w` from here on.
-    let audio = unsafe { std::fs::File::from_raw_fd(w) };
-    let mut child = spawned.context("start ffmpeg")?;
-    let stdin = child.stdin.take().ok_or_else(|| anyhow!("ffmpeg stdin"))?;
-    // Bigger pipes: fewer wake-ups for 5–8 MB frames.
+
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: signal to our own child.
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+            libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" {
+    // glibc ≥ 2.34.
+    fn posix_spawn_file_actions_addclosefrom_np(fa: *mut libc::posix_spawn_file_actions_t, from: libc::c_int) -> libc::c_int;
+}
+
+/// Start ffmpeg: video on stdin, audio on fd 3, stderr back to us, every
+/// other fd of the engine (DPDK memfds, sockets) closed. `posix_spawn`
+/// (vfork-style) instead of fork: copying the page tables of this process
+/// (hugepages, ~10 GB mapped) took ~200 ms and stalls it.
+#[cfg(unix)]
+fn spawn_ffmpeg(args: &[String]) -> Result<(Proc, std::fs::File, std::fs::File, std::fs::File)> {
+    use std::ffi::CString;
+    use std::os::unix::io::FromRawFd;
+
+    fn pipe() -> Result<(i32, i32)> {
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe creation into a local array.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            bail!("pipe: {}", std::io::Error::last_os_error());
+        }
+        // Keep child ends off 0–3 so dup2 onto them always clears close-on-exec.
+        for fd in fds.iter_mut() {
+            if *fd <= 3 {
+                // SAFETY: duplicate to a free fd ≥ 10, close the low one.
+                let n = unsafe { libc::fcntl(*fd, libc::F_DUPFD_CLOEXEC, 10) };
+                unsafe { libc::close(*fd) };
+                *fd = n;
+            }
+        }
+        Ok((fds[0], fds[1]))
+    }
+    let (vr, vw) = pipe()?;
+    let (ar, aw) = pipe()?;
+    let (er, ew) = pipe()?;
+    let argv: Vec<CString> = std::iter::once("ffmpeg".to_string())
+        .chain(args.iter().cloned())
+        .map(|a| CString::new(a).map_err(|e| anyhow!("ffmpeg arg: {e}")))
+        .collect::<Result<_>>()?;
+    let envp: Vec<CString> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let mut kv = k.into_encoded_bytes();
+            kv.push(b'=');
+            kv.extend(v.into_encoded_bytes());
+            CString::new(kv).ok()
+        })
+        .collect();
+    let mut argv_p: Vec<*mut libc::c_char> = argv.iter().map(|c| c.as_ptr() as *mut _).collect();
+    argv_p.push(std::ptr::null_mut());
+    let mut envp_p: Vec<*mut libc::c_char> = envp.iter().map(|c| c.as_ptr() as *mut _).collect();
+    envp_p.push(std::ptr::null_mut());
+    let devnull = CString::new("/dev/null").expect("static");
+    let file = CString::new("ffmpeg").expect("static");
+    let mut pid: libc::pid_t = 0;
+    // SAFETY: standard posix_spawn setup with locally owned, initialised
+    // structures, destroyed before return.
+    let rc = unsafe {
+        let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+        let mut at: libc::posix_spawnattr_t = std::mem::zeroed();
+        libc::posix_spawn_file_actions_init(&mut fa);
+        libc::posix_spawnattr_init(&mut at);
+        libc::posix_spawn_file_actions_adddup2(&mut fa, vr, 0);
+        libc::posix_spawn_file_actions_addopen(&mut fa, 1, devnull.as_ptr(), libc::O_WRONLY, 0);
+        libc::posix_spawn_file_actions_adddup2(&mut fa, ew, 2);
+        libc::posix_spawn_file_actions_adddup2(&mut fa, ar, 3);
+        posix_spawn_file_actions_addclosefrom_np(&mut fa, 4);
+        // Default signal mask and SIGPIPE in the child.
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        let mut def: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut def);
+        libc::sigaddset(&mut def, libc::SIGPIPE);
+        libc::posix_spawnattr_setsigmask(&mut at, &empty);
+        libc::posix_spawnattr_setsigdefault(&mut at, &def);
+        libc::posix_spawnattr_setflags(&mut at, (libc::POSIX_SPAWN_SETSIGMASK | libc::POSIX_SPAWN_SETSIGDEF) as _);
+        let rc = libc::posix_spawnp(&mut pid, file.as_ptr(), &fa, &at, argv_p.as_ptr(), envp_p.as_ptr());
+        libc::posix_spawn_file_actions_destroy(&mut fa);
+        libc::posix_spawnattr_destroy(&mut at);
+        rc
+    };
+    // SAFETY: our copies of the child's ends.
+    unsafe {
+        libc::close(vr);
+        libc::close(ar);
+        libc::close(ew);
+    }
+    // SAFETY: we own these fds from here on.
+    let (video, audio, err) = unsafe {
+        (std::fs::File::from_raw_fd(vw), std::fs::File::from_raw_fd(aw), std::fs::File::from_raw_fd(er))
+    };
+    if rc != 0 {
+        bail!("start ffmpeg: {}", std::io::Error::from_raw_os_error(rc));
+    }
+    // Bigger pipes: fewer wake-ups for 4–8 MB frames.
     // SAFETY: fcntl on fds we own.
     unsafe {
-        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20);
-        libc::fcntl(audio.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20);
+        libc::fcntl(vw, libc::F_SETPIPE_SZ, 1 << 20);
+        libc::fcntl(aw, libc::F_SETPIPE_SZ, 1 << 20);
     }
-    Ok((child, stdin, audio))
+    Ok((Proc { pid }, video, audio, err))
 }
 
 #[cfg(not(unix))]
-fn spawn_ffmpeg(_args: &[String]) -> Result<(Child, ChildStdin, std::fs::File)> {
+fn spawn_ffmpeg(_args: &[String]) -> Result<(Proc, std::fs::File, std::fs::File, std::fs::File)> {
     bail!("mezz recording needs Linux")
 }
 
-fn video_writer(fmt: &VideoFormat, ten_bit: bool, rx: Receiver<VMsg>, mut out: ChildStdin, ctl: &Ctl) {
+fn video_writer(fmt: &VideoFormat, ten_bit: bool, rx: Receiver<VMsg>, mut out: std::fs::File, ctl: &Ctl) {
     let mut buf = Vec::new();
     for m in rx {
         let res = match m {
@@ -977,7 +1107,7 @@ fn audio_writer(rx: Receiver<Vec<u8>>, mut out: std::fs::File, ctl: &Ctl) {
 }
 
 /// 2110-20 pgroups (4:2:2, 8 or 10 bit) → planar Y, Cb, Cr: 16-bit LE
-/// (10-bit values) or 8-bit.
+/// (10-bit values) or 8-bit. Bands of lines in parallel.
 pub fn unpack_planar(fmt: &VideoFormat, src: &[u8], ten_bit: bool, out: &mut Vec<u8>) {
     let w = fmt.width as usize;
     let h = fmt.height as usize;
@@ -987,12 +1117,36 @@ pub fn unpack_planar(fmt: &VideoFormat, src: &[u8], ten_bit: bool, out: &mut Vec
     out.resize(y_len + 2 * c_len, 0);
     let (y_plane, rest) = out.split_at_mut(y_len);
     let (cb_plane, cr_plane) = rest.split_at_mut(c_len);
+    let bands = if h >= 64 { UNPACK_THREADS } else { 1 };
+    let lines = h.div_ceil(bands).max(1);
+    std::thread::scope(|sc| {
+        let ys = y_plane.chunks_mut(lines * w * bps);
+        let cbs = cb_plane.chunks_mut(lines * cw * bps);
+        let crs = cr_plane.chunks_mut(lines * cw * bps);
+        for (k, ((y, cb), cr)) in ys.zip(cbs).zip(crs).enumerate() {
+            let first = k * lines;
+            if k + 1 == bands.min(h.div_ceil(lines)) {
+                unpack_lines(fmt, src, ten_bit, first, y, cb, cr);
+            } else {
+                sc.spawn(move || unpack_lines(fmt, src, ten_bit, first, y, cb, cr));
+            }
+        }
+    });
+}
+
+/// Lines `first..` (as many as `y` holds) into the given plane slices.
+fn unpack_lines(fmt: &VideoFormat, src: &[u8], ten_bit: bool, first: usize, y_plane: &mut [u8], cb_plane: &mut [u8], cr_plane: &mut [u8]) {
+    let w = fmt.width as usize;
+    let cw = w / 2;
+    let bps = if ten_bit { 2 } else { 1 };
+    let n = y_plane.len() / (w * bps).max(1);
     let (pg, _) = fmt.pgroup();
     let stride = fmt.stride();
-    for line in 0..h {
+    for l in 0..n {
+        let line = first + l;
         let Some(row) = src.get(line * stride..line * stride + cw * pg) else { break };
-        let yo = line * w;
-        let co = line * cw;
+        let yo = l * w;
+        let co = l * cw;
         for (i, p) in row.chunks_exact(pg).enumerate() {
             let [cb, y0, cr, y1] = if pg == 5 {
                 let v = ((p[0] as u64) << 32) | ((p[1] as u64) << 24) | ((p[2] as u64) << 16) | ((p[3] as u64) << 8) | p[4] as u64;
@@ -1041,7 +1195,14 @@ pub fn encoding_for(
         }
         let mbps = op.bitrate / 1_000_000;
         Ok(Encoding {
-            video_args: vec!["-c:v".into(), "dnxhd".into(), "-b:v".into(), format!("{mbps}M")],
+            video_args: vec![
+                "-c:v".into(),
+                "dnxhd".into(),
+                "-b:v".into(),
+                format!("{mbps}M"),
+                "-threads".into(),
+                ENCODER_THREADS.to_string(),
+            ],
             ten_bit,
             container: Container::Mxf,
             label: op.label,
@@ -1061,6 +1222,8 @@ pub fn encoding_for(
                 n.to_string(),
                 "-vendor".into(),
                 "apl0".into(),
+                "-threads".into(),
+                ENCODER_THREADS.to_string(),
             ],
             ten_bit: true,
             container: Container::Mov,
@@ -1171,5 +1334,28 @@ mod tests {
         assert_eq!(u16s, vec![64, 940, 200, 1023, 512, 100, 600, 300]);
         unpack_planar(&fmt, &src, false, &mut out);
         assert_eq!(out, vec![16, 235, 50, 255, 128, 25, 150, 75]);
+    }
+
+    #[test]
+    fn parallel_unpack_matches_line_by_line() {
+        let fmt = VideoFormat {
+            width: 64,
+            height: 101,
+            rate_num: 25,
+            rate_den: 1,
+            interlaced: true,
+            depth: 10,
+            colorimetry: "BT709".into(),
+            tcs: "SDR".into(),
+        };
+        let src: Vec<u8> = (0..fmt.frame_bytes()).map(|i| (i * 7 + i / 13) as u8).collect();
+        let mut par = Vec::new();
+        unpack_planar(&fmt, &src, true, &mut par);
+        let (w, h, cw) = (64usize, 101usize, 32usize);
+        let mut seq = vec![0u8; (w * h + 2 * cw * h) * 2];
+        let (y, rest) = seq.split_at_mut(w * h * 2);
+        let (cb, cr) = rest.split_at_mut(cw * h * 2);
+        unpack_lines(&fmt, &src, true, 0, y, cb, cr);
+        assert_eq!(par, seq);
     }
 }
