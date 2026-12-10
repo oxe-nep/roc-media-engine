@@ -159,7 +159,7 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
         .unwrap_or(0) as u32;
     let rx_cpus = if cfg.rx_cpus.is_empty() { vec![cfg.rx_cpu] } else { cfg.rx_cpus.clone() };
     // Recordings (ffmpeg) stay off the receive / transmit cores.
-    crate::recorder::set_reserved_cpus(rx_cpus.iter().copied().chain(cfg.tx_cpu).collect());
+    crate::recorder::set_reserved_cpus(rx_cpus.iter().copied().chain(cfg.tx_cores()).collect());
     Ok(RxConfig {
         pci,
         numa_node,
@@ -168,7 +168,7 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
         queues: cfg.queues,
         igmp_join: cfg.igmp_join,
         eal_args: cfg.eal_args.clone(),
-        tx_cpu: if nmos.senders.is_empty() { None } else { cfg.tx_cpu },
+        tx_cpus: if nmos.senders.is_empty() { Vec::new() } else { cfg.tx_cores() },
         tx_queues: (nmos.senders.len() * 2) as u16,
         tx_pp_ns: cfg.tx_pp_ns,
     })
@@ -252,8 +252,8 @@ impl Service {
         if let Some(m) = &cfg.mxl {
             start_mxl(nmos, m);
         }
-        if !nmos.senders.is_empty() && cfg.tx_cpu.is_none() {
-            tracing::error!("nmos.senders configured but st2110.tx_cpu is not set: nothing will be sent");
+        if !nmos.senders.is_empty() && cfg.tx_cores().is_empty() {
+            tracing::error!("nmos.senders configured but st2110.tx_cpus is not set: nothing will be sent");
         }
         Service {
             rx,
@@ -264,7 +264,7 @@ impl Service {
             node_label: nmos.node_label.clone(),
             busy_cpus: {
                 let mut c = if cfg.rx_cpus.is_empty() { vec![cfg.rx_cpu] } else { cfg.rx_cpus.clone() };
-                c.extend(cfg.tx_cpu);
+                c.extend(cfg.tx_cores());
                 c
             },
             sending: Mutex::new(BTreeMap::new()),

@@ -75,6 +75,11 @@ pub struct St2110Config {
     /// node as the NIC, not one of `rx_cpus`. Required when there are senders.
     #[serde(default)]
     pub tx_cpu: Option<u32>,
+    /// Transmit cores, one thread each; sender streams are spread over them
+    /// (a 1080p50 stream is ~216k packets/s per leg). Same rules as `tx_cpu`.
+    /// Empty = just `tx_cpu`.
+    #[serde(default)]
+    pub tx_cpus: Vec<u32>,
     /// mlx5 send-scheduling granularity, ns (`tx_pp` devarg; 500..1_000_000).
     /// Packets leave at their ST 2110-21 times, paced by the NIC. 0 = no
     /// hardware pacing (software timing only; not 2110-21 compliant).
@@ -84,6 +89,13 @@ pub struct St2110Config {
     /// other processes on this host. Needs a build with `--features mxl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mxl: Option<MxlConfig>,
+}
+
+impl St2110Config {
+    /// The transmit cores: `tx_cpus`, else `tx_cpu`.
+    pub fn tx_cores(&self) -> Vec<u32> {
+        if self.tx_cpus.is_empty() { self.tx_cpu.into_iter().collect() } else { self.tx_cpus.clone() }
+    }
 }
 
 /// MXL (EBU DMF Media eXchange Layer) output.

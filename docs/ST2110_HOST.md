@@ -37,7 +37,7 @@ On the reference host this setting took both counters from hundreds per
 
 **Check:** `cat /proc/sys/kernel/numa_balancing` must print `0`. When it is on,
 the engine logs `ST 2110 transmit: slow pass` warnings (at most once every
-10 s), and `perf record -C <tx_cpu> -g` shows `task_numa_work` in those passes.
+10 s), and `perf record -C <tx cpu> -g` shows `task_numa_work` in those passes.
 
 ## 2. Disable periodic machine-check polling (required)
 
@@ -168,12 +168,18 @@ The `st2110:` section of `config.yaml` pins the workers:
 ```yaml
 st2110:
   rx_cpus: [34, 35, 36, 37, 38, 39, 40, 41]   # one receive worker per CPU
-  tx_cpu: 42                                  # the paced transmit thread
+  tx_cpus: [42, 43, 44, 45]                   # paced transmit threads (or tx_cpu: 42 for one)
   tx_pp_ns: 500                               # mlx5 send-scheduler granularity / lead
   socket_mem_mb: 6144
 ```
 
 - Pick CPUs on the card's NUMA node.
+- Sender streams are spread over the transmit threads by packet rate. Each
+  sender takes two TX queues (video and audio) and 2 × 2048 mbufs per queue
+  and port from one shared pool: 32 senders on two ports is about 1.2 GB of
+  `socket_mem_mb`, on top of the receive pools.
+- The System page shows how busy each transmit core is. Add cores when one
+  stays above about 70 %.
 - The engine keeps recordings, the delay module and other helper threads off
   these CPUs and their hyperthread siblings. Leave them out of any other
   CPU-heavy service you pin by hand.

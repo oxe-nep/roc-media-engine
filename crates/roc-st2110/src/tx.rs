@@ -475,6 +475,20 @@ pub enum Media {
     Audio(AudioPacketizer, Box<dyn AudioSource>),
 }
 
+impl Media {
+    /// Packets per second (per leg), to spread streams over transmit threads.
+    pub fn packet_rate(&self) -> u64 {
+        match self {
+            Media::Video(pk, _) => {
+                let f = &pk.fmt;
+                pk.npackets as u64 * pk.fpu * f.rate_num as u64 / f.rate_den.max(1) as u64
+            }
+            // 125 µs packets.
+            Media::Audio(..) => 8000,
+        }
+    }
+}
+
 /// One leg of a sender stream: (source IP, group, source port, destination port).
 pub type TxLegSpec = (Ipv4Addr, Ipv4Addr, u16, u16);
 
@@ -521,7 +535,9 @@ pub(crate) mod dpdk {
     //! each due packet once and sending a copy on every leg, timestamped.
 
     use std::ffi::{c_int, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -707,7 +723,8 @@ pub(crate) mod dpdk {
 
     /// The thread body. `clock_port`: the port whose clock (PTP, TAI ns) is
     /// "now" and timestamps the packets; `hw` = the NIC paces (tx_pp).
-    pub fn run(pool: Pool, clock_port: u16, hw: bool, cmds: Receiver<Cmd>) {
+    /// `busy_ns` adds up the time of passes that built or sent packets.
+    pub fn run(pool: Pool, clock_port: u16, hw: bool, cmds: Receiver<Cmd>, busy_ns: Arc<AtomicU64>) {
         let mut streams: Vec<Box<Active>> = Vec::new();
         let mut scratch = vec![0u8; 2048];
         let sys_tai = || {
@@ -731,6 +748,9 @@ pub(crate) mod dpdk {
         // Passes over 400 µs: logged at most every 10 s, with the count since.
         let mut slow_passes = 0u64;
         let mut last_slow_log: Option<Instant> = None;
+        // Busy time, handed to `busy_ns` every few ms (not per pass).
+        let mut busy_acc = 0u64;
+        let mut busy_flush = Instant::now();
 
         loop {
             let cmd = if streams.is_empty() {
@@ -764,6 +784,7 @@ pub(crate) mod dpdk {
             let pass_mono = mono_ns();
             let t = now();
             let mut slowest: (u128, &'static str, Option<StreamKey>) = (pass_start.elapsed().as_micros(), "clock read", None);
+            let mut worked = false;
             for s in streams.iter_mut() {
                 let part = Instant::now();
                 if !s.started {
@@ -796,6 +817,7 @@ pub(crate) mod dpdk {
                     s.bytes += total as u64;
                     built += 1;
                 }
+                worked |= built > 0;
                 let us = part.elapsed().as_micros();
                 if us > slowest.0 {
                     slowest = (us, "build", Some(s.key));
@@ -805,6 +827,7 @@ pub(crate) mod dpdk {
                     if leg.pending.is_empty() {
                         continue;
                     }
+                    worked = true;
                     let n = leg.pending.len().min(u16::MAX as usize) as u16;
                     let sent = unsafe { roc_dpdk_tx(leg.port, leg.queue, leg.pending.as_mut_ptr(), n) } as usize;
                     if sent < n as usize {
@@ -833,7 +856,15 @@ pub(crate) mod dpdk {
                     }
                 }
             }
-            let pass_us = pass_start.elapsed().as_micros();
+            let pass = pass_start.elapsed();
+            if worked {
+                busy_acc += pass.as_nanos() as u64;
+            }
+            if busy_flush.elapsed() >= Duration::from_millis(10) {
+                busy_ns.fetch_add(std::mem::take(&mut busy_acc), Ordering::Relaxed);
+                busy_flush = Instant::now();
+            }
+            let pass_us = pass.as_micros();
             if pass_us > 400 {
                 slow_passes += 1;
             }
@@ -993,6 +1024,19 @@ mod tests {
         for l in [0usize, 1, 2, 3, 538, 539, 1078, 1079] {
             assert_eq!(d[l * st], l as u8, "line {l} back in place");
         }
+    }
+
+    #[test]
+    fn packet_rate_counts_fields_once() {
+        let p = fmt1080p50();
+        let i = VideoFormat { rate_num: 25, interlaced: true, ..p.clone() };
+        let rate = |f: &VideoFormat| {
+            Media::Video(VideoPacketizer::new(f.clone(), 1, 96).unwrap(), Box::new(FrameQueue::default())).packet_rate()
+        };
+        // 4800 bytes a line: 4 packets of 1200, 1080 lines, 50 frames.
+        assert_eq!(rate(&p), 4 * 1080 * 50);
+        assert_eq!(rate(&i), rate(&p) / 2);
+        assert_eq!(Media::Audio(AudioPacketizer::new(16, 1, 97), Box::new(ToneSource::new(16))).packet_rate(), 8000);
     }
 
     #[test]

@@ -125,6 +125,22 @@ export default function StatsView() {
             {Math.max(0, ...(status.rx?.workers ?? []).map((w) => w.busy_pct)).toFixed(0)} % busy
           </div>
         </div>
+        {status.rx?.tx?.threads?.length ? (
+          <div className="s2-stat">
+            <div className="s2-stat-label">Transmit cores</div>
+            <div className="s2-cores">
+              {status.rx.tx.threads.map((t) => (
+                <span key={t.cpu} title={`CPU ${t.cpu}: ${t.streams} streams, ${t.busy_pct.toFixed(0)} % busy`}>
+                  <i style={{ height: `${Math.min(100, t.busy_pct)}%` }} className={t.busy_pct >= 85 ? "hot" : ""} />
+                </span>
+              ))}
+            </div>
+            <div className="s2-muted s2-small">
+              {status.rx.tx.threads.length} cores · {status.rx.tx.streams} streams · max{" "}
+              {Math.max(0, ...status.rx.tx.threads.map((t) => t.busy_pct)).toFixed(0)} % busy
+            </div>
+          </div>
+        ) : null}
       </div>
 
       <h3 className="s2-h2">Inputs</h3>

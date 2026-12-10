@@ -1002,7 +1002,9 @@ export interface St2110Status {
     /** Busy-polling receive cores; busy_pct near 100 = saturated. */
     workers?: { cpu: number; streams: number; busy_pct: number }[];
     tx?: {
-      cpu: number;
+      cpus: number[];
+      /** Transmit threads, one per core; busy_pct near 100 = saturated. */
+      threads?: { cpu: number; streams: number; busy_pct: number }[];
       hardware_pacing: boolean;
       streams: number;
       ports: { pci: string; opackets: number; oerrors: number; scheduler: Record<string, number> }[];
