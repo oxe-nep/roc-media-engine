@@ -973,7 +973,7 @@ function NodePanel({
       </Panel>
     );
   }
-  if ((node.kind === "tc" || node.kind === "multiview") && node.output != null) {
+  if (node.kind === "tc" && node.output != null) {
     const o = outputs.outputs.find((x) => x.device === node.output);
     return (
       <Panel title={node.title} onClose={onClose}>
