@@ -171,6 +171,7 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
         tx_cpus: if nmos.senders.is_empty() { Vec::new() } else { cfg.tx_cores() },
         tx_queues: (nmos.senders.len() * 2) as u16,
         tx_pp_ns: cfg.tx_pp_ns,
+        tx_ts_gap_ns: cfg.tx_ts_gap_ns,
     })
 }
 

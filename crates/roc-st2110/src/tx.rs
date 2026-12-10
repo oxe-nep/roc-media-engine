@@ -611,6 +611,8 @@ pub(crate) mod dpdk {
         tx_dropped: u64,
         last_publish: Instant,
         bytes_at_publish: u64,
+        /// Send time of the last packet handed to the NIC with a timestamp.
+        last_timed: u64,
     }
 
     impl Active {
@@ -633,6 +635,7 @@ pub(crate) mod dpdk {
                 tx_dropped: 0,
                 last_publish: Instant::now(),
                 bytes_at_publish: 0,
+                last_timed: 0,
             }
         }
 
@@ -728,7 +731,8 @@ pub(crate) mod dpdk {
     /// The thread body. `clock_port`: the port whose clock (PTP, TAI ns) is
     /// "now" and timestamps the packets; `hw` = the NIC paces (tx_pp).
     /// `busy_ns` adds up the time of passes that built or sent packets.
-    pub fn run(pool: Pool, clock_port: u16, hw: bool, cmds: Receiver<Cmd>, busy_ns: Arc<AtomicU64>) {
+    /// `ts_gap`: see `St2110Config::tx_ts_gap_ns`.
+    pub fn run(pool: Pool, clock_port: u16, hw: bool, ts_gap: u64, cmds: Receiver<Cmd>, busy_ns: Arc<AtomicU64>) {
         let mut streams: Vec<Box<Active>> = Vec::new();
         let mut scratch = vec![0u8; 2048];
         let sys_tai = || {
@@ -812,9 +816,18 @@ pub(crate) mod dpdk {
                     let when = s.next_time();
                     let len = s.write_next(&mut scratch);
                     let total = HDR_LEN + len;
+                    // 0 = right behind the previous packet of this queue.
+                    let ts = if !hw {
+                        0
+                    } else if ts_gap == 0 || when >= s.last_timed + ts_gap || when < s.last_timed {
+                        s.last_timed = when;
+                        when
+                    } else {
+                        0
+                    };
                     for leg in s.legs.iter_mut() {
                         let mut data: *mut u8 = std::ptr::null_mut();
-                        let m = unsafe { roc_dpdk_tx_mbuf(pool.0, total as u16, if hw { when } else { 0 }, &mut data) };
+                        let m = unsafe { roc_dpdk_tx_mbuf(pool.0, total as u16, ts, &mut data) };
                         if m.is_null() {
                             s.tx_dropped += 1;
                             continue;

@@ -85,6 +85,13 @@ pub struct St2110Config {
     /// hardware pacing (software timing only; not 2110-21 compliant).
     #[serde(default = "default_st2110_tx_pp")]
     pub tx_pp_ns: u32,
+    /// With hardware pacing: a packet gets its own send time only when it is
+    /// due at least this long after the last timed packet of its stream; the
+    /// ones in between follow it back to back. 0 = every packet is timed.
+    /// The NIC's scheduler is the limit at ~6 Mpps per port; 6000 halves its
+    /// work for 1080p50 (timed pairs, still ST 2110-21 narrow: CMAX ≥ 4).
+    #[serde(default)]
+    pub tx_ts_gap_ns: u32,
     /// Publish received inputs as MXL flows in a shared-memory domain, for
     /// other processes on this host. Needs a build with `--features mxl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

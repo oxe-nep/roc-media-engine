@@ -94,6 +94,8 @@ pub struct RxConfig {
     pub tx_queues: u16,
     /// mlx5 send-scheduling granularity, ns; 0 = software timing.
     pub tx_pp_ns: u32,
+    /// Minimum gap between timed packets of a stream, ns (0 = all timed).
+    pub tx_ts_gap_ns: u32,
 }
 
 /// Handle to the receive path (its control thread).
@@ -416,6 +418,7 @@ mod dpdk {
         let cpus = cfg.rx_cpus.clone();
         let (tx_cpus, tx_queues, hw) =
             (if tx_enabled(&cfg) { cfg.tx_cpus.clone() } else { Vec::new() }, cfg.tx_queues, tx_hw(&cfg));
+        let ts_gap = cfg.tx_ts_gap_ns as u64;
         let pcis = cfg.pci.clone();
         status.lock().workers = cpus.iter().map(|&cpu| WorkerStatus { cpu, ..Default::default() }).collect();
 
@@ -477,7 +480,7 @@ mod dpdk {
         tracing::info!(cpus = ?cpus, "ST 2110: receive workers running");
 
         let mut tx = match tx_cpus.is_empty() {
-            false => match start_tx(&tx_cpus, tx_queues, hw, &ports) {
+            false => match start_tx(&tx_cpus, tx_queues, hw, ts_gap, &ports) {
                 Ok(t) => {
                     status.lock().tx = Some(TxStatus {
                         cpus: tx_cpus.clone(),
@@ -669,7 +672,7 @@ mod dpdk {
     }
 
     /// Create the TX mempool and start a transmit thread on each of `cpus`.
-    fn start_tx(cpus: &[u32], tx_queues: u16, hw: bool, ports: &[u16]) -> Result<TxHandle, String> {
+    fn start_tx(cpus: &[u32], tx_queues: u16, hw: bool, ts_gap: u64, ports: &[u16]) -> Result<TxHandle, String> {
         let mut err = ErrBuf::new();
         // One pool for all threads: each registered thread has its own cache.
         let n = (ports.len() as u32 * tx_queues as u32 * TX_DESC as u32 * 2).max(4096) - 1;
@@ -707,13 +710,13 @@ mod dpdk {
                         return;
                     }
                     let _ = up_tx.send(Ok(()));
-                    crate::tx::dpdk::run(pool, clock_port, hw, rx, busy)
+                    crate::tx::dpdk::run(pool, clock_port, hw, ts_gap, rx, busy)
                 })
                 .map_err(|e| format!("spawn transmit thread: {e}"))?;
             up_rx.recv().unwrap_or(Err("transmit thread exited".into()))?;
             threads.push(TxThread { cpu, cmds: tx, busy_ns, last: (0, std::time::Instant::now()), busy_pct: 0.0 });
         }
-        tracing::info!(?cpus, tx_queues, mbufs = n, pool = %ops, hardware_pacing = hw, "ST 2110: transmit threads running");
+        tracing::info!(?cpus, tx_queues, mbufs = n, pool = %ops, hardware_pacing = hw, ts_gap_ns = ts_gap, "ST 2110: transmit threads running");
         Ok(TxHandle { threads, placed: Vec::new(), ports: ports.to_vec(), macs })
     }
 
