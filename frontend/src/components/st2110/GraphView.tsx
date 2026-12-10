@@ -1348,16 +1348,14 @@ function TestSignalDetails({ m, users, onSaved }: { m: ModuleInfo; users: string
       format: String(c.format ?? "1080i50"),
       pattern: String(c.pattern ?? "smpte100"),
       color: String(c.color ?? "#808080"),
-      ident: String(c.ident ?? ""),
-      text: String(c.text ?? ""),
-      clock: c.clock !== false,
-      counter: c.counter !== false,
+      // The effective overlays (the status has them even for the short form).
+      overlays: ((c.overlays ?? st.overlays ?? []) as Partial<Ov>[]).map(normOv),
       tone: c.tone !== false,
       tone_hz: Number(c.tone_hz ?? 1000),
       tone_dbfs: Number(c.tone_dbfs ?? -18),
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [JSON.stringify(c)],
+    [JSON.stringify(c), JSON.stringify(st.overlays ?? null)],
   );
   const [f, setF] = useState(init);
   const [busy, setBusy] = useState(false);
@@ -1373,10 +1371,7 @@ function TestSignalDetails({ m, users, onSaved }: { m: ModuleInfo; users: string
         format: f.format,
         pattern: f.pattern,
         ...(f.pattern === "solid-color" ? { color: f.color } : {}),
-        ident: f.ident,
-        ...(f.text.trim() ? { text: f.text } : {}),
-        clock: f.clock,
-        counter: f.counter,
+        overlays: f.overlays,
         tone: f.tone,
         tone_hz: f.tone_hz,
         tone_dbfs: f.tone_dbfs,
@@ -1412,22 +1407,7 @@ function TestSignalDetails({ m, users, onSaved }: { m: ModuleInfo; users: string
             <input type="color" value={f.color} onChange={(e) => set("color", e.target.value)} />
           </label>
         ) : null}
-        <label className="s2-field">
-          Ident (top)
-          <input value={f.ident} maxLength={200} placeholder={`TEST module:${m.id}`} onChange={(e) => set("ident", e.target.value)} />
-        </label>
-        <label className="s2-field">
-          Text (middle)
-          <input value={f.text} maxLength={200} placeholder="none" onChange={(e) => set("text", e.target.value)} />
-        </label>
-        <div className="s2-row">
-          <label className="s2-check">
-            <input type="checkbox" checked={f.clock} onChange={(e) => set("clock", e.target.checked)} /> Clock
-          </label>
-          <label className="s2-check">
-            <input type="checkbox" checked={f.counter} onChange={(e) => set("counter", e.target.checked)} /> Counter
-          </label>
-        </div>
+        <OverlayEditor list={f.overlays} onChange={(v) => set("overlays", v)} />
       </section>
       <section className="s2-gsec s2-gform">
         <h4>Sound</h4>
@@ -1484,6 +1464,184 @@ function TestSignalDetails({ m, users, onSaved }: { m: ModuleInfo; users: string
         ) : null}
       </section>
     </>
+  );
+}
+
+type Ov = {
+  type: "text" | "clock" | "counter";
+  text: string;
+  format: string;
+  mode: "time" | "frames";
+  size: number;
+  x: number;
+  y: number;
+  color: string;
+  font: string;
+  bold: boolean;
+  box: number;
+  outline: boolean;
+};
+
+const OV_DEFAULT: Record<Ov["type"], Partial<Ov>> = {
+  text: { text: "TEXT", size: 4.5, x: 50, y: 50, font: "Sans" },
+  clock: { format: "%Y-%m-%d %H:%M:%S", size: 3.5, x: 3, y: 96, font: "Monospace" },
+  counter: { mode: "time", size: 3.5, x: 97, y: 96, font: "Monospace" },
+};
+
+function normOv(o: Partial<Ov>): Ov {
+  const type = o.type ?? "text";
+  const d = OV_DEFAULT[type];
+  return {
+    type,
+    text: o.text ?? d.text ?? "",
+    format: o.format ?? d.format ?? "%Y-%m-%d %H:%M:%S",
+    mode: o.mode ?? "time",
+    size: o.size ?? d.size ?? 4.5,
+    x: o.x ?? d.x ?? 50,
+    y: o.y ?? d.y ?? 50,
+    color: o.color ?? "#ffffff",
+    font: o.font ?? d.font ?? "Sans",
+    bold: o.bold ?? true,
+    box: o.box ?? 30,
+    outline: o.outline ?? true,
+  };
+}
+
+/** Where an overlay sits: nine title-safe spots, else "custom". */
+const SPOTS: [string, number, number][] = [
+  ["Top left", 3, 4],
+  ["Top", 50, 4],
+  ["Top right", 97, 4],
+  ["Left", 3, 50],
+  ["Centre", 50, 50],
+  ["Right", 97, 50],
+  ["Bottom left", 3, 96],
+  ["Bottom", 50, 96],
+  ["Bottom right", 97, 96],
+];
+
+/** The test signal's texts, clocks and counters: what, where, how big, how it looks. */
+function OverlayEditor({ list, onChange }: { list: Ov[]; onChange: (v: Ov[]) => void }) {
+  const put = (i: number, patch: Partial<Ov>) => onChange(list.map((o, k) => (k === i ? { ...o, ...patch } : o)));
+  const move = (i: number, d: number) => {
+    const j = i + d;
+    if (j < 0 || j >= list.length) return;
+    const n = [...list];
+    [n[i], n[j]] = [n[j], n[i]];
+    onChange(n);
+  };
+  const add = (type: Ov["type"]) => onChange([...list, normOv({ type })]);
+  return (
+    <div className="s2-ovs">
+      <h4>Overlays</h4>
+      {list.map((o, i) => {
+        const spot = SPOTS.find(([, x, y]) => x === o.x && y === o.y)?.[0] ?? "";
+        return (
+          <div key={i} className="s2-ov">
+            <div className="s2-ov-row">
+              <select value={o.type} onChange={(e) => put(i, normOv({ ...o, type: e.target.value as Ov["type"] }))} aria-label="Type">
+                <option value="text">Text</option>
+                <option value="clock">Clock</option>
+                <option value="counter">Counter</option>
+              </select>
+              {o.type === "text" ? (
+                <input className="s2-ov-main" value={o.text} maxLength={200} placeholder="text" onChange={(e) => put(i, { text: e.target.value })} />
+              ) : o.type === "clock" ? (
+                <input
+                  className="s2-ov-main s2-mono"
+                  value={o.format}
+                  maxLength={64}
+                  title="strftime: %H:%M:%S, %Y-%m-%d, %a %d %b …"
+                  onChange={(e) => put(i, { format: e.target.value })}
+                />
+              ) : (
+                <select className="s2-ov-main" value={o.mode} onChange={(e) => put(i, { mode: e.target.value as Ov["mode"] })}>
+                  <option value="time">Running time</option>
+                  <option value="frames">Frame count</option>
+                </select>
+              )}
+              <button type="button" className="s2-icon-btn sm" onClick={() => move(i, -1)} aria-label="Up" title="Draw earlier (below)">
+                <i className="fa-solid fa-chevron-up" aria-hidden />
+              </button>
+              <button type="button" className="s2-icon-btn sm" onClick={() => move(i, 1)} aria-label="Down" title="Draw later (on top)">
+                <i className="fa-solid fa-chevron-down" aria-hidden />
+              </button>
+              <button type="button" className="s2-icon-btn sm" onClick={() => onChange(list.filter((_, k) => k !== i))} aria-label="Remove">
+                <i className="fa-solid fa-xmark" aria-hidden />
+              </button>
+            </div>
+            <div className="s2-ov-row">
+              <label title="Text height, % of the picture height">
+                Size %
+                <input type="number" min={1} max={30} step={0.5} value={o.size} onChange={(e) => put(i, { size: Number(e.target.value) })} />
+              </label>
+              <label>
+                Place
+                <select
+                  value={spot}
+                  onChange={(e) => {
+                    const s = SPOTS.find(([n]) => n === e.target.value);
+                    if (s) put(i, { x: s[1], y: s[2] });
+                  }}
+                >
+                  {spot ? null : <option value="">Custom</option>}
+                  {SPOTS.map(([n]) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label title="0 = left edge, 50 = centre, 100 = right edge">
+                X %
+                <input type="number" min={0} max={100} step={1} value={o.x} onChange={(e) => put(i, { x: Number(e.target.value) })} />
+              </label>
+              <label title="0 = top edge, 50 = middle, 100 = bottom edge">
+                Y %
+                <input type="number" min={0} max={100} step={1} value={o.y} onChange={(e) => put(i, { y: Number(e.target.value) })} />
+              </label>
+            </div>
+            <div className="s2-ov-row">
+              <label>
+                Colour
+                <input type="color" value={o.color} onChange={(e) => put(i, { color: e.target.value })} />
+              </label>
+              <label>
+                Font
+                <select value={o.font} onChange={(e) => put(i, { font: e.target.value })}>
+                  <option value="Sans">Sans</option>
+                  <option value="Serif">Serif</option>
+                  <option value="Monospace">Mono</option>
+                </select>
+              </label>
+              <label title="Darkened box behind the text; 0 = none">
+                Box %
+                <input type="number" min={0} max={100} step={5} value={o.box} onChange={(e) => put(i, { box: Number(e.target.value) })} />
+              </label>
+              <label className="s2-check">
+                <input type="checkbox" checked={o.bold} onChange={(e) => put(i, { bold: e.target.checked })} /> Bold
+              </label>
+              <label className="s2-check">
+                <input type="checkbox" checked={o.outline} onChange={(e) => put(i, { outline: e.target.checked })} /> Outline
+              </label>
+            </div>
+          </div>
+        );
+      })}
+      {list.length < 8 ? (
+        <div className="s2-row">
+          <button type="button" className="s2-btn sm" onClick={() => add("text")}>
+            + Text
+          </button>
+          <button type="button" className="s2-btn sm" onClick={() => add("clock")}>
+            + Clock
+          </button>
+          <button type="button" className="s2-btn sm" onClick={() => add("counter")}>
+            + Counter
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

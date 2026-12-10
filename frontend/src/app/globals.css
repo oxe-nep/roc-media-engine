@@ -4412,6 +4412,15 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
 /* Modules: key/value rows, and the MXL flow browser. */
 .s2-kv { display: flex; gap: 10px; padding: 2px 0; font-size: 0.75rem; }
 .s2-gform { display: flex; flex-direction: column; gap: 8px; }
+.s2-ovs { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.s2-ovs h4 { margin: 4px 0 0; }
+.s2-ov { border: 1px solid var(--border-subtle); border-radius: 6px; padding: 6px; display: flex; flex-direction: column; gap: 5px; }
+.s2-ov-row { display: flex; gap: 6px; align-items: flex-end; flex-wrap: wrap; font-size: 0.7rem; color: var(--text-muted); }
+.s2-ov-row label { display: flex; flex-direction: column; gap: 2px; }
+.s2-ov-row label.s2-check { flex-direction: row; align-items: center; font-size: 0.75rem; padding-bottom: 4px; }
+.s2-ov-row input[type="number"] { width: 58px; }
+.s2-ov-row input[type="color"] { width: 40px; height: 24px; padding: 0 2px; }
+.s2-ov-row .s2-ov-main { flex: 1; min-width: 120px; }
 .s2-gform .s2-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
 .s2-gform .s2-row .s2-field { width: 90px; }
 .s2-gform input[type="color"] { width: 60px; height: 28px; padding: 0 2px; }

@@ -1302,7 +1302,7 @@ export interface ModuleInfo {
     /** test-signal */
     frames?: number;
     pattern?: string;
-    ident?: string;
+    overlays?: Record<string, unknown>[];
     tone?: string | null;
     /** player (a PlaybackStatus; `state` is the module's, `playback` the player's) */
     playback?: PlaybackStatus["state"];
