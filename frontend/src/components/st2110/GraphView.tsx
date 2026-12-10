@@ -29,6 +29,7 @@ import {
   type ModuleInfo,
   type Modules,
   type MxlFlowInfo,
+  type MxlSendLane,
   type PlayoutMediaItem,
   type St2110Outputs,
   type St2110StatusWithSenders,
@@ -120,10 +121,17 @@ function published(m: ModuleInfo): { role: "in" | "out"; device: number } | null
   return r ? { role: r[1] as "in" | "out", device: Number(r[2]) } : null;
 }
 
+/** The stream an `mxl-send` module sends, as a title: `TX 1`. */
+function sentName(m: ModuleInfo): string {
+  const r = /^(in|out):(\d+)$/.exec(String(m.config.stream ?? "").trim());
+  return r ? `${r[1] === "in" ? "RX" : "TX"} ${r[2]}` : String(m.config.stream ?? "?");
+}
+
 /** A module as a node title: an MXL source by its flow's label. */
 function moduleTitle(m: ModuleInfo): string {
   const p = published(m);
   if (p) return `MXL publish · ${p.role === "in" ? "RX" : "TX"} ${p.device}`;
+  if (m.kind === "mxl-send") return `MXL send · ${sentName(m)} → ${String(m.config.receiver ?? "?").replace(/:\d+$/, "")}`;
   if (m.kind === "test-signal") return `Test signal ${m.id}`;
   if (m.kind === "player") return `Media player ${m.id}`;
   if (m.kind === "mxl-source") {
@@ -164,7 +172,8 @@ function build(
   const outputs = outs?.outputs ?? [];
   const channels = outs?.channels ?? [];
   const publishers = mods.filter((m) => m.kind === "mxl-publish");
-  const sources = mods.filter((m) => m.kind !== "mxl-publish");
+  const senders = mods.filter((m) => m.kind === "mxl-send");
+  const sources = mods.filter((m) => m.kind !== "mxl-publish" && m.kind !== "mxl-send");
 
   const all = new Set<number>(outs?.inputs ?? []);
   status?.streams.forEach((s) => all.add(s.device));
@@ -347,6 +356,23 @@ function build(
     });
     if (p?.role === "in" && hasInput(p.device)) edges.push({ id: `e:mod:${m.id}`, from: `in:${p.device}`, to: `mod:${m.id}`, faint: true });
     if (p?.role === "out" && outputs.some((x) => x.device === p.device)) edges.push({ id: `e:mod:${m.id}`, from: `out:${p.device}`, to: `mod:${m.id}`, faint: true });
+  }
+  for (const m of senders) {
+    const st = m.status;
+    const v = st.video;
+    nodes.push({
+      id: `mod:${m.id}`,
+      kind: "mxl",
+      col: 2,
+      title: moduleTitle(m),
+      sub: st.state === "sending" ? `sending · ${v ? `${v.transfers} grains` : `${st.audio?.samples ?? 0} samples`}` : (st.state ?? "starting"),
+      state: st.state === "sending" ? "ok" : "warn",
+      accepts: false,
+      emits: false,
+      module: m.id,
+    });
+    const from = publishers.find((x) => String(x.config.stream ?? "").trim() === String(m.config.stream ?? "").trim());
+    if (from) edges.push({ id: `e:mod:${m.id}`, from: `mod:${from.id}`, to: `mod:${m.id}`, faint: true });
   }
   return { nodes, edges };
 }
@@ -1070,6 +1096,7 @@ export default function GraphView() {
           node={selNode}
           outputs={outputs}
           mods={modList}
+          canSend={!!mods?.kinds.some((k) => k.kind === "mxl-send")}
           onClose={() => setSel(null)}
           onPending={(patch) => setPending(selNode.id, patch)}
           onModules={reloadMods}
@@ -1083,6 +1110,7 @@ function NodePanel({
   node,
   outputs,
   mods,
+  canSend,
   onClose,
   onPending,
   onModules,
@@ -1090,6 +1118,8 @@ function NodePanel({
   node: GNode;
   outputs: St2110Outputs;
   mods: ModuleInfo[];
+  /** This build has the `mxl-send` module. */
+  canSend: boolean;
   onClose: () => void;
   /** Change (or with null, remove) a node that is not on air yet. */
   onPending: (patch: { source?: string } | null) => Promise<void>;
@@ -1101,11 +1131,17 @@ function NodePanel({
     const m = mods.find((x) => x.id === node.module);
     return (
       <Panel title={node.title} onClose={onClose}>
-        {m ? <PublishDetails m={m} /> : <p className="s2-muted s2-gpanel-note">Module {node.module} is gone.</p>}
+        {!m ? (
+          <p className="s2-muted s2-gpanel-note">Module {node.module} is gone.</p>
+        ) : m.kind === "mxl-send" ? (
+          <SendDetails m={m} onSaved={onModules} />
+        ) : (
+          <PublishDetails m={m} canSend={canSend} onAdded={onModules} />
+        )}
         <section className="s2-gsec">
           <Confirm
             label="Remove"
-            question="Stops publishing to MXL and removes the module."
+            question={m?.kind === "mxl-send" ? "Stops sending to the other host and removes the module." : "Stops publishing to MXL and removes the module."}
             run={() => removeModule(node.module!)}
             onDone={() => {
               onModules();
@@ -1285,6 +1321,8 @@ function removeText(m: ModuleInfo | undefined): string {
       return "Stops publishing; its flows stay in the domain until the next start.";
     case "mxl-source":
       return "Stops reading its flows and removes it.";
+    case "mxl-send":
+      return "Stops sending to the other host; the flows there stay until its receiver drops them.";
     default:
       return "Stops it and removes it.";
   }
@@ -1734,7 +1772,7 @@ function MxlSourceDetails({ m, users }: { m: ModuleInfo; users: string[] }) {
   );
 }
 
-function PublishDetails({ m }: { m: ModuleInfo }) {
+function PublishDetails({ m, canSend, onAdded }: { m: ModuleInfo; canSend: boolean; onAdded: () => void }) {
   const st = m.status;
   const p = published(m);
   const row = (k: string, v: ReactNode) =>
@@ -1766,6 +1804,147 @@ function PublishDetails({ m }: { m: ModuleInfo }) {
         {st.untimed ? row("untimed", st.untimed) : null}
         {row("errors", st.errors ?? 0)}
         {st.last_error ? <div className="s2-err">{st.last_error}</div> : null}
+      </section>
+      {canSend ? <SendForm stream={String(m.config.stream ?? "")} onAdded={onAdded} /> : null}
+    </>
+  );
+}
+
+const PROVIDERS: [string, string][] = [
+  ["", "Best available"],
+  ["tcp", "TCP"],
+  ["verbs", "RDMA (verbs)"],
+  ["efa", "EFA"],
+  ["shm", "Shared memory (same host)"],
+];
+
+/** Where an `mxl-send` module sends: the receiver and the local fabric interface. */
+function SendFields({
+  f,
+  set,
+}: {
+  f: { receiver: string; node: string; provider: string };
+  set: (k: "receiver" | "node" | "provider", v: string) => void;
+}) {
+  return (
+    <>
+      <label className="s2-field">
+        Receiver
+        <input value={f.receiver} placeholder="host:5100" onChange={(e) => set("receiver", e.target.value)} />
+      </label>
+      <label className="s2-field">
+        Local address
+        <input value={f.node} placeholder="best interface" onChange={(e) => set("node", e.target.value)} />
+      </label>
+      <label className="s2-field">
+        Transport
+        <select value={f.provider} onChange={(e) => set("provider", e.target.value)}>
+          {PROVIDERS.map(([v, l]) => (
+            <option key={v} value={v}>
+              {l}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
+  );
+}
+
+/** Add an `mxl-send` module for a published stream. */
+function SendForm({ stream, onAdded }: { stream: string; onAdded: () => void }) {
+  const [f, setF] = useState({ receiver: "", node: "", provider: "" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const add = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await addModule("mxl-send", { stream, receiver: f.receiver.trim(), node: f.node.trim() || null, provider: f.provider || null });
+      setF({ receiver: "", node: "", provider: "" });
+      onAdded();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="s2-gsec s2-gform">
+      <h4>Send to another host</h4>
+      <p className="s2-muted">Over MXL fabrics into a roc-mxl-receiver there. It follows format changes: the receiver gets a flow per format.</p>
+      <SendFields f={f} set={(k, v) => setF((x) => ({ ...x, [k]: v }))} />
+      <div className="s2-row">
+        <button className="s2-btn" disabled={busy || !f.receiver.trim()} onClick={() => void add()}>
+          <i className="fa-solid fa-paper-plane" /> Send
+        </button>
+      </div>
+      {error ? <div className="s2-err">{error}</div> : null}
+    </section>
+  );
+}
+
+/** An `mxl-send` module: where it sends and how each medium is doing. */
+function SendDetails({ m, onSaved }: { m: ModuleInfo; onSaved: () => void }) {
+  const st = m.status;
+  const c = m.config;
+  const init = useMemo(
+    () => ({ receiver: String(c.receiver ?? ""), node: String(c.node ?? ""), provider: String(c.provider ?? "") }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [JSON.stringify(c)],
+  );
+  const [f, setF] = useState(init);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => setF(init), [init]);
+  const dirty = JSON.stringify(f) !== JSON.stringify(init);
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await updateModule(m.id, { ...c, receiver: f.receiver.trim(), node: f.node.trim() || null, provider: f.provider || null });
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const row = (k: string, v: ReactNode) =>
+    v == null || v === "" ? null : (
+      <div className="s2-kv">
+        <span>{k}</span>
+        <span>{v}</span>
+      </div>
+    );
+  const lane = (name: string, l: MxlSendLane | undefined, unit: string) =>
+    l ? (
+      <section className="s2-gsec" key={name}>
+        <h4>{name}</h4>
+        {row("state", l.state)}
+        {row("flow", l.flow ? <code>{l.flow}</code> : null)}
+        {row(unit, unit === "samples" ? l.samples : l.transfers)}
+        {row("connections", l.links)}
+        {l.skips || l.stalls ? row("skipped / stalled", `${l.skips} / ${l.stalls}`) : null}
+        {l.last_error ? <div className="s2-err">{l.last_error}</div> : null}
+      </section>
+    ) : null;
+  return (
+    <>
+      <p className="s2-muted s2-gpanel-note">
+        Sends {sentName(m)} (as published to MXL) to {String(c.receiver ?? "?")} over MXL fabrics. When the format changes, the receiver gets that
+        format&apos;s flow.
+      </p>
+      {lane("Video", st.video, "grains")}
+      {lane("Audio", st.audio, "samples")}
+      <section className="s2-gsec s2-gform">
+        <h4>Link</h4>
+        <SendFields f={f} set={(k, v) => setF((x) => ({ ...x, [k]: v }))} />
+        <div className="s2-row">
+          <button className="s2-btn" disabled={busy || !dirty || !f.receiver.trim()} onClick={() => void save()}>
+            Save
+          </button>
+        </div>
+        {error ? <div className="s2-err">{error}</div> : null}
       </section>
     </>
   );

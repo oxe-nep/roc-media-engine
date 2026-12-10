@@ -1321,7 +1321,26 @@ export interface ModuleInfo {
     dropped_video?: number;
     dropped_audio?: number;
     untimed?: number;
+    /** mxl-send */
+    stream?: string;
+    receiver?: string;
+    video?: MxlSendLane;
+    audio?: MxlSendLane;
   };
+}
+
+/** One medium of an `mxl-send` module. */
+export interface MxlSendLane {
+  state: string;
+  flow: string | null;
+  links: number;
+  last_error: string | null;
+  transfers: number;
+  samples: number;
+  skips: number;
+  stalls: number;
+  /** Unix ms of the last transfer. */
+  last_ms: number;
 }
 
 export interface ModuleKind {
