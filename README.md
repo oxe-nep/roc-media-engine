@@ -59,7 +59,7 @@ cargo run -p spike-decklink-nvenc --release --features gst -- \
 
 ## ST 2110 host
 
-Host tuning for the ST 2110 backend (`--features gst,st2110`): NUMA balancing off, hugepages, per-port PTP, worker CPUs. See [docs/ST2110_HOST.md](docs/ST2110_HOST.md).
+Host tuning for the ST 2110 backend (`--features gst,st2110`): NUMA balancing and machine-check polling off, BIOS power profile, hugepages, per-port PTP, worker CPUs. See [docs/ST2110_HOST.md](docs/ST2110_HOST.md).
 
 ## API (v0.1)
 
