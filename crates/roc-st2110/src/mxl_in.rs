@@ -218,7 +218,6 @@ fn read_video(
         .create_flow_reader(id)
         .and_then(|r| r.to_grain_reader())
         .map_err(|e| format!("flow {id}: {e}"))?;
-    let rate = mxl::Rational { numerator: fmt.rate_num as _, denominator: fmt.rate_den as _ };
     let period = Duration::from_nanos(1_000_000_000 * fmt.rate_den as u64 / fmt.rate_num as u64);
     let pool = crate::pool::FramePool::new(fmt.frame_bytes());
     pool.prefill(4);
