@@ -3,13 +3,14 @@
 //! (so a sender can play it out), and the flow browser (every flow in the
 //! domain, ours or another program's).
 //!
-//! Video: `video/v210` grains, read as they are committed (the reader follows
-//! the writer, one grain at a time) and converted to 2110-20 wire format in a
-//! recycled buffer. Audio: `audio/float32`, read in 5 ms chunks a little
-//! behind "now" (MXL indices are TAI-based, so "now" is the same clock the
-//! senders use) and put on the bus as S32LE. Each runs on its own thread, off
-//! the reserved CPUs; a flow that does not exist yet (or went away) is
-//! retried every second.
+//! Both follow the writer: video `video/v210` grains are read as they are
+//! committed and converted to 2110-20 wire format in a recycled buffer; audio
+//! `audio/float32` is read in 5 ms chunks as the flow's head passes them and
+//! put on the bus as S32LE (the sender's audio ring absorbs a writer that
+//! commits in bigger batches). Writers differ in how far behind "now" they
+//! commit (this engine ~5 ms, GStreamer's ~35 ms), so no fixed read delay fits
+//! all. Each runs on its own thread, off the reserved CPUs; a flow that does
+//! not exist yet (or went away) is retried every second.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,8 +23,6 @@ use serde_json::{json, Value};
 use crate::format::VideoFormat;
 use crate::tap::StreamId;
 
-/// Audio read behind "now", in samples (20 ms: covers writer and fabric jitter).
-const AUDIO_DELAY: u64 = 960;
 /// Audio chunk read and published at a time (5 ms).
 const AUDIO_CHUNK: usize = 240;
 const BUS_CHANNELS: usize = 8;
@@ -42,7 +41,7 @@ struct Stats {
     /// Fell behind the writer: jumped to its head.
     video_resyncs: u64,
     audio_chunks: u64,
-    /// Chunks not there in time (silence played).
+    /// Half-second spells with no new audio (the writer stopped or stalled).
     audio_missed: u64,
     audio_resyncs: u64,
     errors: u64,
@@ -284,7 +283,6 @@ fn read_audio(
         .create_flow_reader(id)
         .and_then(|r| r.to_samples_reader())
         .map_err(|e| format!("flow {id}: {e}"))?;
-    let rate = mxl::Rational { numerator: 48_000, denominator: 1 };
     {
         let mut s = stats.lock();
         s.audio_channels = Some(channels);
@@ -296,24 +294,37 @@ fn read_audio(
     let mut chunk = vec![0u8; AUDIO_CHUNK * BUS_CHANNELS * 4];
     // Index just after the last chunk read.
     let mut end: Option<u64> = None;
+    // How long the head has not passed the next chunk.
+    let mut stalled = Duration::ZERO;
+    const POLL: Duration = Duration::from_millis(2);
     while !stop.load(Ordering::Relaxed) {
-        let now = inst.get_current_index(&rate);
-        let latest = now.saturating_sub(AUDIO_DELAY);
+        let head = reader.get_runtime_info().map(|i| i.headIndex).map_err(|e| format!("flow {id}: {e}"))?;
         let want = match end {
-            Some(e) if e + 48_000 >= latest => e + AUDIO_CHUNK as u64,
+            // In step with the writer (within a second either way).
+            Some(e) if e <= head + 48_000 && head.saturating_sub(e) <= 48_000 => e + AUDIO_CHUNK as u64,
             Some(_) => {
                 stats.lock().audio_resyncs += 1;
-                latest
+                head
             }
-            None => latest,
+            None => head,
         };
-        if want > latest {
-            let ns = (want - latest) * 1_000_000_000 / 48_000;
-            std::thread::sleep(Duration::from_nanos(ns.min(20_000_000)));
+        if want > head {
+            // Not written yet. A writer that stopped: the sender's ring runs
+            // dry and plays silence; check now and then that the flow is there.
+            std::thread::sleep(POLL);
+            stalled += POLL;
+            if stalled >= Duration::from_millis(500) {
+                stats.lock().audio_missed += 1;
+                stalled = Duration::ZERO;
+                if !crate::mxl_out::flow_exists(inst, id) {
+                    return Err(format!("flow {id} went away"));
+                }
+            }
             continue;
         }
+        stalled = Duration::ZERO;
         chunk.fill(0);
-        match reader.get_samples(want, AUDIO_CHUNK, Duration::from_millis(5)) {
+        match reader.get_samples_non_blocking(want, AUDIO_CHUNK) {
             Ok(d) => {
                 for ch in 0..d.num_of_channels().min(BUS_CHANNELS) {
                     let (a, b) = d.channel_data(ch).map_err(|e| format!("flow {id}: {e}"))?;
@@ -332,10 +343,8 @@ fn read_audio(
                 continue;
             }
             Err(mxl::Error::OutOfRangeTooEarly) | Err(mxl::Error::Timeout) => {
-                stats.lock().audio_missed += 1;
-                if !crate::mxl_out::flow_exists(inst, id) {
-                    return Err(format!("flow {id} went away"));
-                }
+                std::thread::sleep(POLL);
+                continue;
             }
             Err(e) => return Err(format!("flow {id}: {e}")),
         }
