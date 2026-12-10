@@ -40,6 +40,15 @@ pub fn kinds() -> Value {
         "inputs": [],
         "outputs": ["video", "audio"],
     }));
+    #[cfg(feature = "mxl")]
+    k.push(json!({
+        "kind": "mxl-publish",
+        "label": "MXL publish",
+        "description": "Publishes an input or what an output sends as MXL flows in the shared-memory domain.",
+        "config": { "stream": "in:N (an input) or out:N (what an output sends)" },
+        "inputs": ["stream"],
+        "outputs": [],
+    }));
     Value::Array(k)
 }
 
@@ -53,6 +62,8 @@ fn start(id: &str, kind: &str, config: &Value) -> Result<Box<dyn Module>, String
     match kind {
         #[cfg(feature = "mxl")]
         "mxl-source" => crate::mxl_in::MxlSource::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
+        #[cfg(feature = "mxl")]
+        "mxl-publish" => crate::mxl_out::MxlPublish::start(id, config).map(|m| Box::new(m) as Box<dyn Module>),
         _ => {
             let _ = (&stream, config);
             Err(format!("unknown module kind `{kind}` (this build has: {})", kind_names().join(", ")))
@@ -72,6 +83,8 @@ pub fn check(kind: &str, config: &Value) -> Result<(), String> {
     match kind {
         #[cfg(feature = "mxl")]
         "mxl-source" => crate::mxl_in::MxlSource::check(config),
+        #[cfg(feature = "mxl")]
+        "mxl-publish" => crate::mxl_out::MxlPublish::check(config),
         _ => {
             let _ = config;
             Err(format!("unknown module kind `{kind}`"))

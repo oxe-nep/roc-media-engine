@@ -397,7 +397,8 @@ pub fn flows() -> Result<Value, String> {
             "sample_rate": def["sample_rate"]["numerator"],
             "active": active,
             "head_index": runtime.as_ref().map(|r| r.head_index()),
-            "ours": own.iter().any(|o| o == id),
+            "ours": own.iter().any(|(f, _)| f == id),
+            "publisher": own.iter().find(|(f, _)| f == id).map(|(_, m)| m.clone()),
         }));
     }
     out.sort_by(|a, b| {

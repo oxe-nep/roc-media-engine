@@ -76,6 +76,9 @@ fn load_modules(data_dir: &Path) {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     for m in saved {
+        if roc_st2110::module::exists(&m.id) {
+            continue;
+        }
         if let Err(e) = roc_st2110::module::create(Some(&m.id), &m.kind, m.config) {
             tracing::warn!(module = %m.id, kind = %m.kind, error = %e, "saved module not started");
         }

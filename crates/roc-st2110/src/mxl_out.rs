@@ -1,23 +1,27 @@
-//! MXL output: received ST 2110 inputs, and what senders send (e.g. a
-//! multiviewer), as MXL flows (EBU DMF Media eXchange Layer) in a
-//! shared-memory domain, so other processes on this host can read them
-//! without going through the network (and MXL fabrics can carry them to
-//! another host).
+//! MXL output: the `mxl-publish` module, which publishes a received ST 2110
+//! input (`in:N`) or what a sender sends (`out:N`, e.g. a multiviewer) as MXL
+//! flows (EBU DMF Media eXchange Layer) in a shared-memory domain, so other
+//! processes on this host can read them without going through the network
+//! (and MXL fabrics can carry them to another host). Also the SDK instance
+//! the MXL source ([`crate::mxl_in`]) uses.
 //!
 //! Video goes out as `video/v210` grains, audio as a continuous
 //! `audio/float32` flow. Grain and sample indices come from the RTP
 //! timestamps, unrolled to TAI with the host clock as MXL's timing model
 //! asks, so a reader sees each frame at the time it was captured. The receive
-//! workers only hand over a shared frame reference (or a copy of a 5 ms audio
-//! chunk); converting and writing happen on one thread per input, off the
-//! reserved CPUs.
+//! workers and transmit threads only hand over a shared frame reference (or a
+//! copy of a 5 ms audio chunk), and only while a module publishes them;
+//! converting and writing happen on the module's thread, off the reserved
+//! CPUs. Flow ids depend only on the node and the stream, so they stay the
+//! same across restarts and when a module is removed and added again.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::thread::JoinHandle;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use roc_config::MxlConfig;
 use serde_json::{json, Value};
 
@@ -30,37 +34,93 @@ const MAX_DEVICES: usize = 256;
 const VIDEO_QUEUE: usize = 4;
 const AUDIO_QUEUE: usize = 64;
 
-static WANTED: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
-static INPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
-static OUTPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
-static DOMAIN: OnceLock<String> = OnceLock::new();
-/// The SDK instance on the domain (also used by [`crate::mxl_in`]).
-static INSTANCE: OnceLock<Arc<mxl::MxlInstance>> = OnceLock::new();
+/// What a publish module publishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Published {
+    /// What ST 2110 receiver device N gets.
+    Input(u32),
+    /// What sender device N sends.
+    Output(u32),
+}
+
+impl Published {
+    fn parse(s: &str) -> Option<Published> {
+        let s = s.trim();
+        let (role, n) = s.split_once(':')?;
+        let n: u32 = n.trim().parse().ok().filter(|n| (*n as usize) < MAX_DEVICES)?;
+        match role.trim() {
+            "in" => Some(Published::Input(n)),
+            "out" => Some(Published::Output(n)),
+            _ => None,
+        }
+    }
+
+    fn role(self) -> &'static str {
+        match self {
+            Published::Input(_) => "rx",
+            Published::Output(_) => "tx",
+        }
+    }
+
+    fn device(self) -> u32 {
+        match self {
+            Published::Input(n) | Published::Output(n) => n,
+        }
+    }
+}
+
+impl std::fmt::Display for Published {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Published::Input(n) => write!(f, "in:{n}"),
+            Published::Output(n) => write!(f, "out:{n}"),
+        }
+    }
+}
+
+/// Per device: is its input / its sender's output published? (Checked per
+/// frame on the receive worker / transmit thread.)
+static WANTED_IN: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
+static WANTED_OUT: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
+/// The running publishers, by what they publish (at most one each: the flow
+/// ids depend on it).
+static PUBLISHERS: LazyLock<RwLock<HashMap<Published, Publisher>>> = LazyLock::new(Default::default);
+
+struct Started {
+    instance: Arc<mxl::MxlInstance>,
+    domain: String,
+    seed: String,
+    label_prefix: String,
+}
+
+/// The SDK on the domain, once MXL has started.
+static STARTED: OnceLock<Started> = OnceLock::new();
 
 /// The SDK instance and domain directory, once MXL has started.
 pub(crate) fn instance() -> Option<(Arc<mxl::MxlInstance>, &'static str)> {
-    Some((INSTANCE.get()?.clone(), DOMAIN.get()?.as_str()))
+    STARTED.get().map(|s| (s.instance.clone(), s.domain.as_str()))
 }
 
 /// Does flow `id` exist in the domain?
 pub(crate) fn flow_exists(_inst: &mxl::MxlInstance, id: &str) -> bool {
-    DOMAIN.get().is_some_and(|d| std::path::Path::new(d).join(format!("{id}.mxl-flow")).is_dir())
+    STARTED.get().is_some_and(|s| std::path::Path::new(&s.domain).join(format!("{id}.mxl-flow")).is_dir())
 }
 
-/// Ids of the flows this engine writes.
-pub(crate) fn own_flows() -> Vec<String> {
+/// Flows this engine writes: (flow id, publish module id).
+pub(crate) fn own_flows() -> Vec<(String, String)> {
     let mut ids = Vec::new();
-    for m in [INPUTS.get(), OUTPUTS.get()].into_iter().flatten() {
-        for i in m.values() {
-            let s = i.stats.lock();
-            ids.extend(s.video_flow.clone());
-            ids.extend(s.audio_flow.clone());
+    for p in PUBLISHERS.read().values() {
+        let s = p.stats.lock();
+        for f in [&s.video_flow, &s.audio_flow].into_iter().flatten() {
+            ids.push((f.clone(), p.module.clone()));
         }
     }
     ids
 }
 
-struct Input {
+#[derive(Clone)]
+struct Publisher {
+    module: String,
     tx: SyncSender<Msg>,
     stats: Arc<Mutex<Stats>>,
 }
@@ -87,11 +147,27 @@ struct Stats {
     last_error: Option<String>,
 }
 
-/// Load the SDK, open the domain and start one writer thread per input.
-/// Errors are logged; the engine runs on without MXL.
+/// Load the SDK and open the domain; then the config's `inputs` and `outputs`
+/// become publish modules (`mxl-in-N`, `mxl-out-N`) unless the engine already
+/// restored them. Errors are logged; the engine runs on without MXL.
 pub fn start(cfg: &MxlConfig, seed: &str, label_prefix: &str) {
     if let Err(e) = try_start(cfg, seed, label_prefix) {
-        tracing::error!(error = %e, "MXL output not started");
+        tracing::error!(error = %e, "MXL not started");
+        return;
+    }
+    let wanted = cfg
+        .inputs
+        .iter()
+        .map(|n| (format!("mxl-in-{n}"), Published::Input(*n)))
+        .chain(cfg.outputs.iter().map(|n| (format!("mxl-out-{n}"), Published::Output(*n))));
+    for (id, what) in wanted {
+        let taken = PUBLISHERS.read().contains_key(&what);
+        if taken || crate::module::exists(&id) {
+            continue;
+        }
+        if let Err(e) = crate::module::create(Some(&id), "mxl-publish", json!({ "stream": what.to_string() })) {
+            tracing::warn!(module = %id, error = %e, "MXL publish from the config not started");
+        }
     }
 }
 
@@ -100,56 +176,106 @@ fn try_start(cfg: &MxlConfig, seed: &str, label_prefix: &str) -> anyhow::Result<
     let domain = cfg.domain.to_string_lossy().to_string();
     let api = mxl::load_api(&cfg.library).map_err(|e| anyhow::anyhow!("loading {}: {e}", cfg.library.display()))?;
     let instance = Arc::new(mxl::MxlInstance::new(api, &domain, "").map_err(|e| anyhow::anyhow!("domain {domain}: {e}"))?);
-    let spawn = |role: &'static str, device: u32| -> anyhow::Result<Input> {
-        let (tx, rx) = sync_channel(VIDEO_QUEUE + AUDIO_QUEUE);
-        let stats = Arc::new(Mutex::new(Stats::default()));
-        let w = Writer {
-            device,
-            role,
-            instance: instance.clone(),
-            seed: seed.to_string(),
-            label: format!("{label_prefix} {} {device}", role.to_ascii_uppercase()),
-            stats: stats.clone(),
-            video: None,
-            audio: None,
-        };
-        std::thread::Builder::new()
-            .name(format!("mxl-{role}{device}"))
-            .spawn(move || w.run(rx))?;
-        Ok(Input { tx, stats })
-    };
-    let mut inputs = HashMap::new();
-    for &device in cfg.inputs.iter().filter(|d| (**d as usize) < MAX_DEVICES) {
-        inputs.insert(device, spawn("rx", device)?);
-        WANTED[device as usize].store(true, Ordering::Relaxed);
-    }
-    let mut outputs = HashMap::new();
-    for &device in &cfg.outputs {
-        outputs.insert(device, spawn("tx", device)?);
-    }
-    tracing::info!(domain = %domain, inputs = ?cfg.inputs, outputs = ?cfg.outputs, "MXL output started");
-    let _ = INSTANCE.set(instance);
-    let _ = DOMAIN.set(domain);
-    let _ = INPUTS.set(inputs);
-    let _ = OUTPUTS.set(outputs);
+    tracing::info!(domain = %domain, "MXL started");
+    let _ = STARTED.set(Started { instance, domain, seed: seed.to_string(), label_prefix: label_prefix.to_string() });
     Ok(())
 }
 
-/// Wrap a sender's source so what it sends is also published, if sender
-/// `device` is in `st2110.mxl.outputs`. The wrappers only pass a frame
+/// The `mxl-publish` module: one writer thread for one input or output.
+pub struct MxlPublish {
+    what: Published,
+    stats: Arc<Mutex<Stats>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn stream_arg(config: &Value) -> Result<Published, String> {
+    let s = config["stream"].as_str().ok_or("`stream` is required: `in:N` (an input) or `out:N` (an output)")?;
+    Published::parse(s).ok_or_else(|| format!("`stream` must be `in:N` or `out:N`, not `{s}`"))
+}
+
+impl MxlPublish {
+    /// Config: `{"stream": "in:N" | "out:N"}`.
+    pub fn check(config: &Value) -> Result<(), String> {
+        stream_arg(config).map(|_| ())
+    }
+
+    pub fn start(module: &str, config: &Value) -> Result<MxlPublish, String> {
+        let what = stream_arg(config)?;
+        let mut pubs = PUBLISHERS.write();
+        if let Some(other) = pubs.get(&what) {
+            return Err(format!("{what} is already published by module `{}`", other.module));
+        }
+        let (tx, rx) = sync_channel(VIDEO_QUEUE + AUDIO_QUEUE);
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let w = Writer { what, stats: stats.clone(), video: None, audio: None };
+        let thread = std::thread::Builder::new()
+            .name(format!("mxl-{}{}", what.role(), what.device()))
+            .spawn(move || w.run(rx))
+            .map_err(|e| e.to_string())?;
+        pubs.insert(what, Publisher { module: module.to_string(), tx, stats: stats.clone() });
+        let flag = match what {
+            Published::Input(n) => &WANTED_IN[n as usize],
+            Published::Output(n) => &WANTED_OUT[n as usize],
+        };
+        flag.store(true, Ordering::Relaxed);
+        Ok(MxlPublish { what, stats, thread: Some(thread) })
+    }
+}
+
+impl Drop for MxlPublish {
+    fn drop(&mut self) {
+        let flag = match self.what {
+            Published::Input(n) => &WANTED_IN[n as usize],
+            Published::Output(n) => &WANTED_OUT[n as usize],
+        };
+        flag.store(false, Ordering::Relaxed);
+        // The registry holds the channel's only lasting sender: once it is
+        // gone (and an offer in flight is done) the writer thread ends.
+        PUBLISHERS.write().remove(&self.what);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl crate::module::Module for MxlPublish {
+    fn status(&self) -> Value {
+        let mut v = stats_json(&self.stats.lock());
+        v["stream"] = json!(self.what.to_string());
+        v["domain"] = json!(STARTED.get().map(|s| s.domain.clone()));
+        v["state"] = json!(if STARTED.get().is_none() { "waiting for MXL" } else { "running" });
+        v
+    }
+}
+
+fn send(what: Published, m: Msg, video: bool) {
+    let Some(p) = PUBLISHERS.read().get(&what).cloned() else { return };
+    if let Err(TrySendError::Full(_)) = p.tx.try_send(m) {
+        let mut s = p.stats.lock();
+        if video {
+            s.dropped_video += 1;
+        } else {
+            s.dropped_audio += 1;
+        }
+    }
+}
+
+/// Wrap a sender's source so what it sends can be published (`out:N`). The
+/// wrappers check a flag per frame; while published they pass a frame
 /// reference (or a 5 ms audio chunk) on; the transmit thread never waits.
 pub fn tee(device: u32, media: crate::tx::Media) -> crate::tx::Media {
     use crate::tx::Media;
-    let Some(out) = OUTPUTS.get().and_then(|m| m.get(&device)) else { return media };
+    if device as usize >= MAX_DEVICES {
+        return media;
+    }
     match media {
         Media::Video(pk, src) => {
             let fmt = pk.format().clone();
-            Media::Video(pk, Box::new(VideoTee { inner: src, fmt, tx: out.tx.clone(), stats: out.stats.clone() }))
+            Media::Video(pk, Box::new(VideoTee { inner: src, fmt, device }))
         }
         Media::Audio(pk, src) => {
             let channels = pk.channels();
-            let tee = AudioTee { inner: src, channels, tx: out.tx.clone(), stats: out.stats.clone(), buf: Vec::new(), first: 0 };
-            Media::Audio(pk, Box::new(tee))
+            Media::Audio(pk, Box::new(AudioTee { inner: src, channels, device, buf: Vec::new(), first: 0 }))
         }
     }
 }
@@ -163,17 +289,15 @@ fn rtp_now(rate: u32) -> Option<u32> {
 struct VideoTee {
     inner: Box<dyn crate::tx::VideoSource>,
     fmt: VideoFormat,
-    tx: SyncSender<Msg>,
-    stats: Arc<Mutex<Stats>>,
+    device: u32,
 }
 
 impl crate::tx::VideoSource for VideoTee {
     fn next_frame(&mut self) -> Option<FrameRef> {
         let f = self.inner.next_frame()?;
-        if let Some(rtp_ts) = rtp_now(90_000) {
-            let m = Msg::Video { fmt: self.fmt.clone(), rtp_ts, frame: f.clone() };
-            if let Err(TrySendError::Full(_)) = self.tx.try_send(m) {
-                self.stats.lock().dropped_video += 1;
+        if WANTED_OUT[self.device as usize].load(Ordering::Relaxed) {
+            if let Some(rtp_ts) = rtp_now(90_000) {
+                send(Published::Output(self.device), Msg::Video { fmt: self.fmt.clone(), rtp_ts, frame: f.clone() }, true);
             }
         }
         Some(f)
@@ -186,8 +310,7 @@ const TEE_CHUNK: usize = 240;
 struct AudioTee {
     inner: Box<dyn crate::tx::AudioSource>,
     channels: usize,
-    tx: SyncSender<Msg>,
-    stats: Arc<Mutex<Stats>>,
+    device: u32,
     /// Samples collected (`MON_CHANNELS` interleaved, S32 left-justified).
     buf: Vec<i32>,
     /// Sample index (48 kHz since the TAI epoch) of `buf[0]`.
@@ -197,6 +320,10 @@ struct AudioTee {
 impl crate::tx::AudioSource for AudioTee {
     fn fill(&mut self, first_sample: u64, out: &mut [u8]) {
         self.inner.fill(first_sample, out);
+        if !WANTED_OUT[self.device as usize].load(Ordering::Relaxed) {
+            self.buf.clear();
+            return;
+        }
         let ch = self.channels.max(1);
         let n = out.len() / (3 * ch);
         let have = self.buf.len() / MON_CHANNELS;
@@ -215,69 +342,62 @@ impl crate::tx::AudioSource for AudioTee {
         if self.buf.len() >= TEE_CHUNK * MON_CHANNELS {
             let pcm = std::mem::take(&mut self.buf);
             let m = Msg::Audio { rtp_ts: self.first as u32, rate: 48_000, channels: ch.min(MON_CHANNELS), pcm };
-            if let Err(TrySendError::Full(_)) = self.tx.try_send(m) {
-                self.stats.lock().dropped_audio += 1;
-            }
+            send(Published::Output(self.device), m, false);
         }
     }
 }
 
-/// Is `device` published? (Checked per frame on the receive worker.)
+/// Is input `device` published? (Checked per frame on the receive worker.)
 #[inline]
 pub fn wants(device: u32) -> bool {
-    (device as usize) < MAX_DEVICES && WANTED[device as usize].load(Ordering::Relaxed)
+    (device as usize) < MAX_DEVICES && WANTED_IN[device as usize].load(Ordering::Relaxed)
 }
 
 /// From a receive worker: an assembled frame of `device` and its RTP time.
 pub fn offer_video(device: u32, fmt: &VideoFormat, rtp_ts: u32, frame: &FrameRef) {
-    let Some(i) = INPUTS.get().and_then(|m| m.get(&device)) else { return };
-    let m = Msg::Video { fmt: fmt.clone(), rtp_ts, frame: frame.clone() };
-    if let Err(TrySendError::Full(_)) = i.tx.try_send(m) {
-        i.stats.lock().dropped_video += 1;
-    }
+    send(Published::Input(device), Msg::Video { fmt: fmt.clone(), rtp_ts, frame: frame.clone() }, true);
 }
 
 /// From a receive worker: one audio chunk of `device` (`MON_CHANNELS`
 /// interleaved, S32 left-justified 24-bit, `channels` of them valid).
 pub fn offer_audio(device: u32, rtp_ts: u32, rate: u32, channels: usize, full: &[i32]) {
-    let Some(i) = INPUTS.get().and_then(|m| m.get(&device)) else { return };
-    let m = Msg::Audio { rtp_ts, rate, channels, pcm: full.to_vec() };
-    if let Err(TrySendError::Full(_)) = i.tx.try_send(m) {
-        i.stats.lock().dropped_audio += 1;
-    }
+    send(Published::Input(device), Msg::Audio { rtp_ts, rate, channels, pcm: full.to_vec() }, false);
 }
 
+/// For the graph: the domain and what is published (`inputs`, `outputs`).
 pub fn status_json() -> Value {
-    let Some(inputs) = INPUTS.get() else { return Value::Null };
-    json!({ "domain": DOMAIN.get(), "inputs": stats_list(inputs), "outputs": OUTPUTS.get().map(stats_list).unwrap_or_default() })
+    let Some(st) = STARTED.get() else { return Value::Null };
+    let pubs = PUBLISHERS.read();
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for (what, p) in pubs.iter() {
+        let mut v = stats_json(&p.stats.lock());
+        v["device"] = json!(what.device());
+        v["module"] = json!(p.module);
+        match what {
+            Published::Input(_) => inputs.push(v),
+            Published::Output(_) => outputs.push(v),
+        }
+    }
+    inputs.sort_by_key(|v| v["device"].as_u64());
+    outputs.sort_by_key(|v| v["device"].as_u64());
+    json!({ "domain": st.domain, "inputs": inputs, "outputs": outputs })
 }
 
-fn stats_list(map: &HashMap<u32, Input>) -> Vec<Value> {
-    let mut list: Vec<(u32, Value)> = map
-        .iter()
-        .map(|(d, i)| {
-            let s = i.stats.lock();
-            (
-                *d,
-                json!({
-                    "device": d,
-                    "video_flow": s.video_flow,
-                    "audio_flow": s.audio_flow,
-                    "video_format": s.video_format,
-                    "grains": s.grains,
-                    "grains_repeated_index": s.grains_repeated_index,
-                    "samples": s.samples,
-                    "dropped_video": s.dropped_video,
-                    "dropped_audio": s.dropped_audio,
-                    "untimed": s.untimed,
-                    "errors": s.errors,
-                    "last_error": s.last_error,
-                }),
-            )
-        })
-        .collect();
-    list.sort_by_key(|(d, _)| *d);
-    list.into_iter().map(|(_, v)| v).collect()
+fn stats_json(s: &Stats) -> Value {
+    json!({
+        "video_flow": s.video_flow,
+        "audio_flow": s.audio_flow,
+        "video_format": s.video_format,
+        "grains": s.grains,
+        "grains_repeated_index": s.grains_repeated_index,
+        "samples": s.samples,
+        "dropped_video": s.dropped_video,
+        "dropped_audio": s.dropped_audio,
+        "untimed": s.untimed,
+        "errors": s.errors,
+        "last_error": s.last_error,
+    })
 }
 
 struct VideoFlow {
@@ -296,12 +416,7 @@ struct AudioFlow {
 }
 
 struct Writer {
-    device: u32,
-    /// `rx` (an input) or `tx` (what a sender sends).
-    role: &'static str,
-    instance: Arc<mxl::MxlInstance>,
-    seed: String,
-    label: String,
+    what: Published,
     stats: Arc<Mutex<Stats>>,
     video: Option<VideoFlow>,
     audio: Option<AudioFlow>,
@@ -311,25 +426,35 @@ impl Writer {
     fn run(mut self, rx: Receiver<Msg>) {
         crate::recorder::run_off_reserved_cpus();
         for m in rx {
+            let Some(st) = STARTED.get() else {
+                let mut s = self.stats.lock();
+                s.errors += 1;
+                s.last_error = Some("MXL is not running (st2110.mxl in the config)".into());
+                continue;
+            };
             let r = match m {
-                Msg::Video { fmt, rtp_ts, frame } => self.video(fmt, rtp_ts, &frame),
-                Msg::Audio { rtp_ts, rate, channels, pcm } => self.audio(rtp_ts, rate, channels, &pcm),
+                Msg::Video { fmt, rtp_ts, frame } => self.video(st, fmt, rtp_ts, &frame),
+                Msg::Audio { rtp_ts, rate, channels, pcm } => self.audio(st, rtp_ts, rate, channels, &pcm),
             };
             if let Err(e) = r {
                 let mut s = self.stats.lock();
                 s.errors += 1;
                 let e = e.to_string();
                 if s.last_error.as_deref() != Some(e.as_str()) {
-                    tracing::warn!(role = self.role, device = self.device, error = %e, "MXL write failed");
+                    tracing::warn!(stream = %self.what, error = %e, "MXL write failed");
                     s.last_error = Some(e);
                 }
             }
         }
     }
 
-    fn id(&self, what: &str) -> uuid::Uuid {
+    fn id(&self, st: &Started, what: &str) -> uuid::Uuid {
         let ns = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"urn:x-roc:roc-media-engine:mxl");
-        uuid::Uuid::new_v5(&ns, format!("{}/{}/{}/{what}", self.seed, self.role, self.device).as_bytes())
+        uuid::Uuid::new_v5(&ns, format!("{}/{}/{}/{what}", st.seed, self.what.role(), self.what.device()).as_bytes())
+    }
+
+    fn label(&self, st: &Started) -> String {
+        format!("{} {} {}", st.label_prefix, self.what.role().to_ascii_uppercase(), self.what.device())
     }
 
     /// Capture time (TAI ns) of RTP timestamp `rtp_ts`: the latest time the
@@ -341,10 +466,10 @@ impl Writer {
         Some((now as i128 - age as i128).max(0) as u128)
     }
 
-    fn video(&mut self, fmt: VideoFormat, rtp_ts: u32, frame: &FrameRef) -> anyhow::Result<()> {
+    fn video(&mut self, st: &Started, fmt: VideoFormat, rtp_ts: u32, frame: &FrameRef) -> anyhow::Result<()> {
         if self.video.as_ref().is_none_or(|v| !v.fmt.same_raster(&fmt)) {
             self.video = None;
-            self.video = Some(self.open_video(&fmt)?);
+            self.video = Some(self.open_video(st, &fmt)?);
         }
         let v = self.video.as_mut().expect("opened above");
         let index = match Self::capture_tai(rtp_ts, 90_000) {
@@ -354,7 +479,7 @@ impl Writer {
             }
             None => {
                 self.stats.lock().untimed += 1;
-                self.instance.get_current_index(&v.rate)
+                st.instance.get_current_index(&v.rate)
             }
         };
         if v.last_index.is_some_and(|l| index <= l) {
@@ -371,16 +496,17 @@ impl Writer {
         Ok(())
     }
 
-    fn open_video(&self, fmt: &VideoFormat) -> anyhow::Result<VideoFlow> {
-        let id = self.id("video");
+    fn open_video(&self, st: &Started, fmt: &VideoFormat) -> anyhow::Result<VideoFlow> {
+        let id = self.id(st, "video");
+        let label = self.label(st);
         let (cw, ch) = (fmt.width / 2, fmt.height);
         let def = json!({
             "id": id.to_string(),
-            "description": format!("{} video", self.label),
-            "label": format!("{} video", self.label),
+            "description": format!("{label} video"),
+            "label": format!("{label} video"),
             "format": "urn:x-nmos:format:video",
             "media_type": "video/v210",
-            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{}:Video", self.label)] },
+            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{label}:Video")] },
             "parents": [],
             "grain_rate": { "numerator": fmt.rate_num, "denominator": fmt.rate_den },
             "frame_width": fmt.width,
@@ -394,9 +520,9 @@ impl Writer {
                 { "name": "Cr", "width": cw, "height": ch, "bit_depth": 10 },
             ],
         });
-        let (w, _info, created) = self.instance.create_flow_writer(&def.to_string(), None)?;
+        let (w, _info, created) = st.instance.create_flow_writer(&def.to_string(), None)?;
         let writer = w.to_grain_writer()?;
-        tracing::info!(role = self.role, device = self.device, flow = %id, format = %fmt.describe(), created, "MXL video flow open");
+        tracing::info!(stream = %self.what, flow = %id, format = %fmt.describe(), created, "MXL video flow open");
         let mut s = self.stats.lock();
         s.video_flow = Some(id.to_string());
         s.video_format = Some(fmt.describe());
@@ -408,11 +534,11 @@ impl Writer {
         })
     }
 
-    fn audio(&mut self, rtp_ts: u32, rate: u32, channels: usize, pcm: &[i32]) -> anyhow::Result<()> {
+    fn audio(&mut self, st: &Started, rtp_ts: u32, rate: u32, channels: usize, pcm: &[i32]) -> anyhow::Result<()> {
         let channels = channels.clamp(1, MON_CHANNELS);
         if self.audio.as_ref().is_none_or(|a| a.rate != rate || a.channels != channels) {
             self.audio = None;
-            self.audio = Some(self.open_audio(rate, channels)?);
+            self.audio = Some(self.open_audio(st, rate, channels)?);
         }
         let a = self.audio.as_mut().expect("opened above");
         let count = pcm.len() / MON_CHANNELS;
@@ -423,9 +549,7 @@ impl Writer {
             Some(t) => (t * rate as u128 / 1_000_000_000) as u64,
             None => {
                 self.stats.lock().untimed += 1;
-                a.next.unwrap_or_else(|| {
-                    self.instance.get_current_index(&mxl::Rational { numerator: rate as _, denominator: 1 })
-                })
+                a.next.unwrap_or_else(|| st.instance.get_current_index(&mxl::Rational { numerator: rate as _, denominator: 1 }))
             }
         };
         // Keep the flow contiguous: chunks arrive in order, 240 samples apart.
@@ -454,23 +578,24 @@ impl Writer {
         Ok(())
     }
 
-    fn open_audio(&self, rate: u32, channels: usize) -> anyhow::Result<AudioFlow> {
-        let id = self.id("audio");
+    fn open_audio(&self, st: &Started, rate: u32, channels: usize) -> anyhow::Result<AudioFlow> {
+        let id = self.id(st, "audio");
+        let label = self.label(st);
         let def = json!({
             "id": id.to_string(),
-            "description": format!("{} audio", self.label),
-            "label": format!("{} audio", self.label),
+            "description": format!("{label} audio"),
+            "label": format!("{label} audio"),
             "format": "urn:x-nmos:format:audio",
             "media_type": "audio/float32",
-            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{}:Audio", self.label)] },
+            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{label}:Audio")] },
             "parents": [],
             "sample_rate": { "numerator": rate },
             "channel_count": channels,
             "bit_depth": 32,
         });
-        let (w, _info, created) = self.instance.create_flow_writer(&def.to_string(), None)?;
+        let (w, _info, created) = st.instance.create_flow_writer(&def.to_string(), None)?;
         let writer = w.to_samples_writer()?;
-        tracing::info!(role = self.role, device = self.device, flow = %id, rate, channels, created, "MXL audio flow open");
+        tracing::info!(stream = %self.what, flow = %id, rate, channels, created, "MXL audio flow open");
         self.stats.lock().audio_flow = Some(id.to_string());
         Ok(AudioFlow { rate, channels, writer, next: None })
     }
@@ -662,6 +787,17 @@ mod tests {
         to_v210(&f, &src, &mut dst);
         assert_eq!(v210_comps(&dst, 16), comps);
         assert_eq!(v210_comps(&dst, 18)[16..], [0, 0]);
+    }
+
+    #[test]
+    fn publish_streams_parse() {
+        assert_eq!(Published::parse("in:3"), Some(Published::Input(3)));
+        assert_eq!(Published::parse(" out: 1 "), Some(Published::Output(1)));
+        assert_eq!(Published::parse("module:x"), None);
+        assert_eq!(Published::parse("in:9999"), None);
+        assert_eq!(Published::Input(2).to_string(), "in:2");
+        assert!(MxlPublish::check(&json!({ "stream": "out:1" })).is_ok());
+        assert!(MxlPublish::check(&json!({})).is_err());
     }
 
     #[test]
