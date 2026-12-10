@@ -205,6 +205,7 @@ mod dpdk {
             errlen: usize,
         ) -> c_int;
         fn roc_dpdk_tx_pool(n: u32, port: u16, err: *mut c_char, errlen: usize) -> *mut c_void;
+        fn roc_dpdk_pool_ops(mp: *mut c_void) -> *const c_char;
         fn roc_dpdk_mac(port: u16, mac: *mut u8) -> c_int;
         fn roc_dpdk_tx_stats(port: u16, opackets: *mut u64, oerrors: *mut u64) -> c_int;
         fn roc_dpdk_xstat(port: u16, name: *const c_char, value: *mut u64) -> c_int;
@@ -676,6 +677,8 @@ mod dpdk {
         if pool.is_null() {
             return Err(format!("TX mempool ({n} mbufs): {}", err.text()));
         }
+        // SAFETY: a live pool; the name is a static string in DPDK.
+        let ops = unsafe { CStr::from_ptr(roc_dpdk_pool_ops(pool)) }.to_string_lossy().into_owned();
         let mut macs = Vec::new();
         for &p in ports {
             let mut mac = [0u8; 6];
@@ -710,7 +713,7 @@ mod dpdk {
             up_rx.recv().unwrap_or(Err("transmit thread exited".into()))?;
             threads.push(TxThread { cpu, cmds: tx, busy_ns, last: (0, std::time::Instant::now()), busy_pct: 0.0 });
         }
-        tracing::info!(?cpus, tx_queues, mbufs = n, hardware_pacing = hw, "ST 2110: transmit threads running");
+        tracing::info!(?cpus, tx_queues, mbufs = n, pool = %ops, hardware_pacing = hw, "ST 2110: transmit threads running");
         Ok(TxHandle { threads, placed: Vec::new(), ports: ports.to_vec(), macs })
     }
 

@@ -256,13 +256,27 @@ int roc_dpdk_port_info(uint16_t port, uint64_t *ibytes, uint64_t *obytes, uint64
 
 // ---- transmit ----
 
+// LIFO ("stack"): an allocation gets a buffer freed moments ago, still in
+// cache. The default ring hands out the one freed longest ago: with a pool
+// of hundreds of MB that is a DRAM miss on every header and payload write
+// (a quarter of a transmit core at 32 senders).
 struct rte_mempool *roc_dpdk_tx_pool(uint32_t n, uint16_t port, char *err, size_t errlen)
 {
-    struct rte_mempool *mp = rte_pktmbuf_pool_create("roc_tx", n, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
-                                                     rte_eth_dev_socket_id(port));
+    int socket = rte_eth_dev_socket_id(port);
+    struct rte_mempool *mp = rte_pktmbuf_pool_create_by_ops("roc_tx", n, RTE_MEMPOOL_CACHE_MAX_SIZE, 0,
+                                                            RTE_MBUF_DEFAULT_BUF_SIZE, socket, "stack");
+    if (!mp)
+        mp = rte_pktmbuf_pool_create("roc_tx", n, RTE_MEMPOOL_CACHE_MAX_SIZE, 0, RTE_MBUF_DEFAULT_BUF_SIZE, socket);
     if (!mp)
         set_err(err, errlen, "rte_pktmbuf_pool_create (tx)", NULL, rte_errno);
     return mp;
+}
+
+// The pool's handler ("stack", "ring_mp_mc", ...), for the log.
+const char *roc_dpdk_pool_ops(struct rte_mempool *mp)
+{
+    struct rte_mempool_ops *ops = rte_mempool_get_ops(mp->ops_index);
+    return ops ? ops->name : "?";
 }
 
 // A packet of `len` bytes to fill at *data; sent at `ts` (NIC clock, ns) when
