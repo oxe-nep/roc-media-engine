@@ -1259,6 +1259,22 @@ export interface St2110TransportEdit {
   legs?: { destination_ip?: string; destination_port?: number; rtp_enabled?: boolean }[];
 }
 
+/** The graph view's shared layout, kept by the engine. */
+export interface GraphLayout {
+  /** Node id → top-left position. */
+  positions?: Record<string, { x: number; y: number }>;
+  /** Processing nodes placed but not yet wired to an output. */
+  pending?: { id: string; kind: "tc" | "multiview"; input?: number }[];
+}
+
+export async function fetchGraphLayout(): Promise<GraphLayout> {
+  return jsonOrThrow(await apiFetch("/api/st2110/graph/layout"), "graph layout");
+}
+
+export async function saveGraphLayout(layout: GraphLayout): Promise<GraphLayout> {
+  return jsonOrThrow(await apiFetch("/api/st2110/graph/layout", { method: "PUT", body: JSON.stringify(layout) }), "save graph layout");
+}
+
 export async function fetchSt2110Input(device: number): Promise<St2110InputDetail> {
   return jsonOrThrow(await apiFetch(`/api/st2110/inputs/${device}`), "input");
 }

@@ -33,6 +33,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/st2110/outputs/{device}/delay", put(st2110_output_delay))
         .route("/api/st2110/outputs/{device}/transport", get(st2110_output_transport).patch(st2110_output_transport_set))
         .route("/api/st2110/inputs/{device}", get(st2110_input))
+        .route("/api/st2110/graph/layout", get(st2110_graph_layout).put(st2110_graph_layout_set))
         .route("/api/st2110/channels", axum::routing::post(st2110_channel_add))
         .route("/api/st2110/channels/{id}", put(st2110_channel_update).delete(st2110_channel_remove))
         .route("/api/st2110/channels/{id}/srt-preset", put(st2110_channel_srt_preset))
@@ -1774,6 +1775,20 @@ async fn st2110_channel_remove(State(st): State<AppState>, Path(id): Path<u32>) 
         .map_err(|e| UiError::bad(e.to_string()))?
         .map_err(UiError::bad)?;
     Ok(Json(json!({ "removed": id })))
+}
+
+/// `GET /api/st2110/graph/layout` — node positions etc. of the graph view.
+async fn st2110_graph_layout() -> Json<Value> {
+    Json(crate::ui::st2110::graph_layout())
+}
+
+/// `PUT /api/st2110/graph/layout` — replace the graph view's layout.
+async fn st2110_graph_layout_set(Json(body): Json<Value>) -> Result<Json<Value>, UiError> {
+    tokio::task::spawn_blocking(move || crate::ui::st2110::set_graph_layout(body))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map(Json)
+        .map_err(UiError::bad)
 }
 
 /// `GET /api/st2110/inputs/{device}` — what input `device` receives (SDP, legs).

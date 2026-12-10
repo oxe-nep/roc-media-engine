@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   fetchSt2110Input,
   fetchSt2110OutputTransport,
@@ -11,32 +11,24 @@ import {
 } from "@/lib/api";
 import { useSt2110 } from "./useSt2110";
 
-/** Side panel for a graph node: an input's or an output's transport (legs, SDP). */
-export default function NodeDetails({
-  kind,
-  device,
-  onClose,
-}: {
-  kind: "input" | "output";
-  device: number;
-  onClose: () => void;
-}) {
+/** Side panel shell for a graph node. */
+export function Panel({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   return (
-    <aside className="s2-gpanel" onClick={(e) => e.stopPropagation()}>
+    <aside className="s2-gpanel" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
       <div className="s2-gpanel-head">
-        <div className="s2-panel-title">{kind === "input" ? `RX ${device}` : `TX ${device}`}</div>
+        <div className="s2-panel-title">{title}</div>
         <button type="button" className="s2-btn sm" onClick={onClose} aria-label="Close">
           <i className="fa-solid fa-xmark" aria-hidden />
         </button>
       </div>
-      <div className="s2-gpanel-body">{kind === "input" ? <InputDetails device={device} /> : <OutputDetails device={device} />}</div>
+      <div className="s2-gpanel-body">{children}</div>
     </aside>
   );
 }
 
 const LEG_NAMES = ["Red", "Blue"];
 
-function InputDetails({ device }: { device: number }) {
+export function InputDetails({ device }: { device: number }) {
   const { tick } = useSt2110();
   const [d, setD] = useState<St2110InputDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -92,7 +84,7 @@ function InputDetails({ device }: { device: number }) {
   );
 }
 
-function OutputDetails({ device }: { device: number }) {
+export function OutputDetails({ device }: { device: number }) {
   const [t, setT] = useState<St2110OutputTransport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(() => {

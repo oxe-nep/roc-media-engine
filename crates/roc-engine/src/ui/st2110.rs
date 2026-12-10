@@ -50,8 +50,20 @@ struct Store {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+/// The graph view's layout (node positions, nodes placed but not yet wired),
+/// shared by every browser. Opaque to the engine: a JSON object, size-capped.
+static LAYOUT: OnceLock<(PathBuf, Mutex<Value>)> = OnceLock::new();
+const MAX_LAYOUT_BYTES: usize = 256 * 1024;
+
 /// Load the saved outputs and apply their sources and formats.
 pub fn init(node: Arc<NmosNode>, data_dir: &Path) {
+    let layout_path = data_dir.join("graph-layout.json");
+    let layout = std::fs::read_to_string(&layout_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let _ = LAYOUT.set((layout_path, Mutex::new(layout)));
     let path = data_dir.join("st2110-outputs.json");
     let outputs: BTreeMap<u32, OutputState> = std::fs::read_to_string(&path)
         .ok()
@@ -226,6 +238,29 @@ pub fn outputs_json(orch: &Orchestrator) -> Value {
         })
         .collect();
     json!({ "outputs": outputs, "channels": channels, "inputs": s.node.video_inputs() })
+}
+
+/// The saved graph layout (`{}` if none).
+pub fn graph_layout() -> Value {
+    LAYOUT.get().map(|(_, v)| v.lock().clone()).unwrap_or_else(|| json!({}))
+}
+
+/// Replace the graph layout and save it.
+pub fn set_graph_layout(v: Value) -> Result<Value, String> {
+    let (path, cur) = LAYOUT.get().ok_or("ST 2110 outputs not configured")?;
+    if !v.is_object() {
+        return Err("layout must be a JSON object".into());
+    }
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    if text.len() > MAX_LAYOUT_BYTES {
+        return Err(format!("layout is larger than {} KB", MAX_LAYOUT_BYTES / 1024));
+    }
+    // Held across the write: concurrent saves must not share the temp file.
+    let mut cur = cur.lock();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| format!("save layout: {e}"))?;
+    *cur = v.clone();
+    Ok(v)
 }
 
 /// Input `n`: what its receivers get (transport file, legs).

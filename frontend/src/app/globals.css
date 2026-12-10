@@ -4357,3 +4357,20 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
   font: 600 0.68rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.08em; color: var(--text-muted); }
 .s2-gsdp-head span { margin-right: auto; }
 .s2-gsdp pre { margin: 0; padding: 8px 10px; max-height: 260px; overflow: auto; font: 0.7rem/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text-secondary); white-space: pre; }
+/* Editing: moving nodes, toolbar, pending nodes, confirmations. */
+.s2-graph-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.s2-graph-sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 6px; }
+.s2-graph-add { display: flex; align-items: center; gap: 8px; margin: -4px 0 14px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 2px; font-size: 0.78rem; width: fit-content; }
+.s2-gnode { cursor: grab; touch-action: none; }
+.s2-gnode:hover { border-color: var(--text-muted); }
+.s2-gnode.selected { border-color: var(--accent); }
+.s2-gnode.moving { cursor: grabbing; z-index: 3; opacity: 0.9; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); }
+.s2-gnode.pending { border-style: dashed; background: transparent; }
+.s2-gnode.pending .s2-gnode-title { color: var(--text-secondary); }
+.s2-wire.dashed .s2-wire-line { stroke-dasharray: 4 3; opacity: 0.55; }
+.s2-wire.hl .s2-wire-line { opacity: 1; stroke-width: 2; }
+.s2-wire.faint.hl .s2-wire-line { stroke: var(--accent); opacity: 0.6; }
+.s2-gconfirm { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; font-size: 0.75rem; }
+.s2-gconfirm .s2-gactions { margin-top: 0; }
+.s2-gactions.start { justify-content: flex-start; margin-top: 0; }
+.s2-ginput.wide { width: 200px; }
