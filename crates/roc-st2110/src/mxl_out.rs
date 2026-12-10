@@ -1,0 +1,500 @@
+//! MXL output: received ST 2110 inputs as MXL flows (EBU DMF Media eXchange
+//! Layer) in a shared-memory domain, so other processes on this host can
+//! read them without going through the network.
+//!
+//! Video goes out as `video/v210` grains, audio as a continuous
+//! `audio/float32` flow. Grain and sample indices come from the RTP
+//! timestamps, unrolled to TAI with the host clock as MXL's timing model
+//! asks, so a reader sees each frame at the time it was captured. The receive
+//! workers only hand over a shared frame reference (or a copy of a 5 ms audio
+//! chunk); converting and writing happen on one thread per input, off the
+//! reserved CPUs.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use roc_config::MxlConfig;
+use serde_json::{json, Value};
+
+use crate::audio::MON_CHANNELS;
+use crate::format::VideoFormat;
+use crate::tx::FrameRef;
+
+const MAX_DEVICES: usize = 256;
+/// Frames waiting for the writer thread; more are dropped (and counted).
+const VIDEO_QUEUE: usize = 4;
+const AUDIO_QUEUE: usize = 64;
+
+static WANTED: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
+static INPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
+static DOMAIN: OnceLock<String> = OnceLock::new();
+
+struct Input {
+    tx: SyncSender<Msg>,
+    stats: Arc<Mutex<Stats>>,
+}
+
+enum Msg {
+    Video { fmt: VideoFormat, rtp_ts: u32, frame: FrameRef },
+    Audio { rtp_ts: u32, rate: u32, channels: usize, pcm: Vec<i32> },
+}
+
+#[derive(Default)]
+struct Stats {
+    video_flow: Option<String>,
+    audio_flow: Option<String>,
+    video_format: Option<String>,
+    grains: u64,
+    /// Frames whose grain index was not after the last one written.
+    grains_repeated_index: u64,
+    samples: u64,
+    dropped_video: u64,
+    dropped_audio: u64,
+    /// Frames/chunks without a plausible PTP time: written at "now".
+    untimed: u64,
+    errors: u64,
+    last_error: Option<String>,
+}
+
+/// Load the SDK, open the domain and start one writer thread per input.
+/// Errors are logged; the engine runs on without MXL.
+pub fn start(cfg: &MxlConfig, seed: &str, label_prefix: &str) {
+    if let Err(e) = try_start(cfg, seed, label_prefix) {
+        tracing::error!(error = %e, "MXL output not started");
+    }
+}
+
+fn try_start(cfg: &MxlConfig, seed: &str, label_prefix: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&cfg.domain)?;
+    let domain = cfg.domain.to_string_lossy().to_string();
+    let api = mxl::load_api(&cfg.library).map_err(|e| anyhow::anyhow!("loading {}: {e}", cfg.library.display()))?;
+    let instance = Arc::new(mxl::MxlInstance::new(api, &domain, "").map_err(|e| anyhow::anyhow!("domain {domain}: {e}"))?);
+    let mut inputs = HashMap::new();
+    for &device in &cfg.inputs {
+        if device as usize >= MAX_DEVICES {
+            continue;
+        }
+        let (tx, rx) = sync_channel(VIDEO_QUEUE + AUDIO_QUEUE);
+        let stats = Arc::new(Mutex::new(Stats::default()));
+        let w = Writer {
+            device,
+            instance: instance.clone(),
+            seed: seed.to_string(),
+            label: format!("{label_prefix} RX {device}"),
+            stats: stats.clone(),
+            video: None,
+            audio: None,
+        };
+        std::thread::Builder::new()
+            .name(format!("mxl-rx{device}"))
+            .spawn(move || w.run(rx))?;
+        inputs.insert(device, Input { tx, stats });
+        WANTED[device as usize].store(true, Ordering::Relaxed);
+    }
+    tracing::info!(domain = %domain, inputs = ?cfg.inputs, "MXL output started");
+    let _ = DOMAIN.set(domain);
+    let _ = INPUTS.set(inputs);
+    Ok(())
+}
+
+/// Is `device` published? (Checked per frame on the receive worker.)
+#[inline]
+pub fn wants(device: u32) -> bool {
+    (device as usize) < MAX_DEVICES && WANTED[device as usize].load(Ordering::Relaxed)
+}
+
+/// From a receive worker: an assembled frame of `device` and its RTP time.
+pub fn offer_video(device: u32, fmt: &VideoFormat, rtp_ts: u32, frame: &FrameRef) {
+    let Some(i) = INPUTS.get().and_then(|m| m.get(&device)) else { return };
+    let m = Msg::Video { fmt: fmt.clone(), rtp_ts, frame: frame.clone() };
+    if let Err(TrySendError::Full(_)) = i.tx.try_send(m) {
+        i.stats.lock().dropped_video += 1;
+    }
+}
+
+/// From a receive worker: one audio chunk of `device` (`MON_CHANNELS`
+/// interleaved, S32 left-justified 24-bit, `channels` of them valid).
+pub fn offer_audio(device: u32, rtp_ts: u32, rate: u32, channels: usize, full: &[i32]) {
+    let Some(i) = INPUTS.get().and_then(|m| m.get(&device)) else { return };
+    let m = Msg::Audio { rtp_ts, rate, channels, pcm: full.to_vec() };
+    if let Err(TrySendError::Full(_)) = i.tx.try_send(m) {
+        i.stats.lock().dropped_audio += 1;
+    }
+}
+
+pub fn status_json() -> Value {
+    let Some(inputs) = INPUTS.get() else { return Value::Null };
+    let mut list: Vec<(u32, Value)> = inputs
+        .iter()
+        .map(|(d, i)| {
+            let s = i.stats.lock();
+            (
+                *d,
+                json!({
+                    "device": d,
+                    "video_flow": s.video_flow,
+                    "audio_flow": s.audio_flow,
+                    "video_format": s.video_format,
+                    "grains": s.grains,
+                    "grains_repeated_index": s.grains_repeated_index,
+                    "samples": s.samples,
+                    "dropped_video": s.dropped_video,
+                    "dropped_audio": s.dropped_audio,
+                    "untimed": s.untimed,
+                    "errors": s.errors,
+                    "last_error": s.last_error,
+                }),
+            )
+        })
+        .collect();
+    list.sort_by_key(|(d, _)| *d);
+    json!({ "domain": DOMAIN.get(), "inputs": list.into_iter().map(|(_, v)| v).collect::<Vec<_>>() })
+}
+
+struct VideoFlow {
+    fmt: VideoFormat,
+    writer: mxl::GrainWriter,
+    rate: mxl::Rational,
+    last_index: Option<u64>,
+}
+
+struct AudioFlow {
+    rate: u32,
+    channels: usize,
+    writer: mxl::SamplesWriter,
+    /// Index just after the last sample written.
+    next: Option<u64>,
+}
+
+struct Writer {
+    device: u32,
+    instance: Arc<mxl::MxlInstance>,
+    seed: String,
+    label: String,
+    stats: Arc<Mutex<Stats>>,
+    video: Option<VideoFlow>,
+    audio: Option<AudioFlow>,
+}
+
+impl Writer {
+    fn run(mut self, rx: Receiver<Msg>) {
+        crate::recorder::run_off_reserved_cpus();
+        for m in rx {
+            let r = match m {
+                Msg::Video { fmt, rtp_ts, frame } => self.video(fmt, rtp_ts, &frame),
+                Msg::Audio { rtp_ts, rate, channels, pcm } => self.audio(rtp_ts, rate, channels, &pcm),
+            };
+            if let Err(e) = r {
+                let mut s = self.stats.lock();
+                s.errors += 1;
+                let e = e.to_string();
+                if s.last_error.as_deref() != Some(e.as_str()) {
+                    tracing::warn!(device = self.device, error = %e, "MXL write failed");
+                    s.last_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn id(&self, what: &str) -> uuid::Uuid {
+        let ns = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"urn:x-roc:roc-media-engine:mxl");
+        uuid::Uuid::new_v5(&ns, format!("{}/rx/{}/{what}", self.seed, self.device).as_bytes())
+    }
+
+    /// Capture time (TAI ns) of RTP timestamp `rtp_ts`: the latest time the
+    /// sender's media clock read `rtp_ts`, or `None` if the source is not
+    /// PTP-aligned.
+    fn capture_tai(rtp_ts: u32, rate: u32) -> Option<u128> {
+        let age = crate::clock::media_age_ns(rtp_ts, rate)?;
+        let now = crate::clock::tai_now_ns()?;
+        Some((now as i128 - age as i128).max(0) as u128)
+    }
+
+    fn video(&mut self, fmt: VideoFormat, rtp_ts: u32, frame: &FrameRef) -> anyhow::Result<()> {
+        if self.video.as_ref().is_none_or(|v| !v.fmt.same_raster(&fmt)) {
+            self.video = None;
+            self.video = Some(self.open_video(&fmt)?);
+        }
+        let v = self.video.as_mut().expect("opened above");
+        let index = match Self::capture_tai(rtp_ts, 90_000) {
+            Some(t) => {
+                let period = v.rate.denominator as u128 * 1_000_000_000;
+                ((t * v.rate.numerator as u128 + period / 2) / period) as u64
+            }
+            None => {
+                self.stats.lock().untimed += 1;
+                self.instance.get_current_index(&v.rate)
+            }
+        };
+        if v.last_index.is_some_and(|l| index <= l) {
+            self.stats.lock().grains_repeated_index += 1;
+            return Ok(());
+        }
+        let mut g = v.writer.open_grain(index)?;
+        let slices = g.total_slices();
+        let src = (**frame).as_ref();
+        to_v210(&v.fmt, src, g.payload_mut());
+        g.commit(slices)?;
+        v.last_index = Some(index);
+        self.stats.lock().grains += 1;
+        Ok(())
+    }
+
+    fn open_video(&self, fmt: &VideoFormat) -> anyhow::Result<VideoFlow> {
+        let id = self.id("video");
+        let (cw, ch) = (fmt.width / 2, fmt.height);
+        let def = json!({
+            "id": id.to_string(),
+            "description": format!("{} video", self.label),
+            "label": format!("{} video", self.label),
+            "format": "urn:x-nmos:format:video",
+            "media_type": "video/v210",
+            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{}:Video", self.label)] },
+            "parents": [],
+            "grain_rate": { "numerator": fmt.rate_num, "denominator": fmt.rate_den },
+            "frame_width": fmt.width,
+            "frame_height": fmt.height,
+            "interlace_mode": if fmt.interlaced { "interlaced_tff" } else { "progressive" },
+            "colorspace": match fmt.colorimetry.as_str() { "BT2020" => "BT2020", "BT601" => "BT601", _ => "BT709" },
+            "transfer_characteristic": if fmt.tcs.is_empty() { "SDR" } else { fmt.tcs.as_str() },
+            "components": [
+                { "name": "Y", "width": fmt.width, "height": fmt.height, "bit_depth": 10 },
+                { "name": "Cb", "width": cw, "height": ch, "bit_depth": 10 },
+                { "name": "Cr", "width": cw, "height": ch, "bit_depth": 10 },
+            ],
+        });
+        let (w, _info, created) = self.instance.create_flow_writer(&def.to_string(), None)?;
+        let writer = w.to_grain_writer()?;
+        tracing::info!(device = self.device, flow = %id, format = %fmt.describe(), created, "MXL video flow open");
+        let mut s = self.stats.lock();
+        s.video_flow = Some(id.to_string());
+        s.video_format = Some(fmt.describe());
+        Ok(VideoFlow {
+            fmt: fmt.clone(),
+            writer,
+            rate: mxl::Rational { numerator: fmt.rate_num as _, denominator: fmt.rate_den as _ },
+            last_index: None,
+        })
+    }
+
+    fn audio(&mut self, rtp_ts: u32, rate: u32, channels: usize, pcm: &[i32]) -> anyhow::Result<()> {
+        let channels = channels.clamp(1, MON_CHANNELS);
+        if self.audio.as_ref().is_none_or(|a| a.rate != rate || a.channels != channels) {
+            self.audio = None;
+            self.audio = Some(self.open_audio(rate, channels)?);
+        }
+        let a = self.audio.as_mut().expect("opened above");
+        let count = pcm.len() / MON_CHANNELS;
+        if count == 0 {
+            return Ok(());
+        }
+        let start = match Self::capture_tai(rtp_ts, rate) {
+            Some(t) => (t * rate as u128 / 1_000_000_000) as u64,
+            None => {
+                self.stats.lock().untimed += 1;
+                a.next.unwrap_or_else(|| {
+                    self.instance.get_current_index(&mxl::Rational { numerator: rate as _, denominator: 1 })
+                })
+            }
+        };
+        // Keep the flow contiguous: chunks arrive in order, 240 samples apart.
+        // Follow the computed position unless it is within one chunk of where
+        // the last chunk ended (RTP jitter in the unrolled time).
+        let start = match a.next {
+            Some(n) if start.abs_diff(n) < count as u64 => n,
+            _ => start,
+        };
+        let end = start + count as u64;
+        let mut w = a.writer.open_samples(end, count)?;
+        for ch in 0..channels.min(w.channels()) {
+            let (d1, d2) = w.channel_data_mut(ch)?;
+            let mut i = 0;
+            for d in [d1, d2] {
+                for s in d.chunks_exact_mut(4) {
+                    let v = pcm[i * MON_CHANNELS + ch] as f32 / 2_147_483_648.0;
+                    s.copy_from_slice(&v.to_ne_bytes());
+                    i += 1;
+                }
+            }
+        }
+        w.commit()?;
+        a.next = Some(end);
+        self.stats.lock().samples += count as u64;
+        Ok(())
+    }
+
+    fn open_audio(&self, rate: u32, channels: usize) -> anyhow::Result<AudioFlow> {
+        let id = self.id("audio");
+        let def = json!({
+            "id": id.to_string(),
+            "description": format!("{} audio", self.label),
+            "label": format!("{} audio", self.label),
+            "format": "urn:x-nmos:format:audio",
+            "media_type": "audio/float32",
+            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{}:Audio", self.label)] },
+            "parents": [],
+            "sample_rate": { "numerator": rate },
+            "channel_count": channels,
+            "bit_depth": 32,
+        });
+        let (w, _info, created) = self.instance.create_flow_writer(&def.to_string(), None)?;
+        let writer = w.to_samples_writer()?;
+        tracing::info!(device = self.device, flow = %id, rate, channels, created, "MXL audio flow open");
+        self.stats.lock().audio_flow = Some(id.to_string());
+        Ok(AudioFlow { rate, channels, writer, next: None })
+    }
+}
+
+/// One frame of 2110-20 4:2:2 (UYVP 10-bit or UYVY 8-bit rows, GStreamer
+/// stride) into v210 rows filling `dst` (row stride = `dst.len() / height`).
+///
+/// Both are the same component sequence Cb Y Cr Y …; v210 packs three
+/// 10-bit components into each little-endian 32-bit word, rows padded to
+/// 128 bytes.
+pub fn to_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
+    let h = fmt.height as usize;
+    if h == 0 || dst.len() < h {
+        return;
+    }
+    let dst_stride = dst.len() / h;
+    let src_stride = fmt.stride();
+    let comps = fmt.width as usize * 2;
+    for y in 0..h {
+        let s = src.get(y * src_stride..(y + 1) * src_stride).unwrap_or(&[]);
+        let d = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        if fmt.depth == 8 {
+            row_8(s, d, comps);
+        } else {
+            row_10(s, d, comps);
+        }
+    }
+}
+
+/// UYVP row → v210 row. 3 pgroups (15 bytes, 12 components) → 4 words.
+fn row_10(s: &[u8], d: &mut [u8], comps: usize) {
+    let mut words = d.chunks_exact_mut(4);
+    let mut put = |w: u32| {
+        if let Some(o) = words.next() {
+            o.copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    let blocks = comps / 12;
+    let mut c = [0u32; 12];
+    for b in 0..blocks {
+        let p = &s.get(b * 15..b * 15 + 15).unwrap_or(&[0; 15]);
+        for g in 0..3 {
+            let q = &p[g * 5..g * 5 + 5];
+            let v = (q[0] as u64) << 32 | (q[1] as u64) << 24 | (q[2] as u64) << 16 | (q[3] as u64) << 8 | q[4] as u64;
+            c[g * 4] = (v >> 30) as u32 & 0x3ff;
+            c[g * 4 + 1] = (v >> 20) as u32 & 0x3ff;
+            c[g * 4 + 2] = (v >> 10) as u32 & 0x3ff;
+            c[g * 4 + 3] = v as u32 & 0x3ff;
+        }
+        for k in 0..4 {
+            put(c[k * 3] | c[k * 3 + 1] << 10 | c[k * 3 + 2] << 20);
+        }
+    }
+    // Tail (width not a multiple of 6): remaining pgroups, zero padded.
+    let done = blocks * 12;
+    if done < comps {
+        let mut rest = Vec::with_capacity(12);
+        let mut g = blocks * 3;
+        while rest.len() < comps - done {
+            let q = s.get(g * 5..g * 5 + 5).unwrap_or(&[0; 5]);
+            let v = (q[0] as u64) << 32 | (q[1] as u64) << 24 | (q[2] as u64) << 16 | (q[3] as u64) << 8 | q[4] as u64;
+            rest.extend([(v >> 30) as u32 & 0x3ff, (v >> 20) as u32 & 0x3ff, (v >> 10) as u32 & 0x3ff, v as u32 & 0x3ff]);
+            g += 1;
+        }
+        rest.resize(rest.len().div_ceil(3) * 3, 0);
+        for t in rest.chunks_exact(3) {
+            put(t[0] | t[1] << 10 | t[2] << 20);
+        }
+    }
+}
+
+/// UYVY 8-bit row → v210 row (components scaled to 10 bit).
+fn row_8(s: &[u8], d: &mut [u8], comps: usize) {
+    let mut words = d.chunks_exact_mut(4);
+    let comp = |i: usize| (s.get(i).copied().unwrap_or(0) as u32) << 2;
+    let mut i = 0;
+    while i < comps {
+        let w = comp(i) | if i + 1 < comps { comp(i + 1) << 10 } else { 0 } | if i + 2 < comps { comp(i + 2) << 20 } else { 0 };
+        if let Some(o) = words.next() {
+            o.copy_from_slice(&w.to_le_bytes());
+        }
+        i += 3;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fmt(width: u32, depth: u8) -> VideoFormat {
+        VideoFormat {
+            width,
+            height: 1,
+            rate_num: 50,
+            rate_den: 1,
+            interlaced: false,
+            depth,
+            colorimetry: "BT709".into(),
+            tcs: "SDR".into(),
+        }
+    }
+
+    /// Pack 10-bit components (Cb Y Cr Y …) as 2110-20 UYVP bytes.
+    fn uyvp(c: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for g in c.chunks(4) {
+            let v = (g[0] as u64) << 30 | (g[1] as u64) << 20 | (g[2] as u64) << 10 | g[3] as u64;
+            out.extend_from_slice(&v.to_be_bytes()[3..]);
+        }
+        out
+    }
+
+    fn v210_comps(d: &[u8], n: usize) -> Vec<u32> {
+        d.chunks_exact(4)
+            .flat_map(|w| {
+                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                [w & 0x3ff, (w >> 10) & 0x3ff, (w >> 20) & 0x3ff]
+            })
+            .take(n)
+            .collect()
+    }
+
+    #[test]
+    fn ten_bit_row_keeps_component_order() {
+        let f = fmt(12, 10);
+        let comps: Vec<u32> = (0..24).map(|i| 64 + i * 37).collect();
+        let src = uyvp(&comps);
+        let mut dst = vec![0u8; 128];
+        to_v210(&f, &src, &mut dst);
+        assert_eq!(v210_comps(&dst, 24), comps);
+    }
+
+    #[test]
+    fn width_not_multiple_of_six_is_padded() {
+        let f = fmt(8, 10);
+        let comps: Vec<u32> = (0..16).map(|i| 100 + i).collect();
+        let mut src = uyvp(&comps);
+        src.resize(f.stride(), 0);
+        let mut dst = vec![0u8; 128];
+        to_v210(&f, &src, &mut dst);
+        assert_eq!(v210_comps(&dst, 16), comps);
+        assert_eq!(v210_comps(&dst, 18)[16..], [0, 0]);
+    }
+
+    #[test]
+    fn eight_bit_is_scaled() {
+        let f = fmt(6, 8);
+        let src: Vec<u8> = (0..12).map(|i| 16 + i as u8).collect();
+        let mut dst = vec![0u8; 128];
+        to_v210(&f, &src, &mut dst);
+        let want: Vec<u32> = src.iter().map(|&b| (b as u32) << 2).collect();
+        assert_eq!(v210_comps(&dst, 12), want);
+    }
+}

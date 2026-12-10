@@ -80,6 +80,22 @@ pub struct St2110Config {
     /// hardware pacing (software timing only; not 2110-21 compliant).
     #[serde(default = "default_st2110_tx_pp")]
     pub tx_pp_ns: u32,
+    /// Publish received inputs as MXL flows in a shared-memory domain, for
+    /// other processes on this host. Needs a build with `--features mxl`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mxl: Option<MxlConfig>,
+}
+
+/// MXL (EBU DMF Media eXchange Layer) output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MxlConfig {
+    /// Domain directory, on tmpfs (e.g. `/dev/shm/mxl`). Created if missing.
+    pub domain: PathBuf,
+    /// The MXL SDK shared library (`libmxl.so`), loaded at start.
+    pub library: PathBuf,
+    /// Receiver devices whose video and audio are published.
+    #[serde(default)]
+    pub inputs: Vec<u32>,
 }
 
 fn default_st2110_tx_pp() -> u32 {

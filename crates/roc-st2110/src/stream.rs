@@ -275,6 +275,15 @@ impl VideoDepay {
     }
 }
 
+/// Is `device` published as MXL flows? (Per frame, on the receive worker.)
+#[cfg(feature = "mxl")]
+use crate::mxl_out::wants as mxl_wants;
+#[cfg(not(feature = "mxl"))]
+#[inline]
+fn mxl_wants(_device: u32) -> bool {
+    false
+}
+
 impl Depacketizer for VideoDepay {
     fn push(&mut self, leg: usize, rtp: &[u8]) {
         let sink = &mut self.sink;
@@ -287,11 +296,18 @@ impl Depacketizer for VideoDepay {
             // A sender or a recording uses this input: share the frame (no
             // copy, no work here).
             let rec = crate::recorder::wants(device);
-            if rec || crate::tap::wants_video(device) {
+            let mxl = mxl_wants(device);
+            if rec || mxl || crate::tap::wants_video(device) {
                 let shared = f.buf.share();
-                if rec {
+                if rec || mxl {
                     let r: crate::tx::FrameRef = shared.clone();
-                    crate::recorder::offer_video(device, fmt, f.rtp_ts, &r);
+                    if rec {
+                        crate::recorder::offer_video(device, fmt, f.rtp_ts, &r);
+                    }
+                    #[cfg(feature = "mxl")]
+                    if mxl {
+                        crate::mxl_out::offer_video(device, fmt, f.rtp_ts, &r);
+                    }
                 }
                 crate::tap::offer_video(device, fmt, shared);
             }
@@ -410,6 +426,10 @@ impl Depacketizer for AudioDepay {
             crate::tap::offer_audio(device, &c);
             crate::monitor::offer(device, kept, full);
             crate::recorder::offer_audio(device, ts, full);
+            #[cfg(feature = "mxl")]
+            if mxl_wants(device) {
+                crate::mxl_out::offer_audio(device, ts, rate, kept, full);
+            }
             sink.chunk(ts, c)
         });
     }

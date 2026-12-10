@@ -31,5 +31,7 @@ pub mod gst_sink;
 pub mod gst_source;
 #[cfg(feature = "gst")]
 pub mod playback;
+#[cfg(feature = "mxl")]
+pub mod mxl_out;
 
 pub use service::{check_source, set_sender_format, start, Service};

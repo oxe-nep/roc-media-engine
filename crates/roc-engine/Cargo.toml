@@ -14,6 +14,8 @@ default = []
 gst = ["roc-pipelines/gst", "roc-st2110/gst"]
 # ST 2110 receive via DPDK (Linux, libdpdk). recording-2110 builds with `--features gst,st2110`.
 st2110 = ["roc-st2110/dpdk"]
+# MXL output of ST 2110 inputs (see `st2110.mxl` in the config).
+mxl = ["roc-st2110/mxl"]
 
 [dependencies]
 anyhow.workspace = true

@@ -246,6 +246,9 @@ impl Service {
                 (None, Some(e))
             }
         };
+        if let Some(m) = &cfg.mxl {
+            start_mxl(nmos, m);
+        }
         if !nmos.senders.is_empty() && cfg.tx_cpu.is_none() {
             tracing::error!("nmos.senders configured but st2110.tx_cpu is not set: nothing will be sent");
         }
@@ -659,8 +662,35 @@ impl Service {
             "senders": senders,
             "senders_failed": send_failed,
             "host_interfaces": crate::netif::host_interfaces(),
+            "mxl": mxl_status(),
         })
     }
+}
+
+#[cfg(feature = "mxl")]
+fn start_mxl(nmos: &NmosConfig, m: &roc_config::MxlConfig) {
+    // Same seed as the NMOS ids, so flow ids are stable per host.
+    let seed = nmos.id_seed.clone().unwrap_or_else(|| {
+        std::fs::read_to_string("/etc/hostname")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "roc-media-engine".into())
+    });
+    crate::mxl_out::start(m, &seed, &nmos.node_label);
+}
+
+#[cfg(not(feature = "mxl"))]
+fn start_mxl(_nmos: &NmosConfig, _m: &roc_config::MxlConfig) {
+    tracing::warn!("st2110.mxl is set, but this build has no MXL support (--features mxl)");
+}
+
+#[cfg(feature = "mxl")]
+fn mxl_status() -> Value {
+    crate::mxl_out::status_json()
+}
+
+#[cfg(not(feature = "mxl"))]
+fn mxl_status() -> Value {
+    Value::Null
 }
 
 /// Start the receive path and follow NMOS. Returns once DPDK is up (or failed).
