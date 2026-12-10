@@ -1299,6 +1299,21 @@ export interface ModuleInfo {
     audio_chunks?: number;
     audio_missed?: number;
     audio_resyncs?: number;
+    /** test-signal */
+    frames?: number;
+    pattern?: string;
+    ident?: string;
+    tone?: string | null;
+    /** player (a PlaybackStatus; `state` is the module's, `playback` the player's) */
+    playback?: PlaybackStatus["state"];
+    current?: string | null;
+    items?: PlaybackItem[];
+    index?: number | null;
+    looping?: boolean;
+    position_s?: number | null;
+    duration_s?: number | null;
+    error?: string | null;
+    format?: string;
     /** mxl-publish */
     domain?: string | null;
     grains_repeated_index?: number;
@@ -1353,6 +1368,12 @@ export async function addModule(kind: string, config: Record<string, unknown>): 
 export async function updateModule(id: string, config: Record<string, unknown>): Promise<void> {
   const res = await apiFetch(`/api/st2110/modules/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ config }) });
   await jsonOrThrow(res, "update module");
+}
+
+/** A playback command to player module `id`. */
+export async function sendModulePlayerCmd(id: string, body: PlaybackCmd): Promise<{ id: string; status: PlaybackStatus | null }> {
+  const res = await apiFetch(`/api/st2110/modules/${encodeURIComponent(id)}/player`, { method: "POST", body: JSON.stringify(body) });
+  return jsonOrThrow(res, "player");
 }
 
 export async function removeModule(id: string): Promise<void> {

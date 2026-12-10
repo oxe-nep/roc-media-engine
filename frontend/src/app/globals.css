@@ -4411,6 +4411,10 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
 .s2-mv-src { display: block; margin-bottom: 8px; font: 0.7rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text-secondary); word-break: break-all; }
 /* Modules: key/value rows, and the MXL flow browser. */
 .s2-kv { display: flex; gap: 10px; padding: 2px 0; font-size: 0.75rem; }
+.s2-gform { display: flex; flex-direction: column; gap: 8px; }
+.s2-gform .s2-row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+.s2-gform .s2-row .s2-field { width: 90px; }
+.s2-gform input[type="color"] { width: 60px; height: 28px; padding: 0 2px; }
 .s2-kv > span:first-child { width: 110px; flex-shrink: 0; color: var(--text-muted); }
 .s2-kv code { font-size: 0.7rem; word-break: break-all; }
 .s2-mxl-browser { margin: -4px 0 14px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 2px; font-size: 0.78rem; max-width: 900px; }

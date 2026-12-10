@@ -16,7 +16,10 @@ import {
   fetchGraphLayout,
   fetchModules,
   fetchMxlFlows,
+  fetchPlayoutMedia,
   removeModule,
+  sendModulePlayerCmd,
+  updateModule,
   removeSt2110Channel,
   saveGraphLayout,
   setSt2110OutputDelay,
@@ -26,12 +29,15 @@ import {
   type ModuleInfo,
   type Modules,
   type MxlFlowInfo,
+  type PlayoutMediaItem,
   type St2110Outputs,
   type St2110StatusWithSenders,
 } from "@/lib/api";
 import MvEditor from "./MvEditor";
 import { InputDetails, OutputDetails, Panel } from "./NodeDetails";
+import { PlaybackControls } from "./OutputsView";
 import {
+  FIXED_FORMATS,
   inputStream,
   mvBlock,
   mvDescribe,
@@ -118,6 +124,8 @@ function published(m: ModuleInfo): { role: "in" | "out"; device: number } | null
 function moduleTitle(m: ModuleInfo): string {
   const p = published(m);
   if (p) return `MXL publish · ${p.role === "in" ? "RX" : "TX"} ${p.device}`;
+  if (m.kind === "test-signal") return `Test signal ${m.id}`;
+  if (m.kind === "player") return `Media player ${m.id}`;
   if (m.kind === "mxl-source") {
     const label = m.status.video_label ?? m.status.audio_label;
     return label ? `MXL · ${label.replace(/ (video|audio)$/i, "")}` : `MXL source ${m.id}`;
@@ -200,11 +208,17 @@ function build(
   for (const m of sources) {
     const st = m.status;
     const running = st.state === "running";
-    const what = [m.video_format ?? st.video_format, st.audio_channels ? `${st.audio_channels} ch` : null].filter(Boolean).join(" · ");
+    const fmt = m.video_format ?? st.video_format;
+    const what =
+      m.kind === "test-signal"
+        ? [st.pattern, fmt, st.tone].filter(Boolean).join(" · ")
+        : m.kind === "player"
+          ? [st.playback, st.current, fmt].filter(Boolean).join(" · ")
+          : [fmt, st.audio_channels ? `${st.audio_channels} ch` : null].filter(Boolean).join(" · ");
     nodes.push({
       id: `mod:${m.id}`,
       kind: "module",
-      col: 0,
+      col: m.kind === "mxl-source" ? 0 : 1,
       title: moduleTitle(m),
       sub: running ? what || "running" : (st.last_error ?? st.state ?? "starting"),
       state: running ? "ok" : "warn",
@@ -449,6 +463,8 @@ export default function GraphView() {
   const modList = useMemo(() => mods?.modules ?? [], [mods]);
   const canMxl = !!mods?.kinds.some((k) => k.kind === "mxl-source");
   const canPublish = !!mods?.kinds.some((k) => k.kind === "mxl-publish");
+  const canTest = !!mods?.kinds.some((k) => k.kind === "test-signal");
+  const canPlayer = !!mods?.kinds.some((k) => k.kind === "player");
   /** The module publishing `in:N` / `out:N`, if any. */
   const publisherOf = (stream: string) => modList.find((m) => m.kind === "mxl-publish" && String(m.config.stream ?? "").trim() === stream);
   const publish = (stream: string) => async () => {
@@ -712,6 +728,22 @@ export default function GraphView() {
     setSel(id);
   };
 
+  /** Add a test signal or media player in the outputs' most common format (at `at`, else in its column). */
+  const addGenerator = async (kind: "test-signal" | "player", at?: Pos) => {
+    setError(null);
+    const count = new Map<string, number>();
+    for (const o of outputs?.outputs ?? []) if (FIXED_FORMATS.includes(o.video_format)) count.set(o.video_format, (count.get(o.video_format) ?? 0) + 1);
+    const format = [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "1080i50";
+    try {
+      const { id } = await addModule(kind, { format });
+      reloadMods();
+      if (at) void persist({ ...saved, positions: withSpot(`mod:${id}`, at) });
+      setSel(`mod:${id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   useEffect(() => {
     if (!menu) return;
     const key = (e: KeyboardEvent) => e.key === "Escape" && setMenu(null);
@@ -727,6 +759,8 @@ export default function GraphView() {
       const items: MenuItem[] = [
         { label: "Add multiviewer", icon: "fa-table-cells", run: () => addPending("multiview", at) },
         { label: "Add timecode inserter", icon: "fa-clock", run: () => addPending("tc", at) },
+        ...(canTest ? [{ label: "Add test signal", icon: "fa-tv", run: () => void addGenerator("test-signal", at) }] : []),
+        ...(canPlayer ? [{ label: "Add media player", icon: "fa-film", run: () => void addGenerator("player", at) }] : []),
         ...(canMxl ? [{ label: "Add MXL source…", icon: "fa-right-to-bracket", run: () => setBrowse(at) }] : []),
         { label: "Add channel…", icon: "fa-plus", run: () => setAdding(true) },
         "sep",
@@ -754,7 +788,7 @@ export default function GraphView() {
       items.push("sep", {
         label: "Remove…",
         danger: true,
-        run: ask(`Remove ${n.title}`, n.kind === "mxl" ? "Stops publishing; its flows stay in the domain until the next start." : "Stops reading its flows and removes it.", "Remove", async () => {
+        run: ask(`Remove ${n.title}`, removeText(modList.find((x) => x.id === id)), "Remove", async () => {
           await removeModule(id);
           reloadMods();
           setSel((s) => (s === n.id ? null : s));
@@ -857,6 +891,16 @@ export default function GraphView() {
           <button type="button" className="s2-btn sm" onClick={() => addPending("multiview")}>
             + Multiviewer
           </button>
+          {canTest ? (
+            <button type="button" className="s2-btn sm" onClick={() => void addGenerator("test-signal")}>
+              + Test signal
+            </button>
+          ) : null}
+          {canPlayer ? (
+            <button type="button" className="s2-btn sm" onClick={() => void addGenerator("player")}>
+              + Media player
+            </button>
+          ) : null}
           {canMxl ? (
             <button
               type="button"
@@ -1077,14 +1121,14 @@ function NodePanel({
     const users = outputs.outputs.filter((o) => o.source === `module:${node.module}`).map((o) => `TX ${o.device}`);
     return (
       <Panel title={node.title} onClose={onClose}>
-        {m ? <ModuleDetails m={m} users={users} /> : <p className="s2-muted s2-gpanel-note">Module {node.module} is gone.</p>}
+        {m ? <ModuleDetails m={m} users={users} onSaved={onModules} /> : <p className="s2-muted s2-gpanel-note">Module {node.module} is gone.</p>}
         <section className="s2-gsec">
           {users.length ? (
             <p className="s2-muted s2-gpanel-note">{users.join(", ")} plays this module: give it another source to remove the module.</p>
           ) : (
             <Confirm
               label="Remove"
-              question="Stops reading its flows and removes the module."
+              question={removeText(m)}
               run={() => removeModule(node.module!)}
               onDone={() => {
                 onModules();
@@ -1235,7 +1279,271 @@ function ChannelPanel({ id, name, input, onRemoved }: { id: number; name: string
 }
 
 /** What a module reads and how it is doing. */
-function ModuleDetails({ m, users }: { m: ModuleInfo; users: string[] }) {
+function removeText(m: ModuleInfo | undefined): string {
+  switch (m?.kind) {
+    case "mxl-publish":
+      return "Stops publishing; its flows stay in the domain until the next start.";
+    case "mxl-source":
+      return "Stops reading its flows and removes it.";
+    default:
+      return "Stops it and removes it.";
+  }
+}
+
+function ModuleDetails({ m, users, onSaved }: { m: ModuleInfo; users: string[]; onSaved: () => void }) {
+  if (m.kind === "test-signal") return <TestSignalDetails m={m} users={users} onSaved={onSaved} />;
+  if (m.kind === "player") return <PlayerDetails m={m} users={users} onSaved={onSaved} />;
+  return <MxlSourceDetails m={m} users={users} />;
+}
+
+const PATTERNS: [string, string][] = [
+  ["smpte100", "SMPTE bars 100%"],
+  ["smpte75", "SMPTE bars 75%"],
+  ["smpte", "SMPTE bars (classic)"],
+  ["bar", "Moving bar"],
+  ["colors", "Colour spectrum"],
+  ["gradient", "Grey ramp"],
+  ["zone-plate", "Zone plate"],
+  ["chroma-zone-plate", "Chroma zone plate"],
+  ["checkers-1", "Checkers 1 px"],
+  ["checkers-8", "Checkers 8 px"],
+  ["circular", "Circular"],
+  ["pinwheel", "Pinwheel"],
+  ["spokes", "Spokes"],
+  ["ball", "Moving ball"],
+  ["snow", "Snow"],
+  ["black", "Black"],
+  ["white", "White"],
+  ["red", "Red"],
+  ["green", "Green"],
+  ["blue", "Blue"],
+  ["solid-color", "Solid colour…"],
+];
+
+/** Format select, shared by the generators. Changing it changes the format of outputs playing the module. */
+function FormatField({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <label className="s2-field">
+      Format
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        {FIXED_FORMATS.map((f) => (
+          <option key={f} value={f}>
+            {f}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function onAirNote(users: string[]): string {
+  return users.length ? ` On air on ${users.join(", ")}; a format change switches ${users.length > 1 ? "them" : "it"} too.` : "";
+}
+
+function TestSignalDetails({ m, users, onSaved }: { m: ModuleInfo; users: string[]; onSaved: () => void }) {
+  const st = m.status;
+  const c = m.config as Record<string, unknown>;
+  const init = useMemo(
+    () => ({
+      format: String(c.format ?? "1080i50"),
+      pattern: String(c.pattern ?? "smpte100"),
+      color: String(c.color ?? "#808080"),
+      ident: String(c.ident ?? ""),
+      text: String(c.text ?? ""),
+      clock: c.clock !== false,
+      counter: c.counter !== false,
+      tone: c.tone !== false,
+      tone_hz: Number(c.tone_hz ?? 1000),
+      tone_dbfs: Number(c.tone_dbfs ?? -18),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [JSON.stringify(c)],
+  );
+  const [f, setF] = useState(init);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => setF(init), [init]);
+  const set = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => setF((x) => ({ ...x, [k]: v }));
+  const dirty = JSON.stringify(f) !== JSON.stringify(init);
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await updateModule(m.id, {
+        format: f.format,
+        pattern: f.pattern,
+        ...(f.pattern === "solid-color" ? { color: f.color } : {}),
+        ident: f.ident,
+        ...(f.text.trim() ? { text: f.text } : {}),
+        clock: f.clock,
+        counter: f.counter,
+        tone: f.tone,
+        tone_hz: f.tone_hz,
+        tone_dbfs: f.tone_dbfs,
+      });
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <p className="s2-muted s2-gpanel-note">
+        A test pattern with text and a tone. Wire it to outputs to send it; they take its format.{onAirNote(users)}
+      </p>
+      <section className="s2-gsec s2-gform">
+        <h4>Picture</h4>
+        <FormatField value={f.format} onChange={(v) => set("format", v)} />
+        <label className="s2-field">
+          Pattern
+          <select value={f.pattern} onChange={(e) => set("pattern", e.target.value)}>
+            {PATTERNS.map(([v, l]) => (
+              <option key={v} value={v}>
+                {l}
+              </option>
+            ))}
+          </select>
+        </label>
+        {f.pattern === "solid-color" ? (
+          <label className="s2-field">
+            Colour
+            <input type="color" value={f.color} onChange={(e) => set("color", e.target.value)} />
+          </label>
+        ) : null}
+        <label className="s2-field">
+          Ident (top)
+          <input value={f.ident} maxLength={200} placeholder={`TEST module:${m.id}`} onChange={(e) => set("ident", e.target.value)} />
+        </label>
+        <label className="s2-field">
+          Text (middle)
+          <input value={f.text} maxLength={200} placeholder="none" onChange={(e) => set("text", e.target.value)} />
+        </label>
+        <div className="s2-row">
+          <label className="s2-check">
+            <input type="checkbox" checked={f.clock} onChange={(e) => set("clock", e.target.checked)} /> Clock
+          </label>
+          <label className="s2-check">
+            <input type="checkbox" checked={f.counter} onChange={(e) => set("counter", e.target.checked)} /> Counter
+          </label>
+        </div>
+      </section>
+      <section className="s2-gsec s2-gform">
+        <h4>Sound</h4>
+        <label className="s2-check">
+          <input type="checkbox" checked={f.tone} onChange={(e) => set("tone", e.target.checked)} /> Tone on all 8 channels
+        </label>
+        {f.tone ? (
+          <div className="s2-row">
+            <label className="s2-field">
+              Hz
+              <input type="number" min={20} max={20000} step={1} value={f.tone_hz} onChange={(e) => set("tone_hz", Number(e.target.value))} />
+            </label>
+            <label className="s2-field">
+              dBFS
+              <input type="number" min={-60} max={0} step={1} value={f.tone_dbfs} onChange={(e) => set("tone_dbfs", Number(e.target.value))} />
+            </label>
+          </div>
+        ) : null}
+      </section>
+      <section className="s2-gsec">
+        <div className="s2-row">
+          <button type="button" className="s2-btn primary" disabled={!dirty || busy} onClick={() => void save()}>
+            {busy ? "Applying…" : "Apply"}
+          </button>
+          {dirty ? (
+            <button type="button" className="s2-btn" disabled={busy} onClick={() => setF(init)}>
+              Undo
+            </button>
+          ) : null}
+        </div>
+        {error ? <div className="s2-err">{error}</div> : null}
+      </section>
+      <section className="s2-gsec">
+        <h4>Status</h4>
+        <div className="s2-kv">
+          <span>state</span>
+          <span>{st.state}</span>
+        </div>
+        <div className="s2-kv">
+          <span>format</span>
+          <span>{st.video_format}</span>
+        </div>
+        <div className="s2-kv">
+          <span>frames</span>
+          <span>{st.frames ?? 0}</span>
+        </div>
+        {st.tone ? (
+          <div className="s2-kv">
+            <span>tone</span>
+            <span>
+              {st.tone} · {st.audio_chunks ?? 0} chunks
+            </span>
+          </div>
+        ) : null}
+      </section>
+    </>
+  );
+}
+
+function PlayerDetails({ m, users, onSaved }: { m: ModuleInfo; users: string[]; onSaved: () => void }) {
+  const st = m.status;
+  const [media, setMedia] = useState<PlayoutMediaItem[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    const load = () => fetchPlayoutMedia().then(setMedia).catch(() => {});
+    load();
+    window.addEventListener("roc-library-changed", load);
+    return () => window.removeEventListener("roc-library-changed", load);
+  }, []);
+  const format = String(m.config.format ?? "1080i50");
+  const setFormat = async (v: string) => {
+    setError(null);
+    try {
+      // The playlist stays in the config: the player carries on after the restart.
+      await updateModule(m.id, { ...m.config, format: v });
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  const pb = {
+    state: st.playback ?? "stopped",
+    items: st.items ?? [],
+    index: st.index ?? null,
+    looping: st.looping ?? false,
+    position_s: st.position_s ?? null,
+    duration_s: st.duration_s ?? null,
+    error: st.error ?? null,
+    format: st.format ?? format,
+  };
+  return (
+    <>
+      <p className="s2-muted s2-gpanel-note">
+        Plays files from the media library (sound on channels 1–2). Wire it to outputs to send it; they take its format.{onAirNote(users)}
+      </p>
+      <section className="s2-gsec s2-gform">
+        <FormatField value={format} onChange={(v) => void setFormat(v)} />
+        {error ? <div className="s2-err">{error}</div> : null}
+      </section>
+      <section className="s2-gsec">
+        <h4>Playlist</h4>
+        <PlaybackControls
+          pb={pb}
+          media={media}
+          send={async (body) => {
+            await sendModulePlayerCmd(m.id, body);
+            onSaved();
+          }}
+          idle="Starting…"
+        />
+      </section>
+    </>
+  );
+}
+
+function MxlSourceDetails({ m, users }: { m: ModuleInfo; users: string[] }) {
   const st = m.status;
   const row = (k: string, v: ReactNode) =>
     v == null || v === "" ? null : (

@@ -9,6 +9,8 @@ import {
   setSt2110OutputFormat,
   setSt2110OutputSource,
   updateTcLoop,
+  type PlaybackCmd,
+  type PlaybackStatus,
   type PlayoutMediaItem,
   type St2110ChannelInput,
   type St2110Output,
@@ -158,7 +160,14 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
 
         {kind === "channel" ? <DelayControls o={o} onChanged={refresh} /> : null}
         {kind === "tc" ? <TcControls inputs={inputs} /> : null}
-        {kind === "playback" ? <PlaybackControls o={o} media={media} /> : null}
+        {kind === "playback" ? (
+          <PlaybackControls
+            pb={o.playback}
+            media={media}
+            send={(body) => sendPlaybackCmd(o.device, body)}
+            idle="The player starts when the controller enables this sender."
+          />
+        ) : null}
         {error ? <div className="s2-err">{error}</div> : null}
       </div>
     </article>
@@ -341,9 +350,20 @@ function TcControls({ inputs }: { inputs: St2110ChannelInput[] }) {
   );
 }
 
-function PlaybackControls({ o, media }: { o: St2110Output; media: PlayoutMediaItem[] }) {
+/** A player's playlist and transport: a sender's own player or a player module (`send` reaches it). */
+export function PlaybackControls({
+  pb,
+  media,
+  send,
+  idle,
+}: {
+  pb: PlaybackStatus | null;
+  media: PlayoutMediaItem[];
+  send: (body: PlaybackCmd) => Promise<unknown>;
+  /** Shown while there is no player. */
+  idle: string;
+}) {
   const { refresh } = useSt2110();
-  const pb = o.playback;
   const [list, setList] = useState<string[]>([]);
   const [looping, setLooping] = useState(false);
   const [edited, setEdited] = useState(false);
@@ -358,9 +378,9 @@ function PlaybackControls({ o, media }: { o: St2110Output; media: PlayoutMediaIt
     }
   }, [playingIds, pb?.looping, edited]);
 
-  const cmd = (body: Parameters<typeof sendPlaybackCmd>[1]) => {
+  const cmd = (body: PlaybackCmd) => {
     setError(null);
-    sendPlaybackCmd(o.device, body)
+    send(body)
       .then(() => {
         if (body.cmd === "play") setEdited(false);
         refresh();
@@ -382,7 +402,7 @@ function PlaybackControls({ o, media }: { o: St2110Output; media: PlayoutMediaIt
   };
 
   if (!pb) {
-    return <div className="s2-sub s2-muted">The player starts when the controller enables this sender.</div>;
+    return <div className="s2-sub s2-muted">{idle}</div>;
   }
   const current = pb.index != null ? pb.items[pb.index] : undefined;
   const pct = pb.duration_s && pb.position_s != null ? Math.min(100, (pb.position_s / pb.duration_s) * 100) : 0;
