@@ -207,7 +207,7 @@ impl MxlPublish {
         }
         let (tx, rx) = sync_channel(VIDEO_QUEUE + AUDIO_QUEUE);
         let stats = Arc::new(Mutex::new(Stats::default()));
-        let w = Writer { what, stats: stats.clone(), video: None, audio: None };
+        let w = Writer { what, stats: stats.clone(), videos: Vec::new(), audio: None };
         let thread = std::thread::Builder::new()
             .name(format!("mxl-{}{}", what.role(), what.device()))
             .spawn(move || w.run(rx))
@@ -401,6 +401,7 @@ fn stats_json(s: &Stats) -> Value {
 }
 
 struct VideoFlow {
+    id: uuid::Uuid,
     fmt: VideoFormat,
     writer: mxl::GrainWriter,
     rate: mxl::Rational,
@@ -418,8 +419,22 @@ struct AudioFlow {
 struct Writer {
     what: Published,
     stats: Arc<Mutex<Stats>>,
-    video: Option<VideoFlow>,
+    /// One flow per video format, the one in use first. A format change
+    /// switches flows instead of replacing one: a flow keeps its format for
+    /// life, and readers of the old one (a fabric initiator, another host)
+    /// see it pause and carry on when the format comes back.
+    videos: Vec<VideoFlow>,
     audio: Option<AudioFlow>,
+}
+
+/// Video flows kept open per published stream (formats used lately).
+const MAX_VIDEO_FLOWS: usize = 4;
+
+/// Short name of a raster (`1080p50`, `1080i50`, `720p5994`): it keys the
+/// flow id, so each format has its own flow.
+fn raster_name(fmt: &VideoFormat) -> String {
+    roc_nmos::senders::VideoMode { width: fmt.width, height: fmt.height, rate_num: fmt.rate_num, rate_den: fmt.rate_den, interlaced: fmt.interlaced }
+        .name()
 }
 
 impl Writer {
@@ -467,11 +482,25 @@ impl Writer {
     }
 
     fn video(&mut self, st: &Started, fmt: VideoFormat, rtp_ts: u32, frame: &FrameRef) -> anyhow::Result<()> {
-        if self.video.as_ref().is_none_or(|v| !v.fmt.same_raster(&fmt)) {
-            self.video = None;
-            self.video = Some(self.open_video(st, &fmt)?);
+        // v210 is 10-bit whatever the source depth: one flow per raster.
+        let same = |v: &VideoFlow| raster_name(&v.fmt) == raster_name(&fmt);
+        if !self.videos.first().is_some_and(same) {
+            let v = match self.videos.iter().position(same) {
+                Some(i) => self.videos.remove(i),
+                None => {
+                    self.videos.truncate(MAX_VIDEO_FLOWS - 1);
+                    self.open_video(st, &fmt)?
+                }
+            };
+            tracing::info!(stream = %self.what, flow = %v.id, format = %fmt.describe(), "MXL video flow in use");
+            let mut s = self.stats.lock();
+            s.video_flow = Some(v.id.to_string());
+            s.video_format = Some(fmt.describe());
+            drop(s);
+            self.videos.insert(0, v);
         }
-        let v = self.video.as_mut().expect("opened above");
+        let v = &mut self.videos[0];
+        v.fmt = fmt;
         let index = match Self::capture_tai(rtp_ts, 90_000) {
             Some(t) => {
                 let period = v.rate.denominator as u128 * 1_000_000_000;
@@ -497,8 +526,10 @@ impl Writer {
     }
 
     fn open_video(&self, st: &Started, fmt: &VideoFormat) -> anyhow::Result<VideoFlow> {
-        let id = self.id(st, "video");
-        let label = self.label(st);
+        let raster = raster_name(fmt);
+        let id = self.id(st, &format!("video/{raster}"));
+        let base = self.label(st);
+        let label = format!("{base} {raster}");
         let (cw, ch) = (fmt.width / 2, fmt.height);
         let def = json!({
             "id": id.to_string(),
@@ -506,7 +537,7 @@ impl Writer {
             "label": format!("{label} video"),
             "format": "urn:x-nmos:format:video",
             "media_type": "video/v210",
-            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{label}:Video")] },
+            "tags": { "urn:x-nmos:tag:grouphint/v1.0": [format!("{base}:Video")] },
             "parents": [],
             "grain_rate": { "numerator": fmt.rate_num, "denominator": fmt.rate_den },
             "frame_width": fmt.width,
@@ -523,10 +554,8 @@ impl Writer {
         let (w, _info, created) = st.instance.create_flow_writer(&def.to_string(), None)?;
         let writer = w.to_grain_writer()?;
         tracing::info!(stream = %self.what, flow = %id, format = %fmt.describe(), created, "MXL video flow open");
-        let mut s = self.stats.lock();
-        s.video_flow = Some(id.to_string());
-        s.video_format = Some(fmt.describe());
         Ok(VideoFlow {
+            id,
             fmt: fmt.clone(),
             writer,
             rate: mxl::Rational { numerator: fmt.rate_num as _, denominator: fmt.rate_den as _ },
@@ -787,6 +816,20 @@ mod tests {
         to_v210(&f, &src, &mut dst);
         assert_eq!(v210_comps(&dst, 16), comps);
         assert_eq!(v210_comps(&dst, 18)[16..], [0, 0]);
+    }
+
+    #[test]
+    fn each_raster_has_its_own_name() {
+        let mut f = fmt(1920, 10);
+        f.height = 1080;
+        f.rate_num = 50;
+        f.interlaced = false;
+        assert_eq!(raster_name(&f), "1080p50");
+        f.rate_num = 25;
+        f.interlaced = true;
+        assert_eq!(raster_name(&f), "1080i50");
+        f.depth = 8;
+        assert_eq!(raster_name(&f), "1080i50"); // v210 either way: same flow
     }
 
     #[test]

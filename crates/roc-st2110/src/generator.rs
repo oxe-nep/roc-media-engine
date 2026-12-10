@@ -1,8 +1,8 @@
 //! Generator modules: sources that make media rather than receive it.
 //!
 //! `test-signal`: a test pattern (bars, ramps, zone plate, a solid colour, …)
-//! with an ident, an optional text, the time of day and a running counter, in
-//! a chosen format, and a tone (1 kHz at −18 dBFS unless set) on all eight
+//! with texts, a clock and counters placed and styled freely, in a chosen
+//! format, and a tone (1 kHz at −18 dBFS unless set) on all eight
 //! channels, on the media bus as `module:ID`. Senders that play it take its
 //! format.
 
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::format::VideoFormat;
-use crate::gst_source::{Look, PictureSource, PATTERNS};
+use crate::gst_source::{Look, Overlay, OverlayKind, PictureSource, DEFAULT_CLOCK, FONTS, PATTERNS};
 use crate::module::Module;
 use crate::tap::StreamId;
 
@@ -73,24 +73,30 @@ fn settings(stream: &StreamId, config: &Value) -> Result<Settings, String> {
     if !PATTERNS.contains(&pattern.as_str()) {
         return Err(format!("unknown pattern `{pattern}` (one of {})", PATTERNS.join(", ")));
     }
-    let color = match text("color")? {
-        None => 0x808080,
-        Some(c) => {
-            let h = c.trim().trim_start_matches('#');
-            match u32::from_str_radix(h, 16) {
-                Ok(v) if h.len() == 6 => v,
-                _ => return Err(format!("`color` must be #RRGGBB, not `{c}`")),
+    let color = hex_color(&config["color"], 0x808080).map_err(|e| format!("`color`: {e}"))?;
+    let overlays = match &config["overlays"] {
+        Value::Null => {
+            // Short form: ident, text, clock, counter.
+            let ident = text("ident")?.unwrap_or_else(|| format!("TEST {stream}"));
+            let mut l = Look::standard(&ident);
+            if !flag("clock", true)? {
+                l.overlays.retain(|o| !matches!(o.kind, OverlayKind::Clock(_)));
             }
+            if !flag("counter", true)? {
+                l.overlays.retain(|o| !matches!(o.kind, OverlayKind::Counter(_)));
+            }
+            if let Some(t) = text("text")?.filter(|t| !t.trim().is_empty()) {
+                let mut o = Overlay::new(OverlayKind::Text(t)).at(50.0, 50.0);
+                o.size = 7.0;
+                l.overlays.push(o);
+            }
+            l.overlays
         }
+        Value::Array(list) if list.len() <= MAX_OVERLAYS => list.iter().enumerate().map(|(n, o)| overlay_arg(o).map_err(|e| format!("overlay {}: {e}", n + 1))).collect::<Result<_, _>>()?,
+        Value::Array(_) => return Err(format!("{MAX_OVERLAYS} overlays at most")),
+        _ => return Err("`overlays` must be a list".into()),
     };
-    let look = Look {
-        pattern,
-        color,
-        ident: text("ident")?.unwrap_or_else(|| format!("TEST {stream}")),
-        text: text("text")?.unwrap_or_default(),
-        clock: flag("clock", true)?,
-        counter: flag("counter", true)?,
-    };
+    let look = Look { pattern, color, overlays };
     let tone = if flag("tone", true)? {
         let hz = match &config["tone_hz"] {
             Value::Null => 1000,
@@ -107,6 +113,114 @@ fn settings(stream: &StreamId, config: &Value) -> Result<Settings, String> {
     Ok(Settings { fmt, look, tone })
 }
 
+/// Overlays a test signal can have.
+const MAX_OVERLAYS: usize = 8;
+
+fn hex_color(v: &Value, default: u32) -> Result<u32, String> {
+    match v {
+        Value::Null => Ok(default),
+        Value::String(c) => {
+            let h = c.trim().trim_start_matches('#');
+            match u32::from_str_radix(h, 16) {
+                Ok(v) if h.len() == 6 => Ok(v),
+                _ => Err(format!("colours are #RRGGBB, not `{c}`")),
+            }
+        }
+        _ => Err("colours are #RRGGBB".into()),
+    }
+}
+
+/// One entry of `overlays`: `{"type": "text"|"clock"|"counter", "text",
+/// "format" (clock, strftime), "mode": "time"|"frames" (counter), "size" (% of
+/// the picture height, 1–30), "x", "y" (0–100 %), "color" (#RRGGBB), "font"
+/// (Sans, Serif, Monospace), "bold", "box" (0–100 %), "outline"}`.
+fn overlay_arg(v: &Value) -> Result<Overlay, String> {
+    if !v.is_object() {
+        return Err("must be an object".into());
+    }
+    let s = |k: &str, max: usize| -> Result<Option<String>, String> {
+        match &v[k] {
+            Value::Null => Ok(None),
+            Value::String(t) if t.chars().count() <= max => Ok(Some(t.clone())),
+            Value::String(_) => Err(format!("`{k}` is too long ({max} characters at most)")),
+            _ => Err(format!("`{k}` must be text")),
+        }
+    };
+    let num = |k: &str, lo: f64, hi: f64| -> Result<Option<f64>, String> {
+        match &v[k] {
+            Value::Null => Ok(None),
+            x => x.as_f64().filter(|n| (lo..=hi).contains(n)).map(Some).ok_or_else(|| format!("`{k}` must be {lo}–{hi}")),
+        }
+    };
+    let flag = |k: &str| -> Result<Option<bool>, String> {
+        match &v[k] {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(*b)),
+            _ => Err(format!("`{k}` must be true or false")),
+        }
+    };
+    let kind = match v["type"].as_str().unwrap_or("text") {
+        "text" => OverlayKind::Text(s("text", 200)?.unwrap_or_default()),
+        "clock" => OverlayKind::Clock(s("format", 64)?.filter(|f| !f.trim().is_empty()).unwrap_or_else(|| DEFAULT_CLOCK.into())),
+        "counter" => match v["mode"].as_str().unwrap_or("time") {
+            "time" => OverlayKind::Counter(false),
+            "frames" => OverlayKind::Counter(true),
+            m => return Err(format!("counter `mode` is time or frames, not `{m}`")),
+        },
+        t => return Err(format!("`type` is text, clock or counter, not `{t}`")),
+    };
+    let mut o = Overlay::new(kind);
+    if let Some(n) = num("size", 1.0, 30.0)? {
+        o.size = n;
+    }
+    if let Some(n) = num("x", 0.0, 100.0)? {
+        o.x = n;
+    }
+    if let Some(n) = num("y", 0.0, 100.0)? {
+        o.y = n;
+    }
+    o.color = hex_color(&v["color"], o.color)?;
+    if let Some(f) = s("font", 32)? {
+        if !FONTS.contains(&f.as_str()) {
+            return Err(format!("`font` is one of {}", FONTS.join(", ")));
+        }
+        o.font = f;
+    }
+    if let Some(b) = flag("bold")? {
+        o.bold = b;
+    }
+    if let Some(n) = num("box", 0.0, 100.0)? {
+        o.box_shade = n.round() as u8;
+    }
+    if let Some(b) = flag("outline")? {
+        o.outline = b;
+    }
+    Ok(o)
+}
+
+/// An overlay as config JSON (what the status reports, for editing).
+fn overlay_json(o: &Overlay) -> Value {
+    let mut v = json!({
+        "size": o.size, "x": o.x, "y": o.y, "color": format!("#{:06x}", o.color), "font": o.font,
+        "bold": o.bold, "box": o.box_shade, "outline": o.outline,
+    });
+    match &o.kind {
+        OverlayKind::Text(t) => {
+            v["type"] = json!("text");
+            v["text"] = json!(t);
+        }
+        OverlayKind::Clock(f) => {
+            v["type"] = json!("clock");
+            v["format"] = json!(f);
+        }
+        OverlayKind::Counter(frames) => {
+            v["type"] = json!("counter");
+            v["mode"] = json!(if *frames { "frames" } else { "time" });
+        }
+    }
+    v
+}
+
 /// The `test-signal` module.
 pub struct TestSignal {
     settings: Settings,
@@ -119,9 +233,10 @@ pub struct TestSignal {
 
 impl TestSignal {
     /// Config: `{"format": "1080i50", "depth"?: 8|10, "pattern"?: name,
-    /// "color"?: "#RRGGBB" (solid-color), "ident"?: text, "text"?: text,
-    /// "clock"?: bool, "counter"?: bool, "tone"?: bool, "tone_hz"?: 20–20000,
-    /// "tone_dbfs"?: −60–0}`.
+    /// "color"?: "#RRGGBB" (solid-color), "overlays"?: [...] (see
+    /// [`overlay_arg`]; without it the short form "ident"?, "text"?,
+    /// "clock"?: bool, "counter"?: bool), "tone"?: bool, "tone_hz"?:
+    /// 20–20000, "tone_dbfs"?: −60–0}`.
     pub fn check(config: &Value) -> Result<(), String> {
         settings(&StreamId::Module("check".into()), config).map(|_| ())
     }
@@ -172,7 +287,7 @@ impl Module for TestSignal {
             "state": "running",
             "video_format": s.fmt.describe(),
             "pattern": s.look.pattern,
-            "ident": s.look.ident,
+            "overlays": s.look.overlays.iter().map(overlay_json).collect::<Vec<_>>(),
             "frames": self.frames.load(Ordering::Relaxed),
             "audio_chunks": self.chunks.load(Ordering::Relaxed),
             "audio_channels": s.tone.map(|_| 8),
@@ -264,8 +379,24 @@ mod tests {
     fn settings_are_checked() {
         let ok = json!({ "format": "1080i50", "pattern": "zone-plate", "text": "hi", "clock": false, "tone_hz": 440, "tone_dbfs": -20 });
         let s = settings(&StreamId::Module("t".into()), &ok).unwrap();
-        assert_eq!((s.look.pattern.as_str(), s.look.text.as_str(), s.look.clock, s.tone), ("zone-plate", "hi", false, Some((440, -20.0))));
-        assert_eq!(s.look.ident, "TEST module:t");
+        assert_eq!((s.look.pattern.as_str(), s.tone), ("zone-plate", Some((440, -20.0))));
+        let kinds: Vec<&OverlayKind> = s.look.overlays.iter().map(|o| &o.kind).collect();
+        assert_eq!(
+            kinds,
+            [&OverlayKind::Text("TEST module:t".into()), &OverlayKind::Counter(false), &OverlayKind::Text("hi".into())]
+        );
+        let full = json!({ "format": "1080p50", "overlays": [
+            { "type": "text", "text": "CAM 1", "size": 10, "x": 0, "y": 100, "color": "#ffcc00", "font": "Serif", "bold": false, "box": 0, "outline": false },
+            { "type": "clock", "format": "%H:%M" },
+            { "type": "counter", "mode": "frames" },
+        ]});
+        let o = settings(&StreamId::Module("t".into()), &full).unwrap().look.overlays;
+        assert_eq!((o[0].size, o[0].x, o[0].y, o[0].color, o[0].font.as_str(), o[0].bold, o[0].box_shade, o[0].outline), (10.0, 0.0, 100.0, 0xffcc00, "Serif", false, 0, false));
+        assert_eq!((&o[1].kind, &o[2].kind), (&OverlayKind::Clock("%H:%M".into()), &OverlayKind::Counter(true)));
+        // What the status reports reads back the same.
+        let back: Vec<Value> = o.iter().map(overlay_json).collect();
+        let again = settings(&StreamId::Module("t".into()), &json!({ "format": "1080p50", "overlays": back })).unwrap().look.overlays;
+        assert_eq!(o, again);
         let solid = settings(&StreamId::Module("t".into()), &json!({ "format": "720p50", "pattern": "solid-color", "color": "#00FF80" })).unwrap();
         assert_eq!(solid.look.color, 0x00ff80);
         assert!(settings(&StreamId::Module("t".into()), &json!({ "format": "1080i50", "tone": false })).unwrap().tone.is_none());
@@ -276,6 +407,11 @@ mod tests {
             json!({ "format": "1080i50", "tone_dbfs": 3 }),
             json!({ "format": "1080i50", "clock": "yes" }),
             json!({ "format": "1080i50", "ident": 7 }),
+            json!({ "format": "1080i50", "overlays": [{ "type": "marquee" }] }),
+            json!({ "format": "1080i50", "overlays": [{ "size": 50 }] }),
+            json!({ "format": "1080i50", "overlays": [{ "font": "Comic" }] }),
+            json!({ "format": "1080i50", "overlays": [{ "x": -1 }] }),
+            json!({ "format": "1080i50", "overlays": vec![json!({}); 9] }),
         ] {
             assert!(settings(&StreamId::Module("t".into()), &bad).is_err(), "{bad}");
         }
