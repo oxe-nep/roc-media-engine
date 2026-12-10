@@ -1,0 +1,24 @@
+[package]
+name = "roc-mxl-fabric"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MXL fabrics: send MXL flows to another host (initiator) and take them in (target, the roc-mxl-receiver binary)"
+
+# Not a default workspace member: building it fetches the MXL bindings and
+# needs libclang (bindgen). libmxl.so and libmxl-fabrics.so are loaded at run time.
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+clap.workspace = true
+tracing-subscriber.workspace = true
+libloading = "0.8.9"
+# Pinned to the SDK release whose libraries we load (same source as roc-st2110's).
+mxl = { git = "https://github.com/dmf-mxl/mxl", tag = "v1.1.0", features = ["mxl-not-built"] }
+mxl-sys = { git = "https://github.com/dmf-mxl/mxl", tag = "v1.1.0", features = ["mxl-not-built"] }
+
+[[bin]]
+name = "roc-mxl-receiver"
+path = "src/bin/roc-mxl-receiver.rs"

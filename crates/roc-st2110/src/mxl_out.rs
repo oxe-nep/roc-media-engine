@@ -44,7 +44,7 @@ pub enum Published {
 }
 
 impl Published {
-    fn parse(s: &str) -> Option<Published> {
+    pub(crate) fn parse(s: &str) -> Option<Published> {
         let s = s.trim();
         let (role, n) = s.split_once(':')?;
         let n: u32 = n.trim().parse().ok().filter(|n| (*n as usize) < MAX_DEVICES)?;
@@ -62,7 +62,7 @@ impl Published {
         }
     }
 
-    fn device(self) -> u32 {
+    pub(crate) fn device(self) -> u32 {
         match self {
             Published::Input(n) | Published::Output(n) => n,
         }
@@ -91,6 +91,8 @@ struct Started {
     domain: String,
     seed: String,
     label_prefix: String,
+    library: std::path::PathBuf,
+    fabrics_library: Option<std::path::PathBuf>,
 }
 
 /// The SDK on the domain, once MXL has started.
@@ -99,6 +101,34 @@ static STARTED: OnceLock<Started> = OnceLock::new();
 /// The SDK instance and domain directory, once MXL has started.
 pub(crate) fn instance() -> Option<(Arc<mxl::MxlInstance>, &'static str)> {
     STARTED.get().map(|s| (s.instance.clone(), s.domain.as_str()))
+}
+
+/// The SDK with MXL fabrics (`libmxl-fabrics.so` is loaded on first use).
+pub(crate) fn fabric_sdk() -> Result<roc_mxl_fabric::Sdk, String> {
+    static SDK: OnceLock<Result<roc_mxl_fabric::Sdk, String>> = OnceLock::new();
+    let st = STARTED.get().ok_or("MXL is not running (st2110.mxl in the config)")?;
+    SDK.get_or_init(|| {
+        let r = roc_mxl_fabric::Sdk::load(&st.library, st.fabrics_library.as_deref()).map_err(|e| e.to_string());
+        match &r {
+            Ok(sdk) => tracing::info!(library = %sdk.fab.path.display(), "MXL fabrics loaded"),
+            Err(e) => tracing::error!(error = %e, "MXL fabrics not loaded"),
+        }
+        r
+    })
+    .clone()
+}
+
+/// The flows publish module of `what` writes now: (video, audio), if any.
+pub(crate) fn current_flows(what: Published) -> Option<(Option<String>, Option<String>)> {
+    let pubs = PUBLISHERS.read();
+    let s = pubs.get(&what)?.stats.lock();
+    Some((s.video_flow.clone(), s.audio_flow.clone()))
+}
+
+/// Flow `id`'s definition (JSON) from the domain.
+pub(crate) fn flow_def(id: &str) -> Result<String, String> {
+    let st = STARTED.get().ok_or("MXL is not running")?;
+    st.instance.get_flow_def(id).map_err(|e| format!("flow {id}: {e}"))
 }
 
 /// Does flow `id` exist in the domain?
@@ -177,7 +207,14 @@ fn try_start(cfg: &MxlConfig, seed: &str, label_prefix: &str) -> anyhow::Result<
     let api = mxl::load_api(&cfg.library).map_err(|e| anyhow::anyhow!("loading {}: {e}", cfg.library.display()))?;
     let instance = Arc::new(mxl::MxlInstance::new(api, &domain, "").map_err(|e| anyhow::anyhow!("domain {domain}: {e}"))?);
     tracing::info!(domain = %domain, "MXL started");
-    let _ = STARTED.set(Started { instance, domain, seed: seed.to_string(), label_prefix: label_prefix.to_string() });
+    let _ = STARTED.set(Started {
+        instance,
+        domain,
+        seed: seed.to_string(),
+        label_prefix: label_prefix.to_string(),
+        library: cfg.library.clone(),
+        fabrics_library: cfg.fabrics_library.clone(),
+    });
     Ok(())
 }
 

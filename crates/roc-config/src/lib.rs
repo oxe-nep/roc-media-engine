@@ -93,6 +93,10 @@ pub struct MxlConfig {
     pub domain: PathBuf,
     /// The MXL SDK shared library (`libmxl.so`), loaded at start.
     pub library: PathBuf,
+    /// `libmxl-fabrics.so`, loaded when an `mxl-send` module first starts.
+    /// Default: next to `library`, or `fabrics/ofi/` below it (SDK build tree).
+    #[serde(default)]
+    pub fabrics_library: Option<PathBuf>,
     /// Receiver devices whose video and audio are published.
     #[serde(default)]
     pub inputs: Vec<u32>,

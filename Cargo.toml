@@ -7,6 +7,8 @@ members = [
     "crates/roc-nmos",
     "crates/roc-st2110",
     "crates/roc-engine",
+    # MXL fabrics (needs libclang to build): not a default member.
+    "crates/roc-mxl-fabric",
     "spikes/decklink_nvenc",
     "spikes/list_devices",
 ]

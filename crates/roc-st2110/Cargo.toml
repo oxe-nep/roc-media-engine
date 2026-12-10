@@ -14,7 +14,7 @@ dpdk = []
 gst = ["dep:gstreamer", "dep:gstreamer-app", "roc-pipelines/gst"]
 # Publish received inputs as MXL flows (EBU DMF Media eXchange Layer). libmxl.so is
 # loaded at run time; building needs libclang (bindgen) and fetches the bindings.
-mxl = ["dep:mxl", "dep:uuid"]
+mxl = ["dep:mxl", "dep:uuid", "dep:roc-mxl-fabric"]
 
 [dependencies]
 anyhow.workspace = true
@@ -42,6 +42,8 @@ ab_glyph = "0.2"
 # MXL Rust bindings, pinned to the SDK release whose libmxl.so we load.
 mxl = { git = "https://github.com/dmf-mxl/mxl", tag = "v1.1.0", features = ["mxl-not-built"], optional = true }
 uuid = { workspace = true, features = ["v5"], optional = true }
+# MXL fabrics (send flows to another host).
+roc-mxl-fabric = { path = "../roc-mxl-fabric", optional = true }
 
 [build-dependencies]
 cc = "1"

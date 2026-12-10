@@ -38,6 +38,8 @@ pub mod playback;
 pub mod mxl_in;
 #[cfg(feature = "mxl")]
 pub mod mxl_out;
+#[cfg(feature = "mxl")]
+pub mod mxl_send;
 
 pub use service::{check_source, set_sender_format, start, Service};
 

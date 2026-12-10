@@ -79,6 +79,22 @@ pub fn kinds() -> Value {
         "inputs": ["stream"],
         "outputs": [],
     }));
+    #[cfg(feature = "mxl")]
+    k.push(json!({
+        "kind": "mxl-send",
+        "label": "MXL send",
+        "description": "Sends a stream published to MXL to another host over MXL fabrics (into a roc-mxl-receiver there), following its format.",
+        "config": {
+            "stream": "in:N or out:N (published to MXL)",
+            "receiver": "host:port of the receiver's control port",
+            "node": "local fabric address (the IP on the link), optional",
+            "provider": crate::mxl_send::PROVIDERS,
+            "video": "default true",
+            "audio": "default true",
+        },
+        "inputs": ["stream"],
+        "outputs": [],
+    }));
     Value::Array(k)
 }
 
@@ -98,6 +114,8 @@ fn start(id: &str, kind: &str, config: &Value) -> Result<Box<dyn Module>, String
         "mxl-source" => crate::mxl_in::MxlSource::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
         #[cfg(feature = "mxl")]
         "mxl-publish" => crate::mxl_out::MxlPublish::start(id, config).map(|m| Box::new(m) as Box<dyn Module>),
+        #[cfg(feature = "mxl")]
+        "mxl-send" => crate::mxl_send::MxlSend::start(config).map(|m| Box::new(m) as Box<dyn Module>),
         _ => {
             let _ = (&stream, config);
             Err(format!("unknown module kind `{kind}` (this build has: {})", kind_names().join(", ")))
@@ -123,6 +141,8 @@ pub fn check(kind: &str, config: &Value) -> Result<(), String> {
         "mxl-source" => crate::mxl_in::MxlSource::check(config),
         #[cfg(feature = "mxl")]
         "mxl-publish" => crate::mxl_out::MxlPublish::check(config),
+        #[cfg(feature = "mxl")]
+        "mxl-send" => crate::mxl_send::MxlSend::check(config),
         _ => {
             let _ = config;
             Err(format!("unknown module kind `{kind}`"))
@@ -147,7 +167,11 @@ pub fn create(id: Option<&str>, kind: &str, config: Value) -> Result<String, Str
 }
 
 fn fresh_id(all: &BTreeMap<String, Entry>, kind: &str) -> String {
-    let prefix: String = kind.split('-').filter_map(|w| w.chars().next()).collect();
+    let prefix: String = match kind {
+        // Initials would clash with mxl-source's.
+        "mxl-send" => "send".into(),
+        _ => kind.split('-').filter_map(|w| w.chars().next()).collect(),
+    };
     (1..).map(|n| format!("{prefix}{n}")).find(|id| !all.contains_key(id)).expect("unbounded")
 }
 
