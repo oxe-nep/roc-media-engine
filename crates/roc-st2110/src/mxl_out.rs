@@ -538,27 +538,34 @@ impl Writer {
         }
         let v = &mut self.videos[0];
         v.fmt = fmt;
-        let index = match Self::capture_tai(rtp_ts, 90_000) {
-            Some(t) => {
-                let period = v.rate.denominator as u128 * 1_000_000_000;
-                ((t * v.rate.numerator as u128 + period / 2) / period) as u64
-            }
+        // MXL carries interlaced video as fields (grain rate doubled): a
+        // frame is two grains, top field first, starting on an even index.
+        let fields = if v.fmt.interlaced { 2 } else { 1 };
+        let first = match Self::capture_tai(rtp_ts, 90_000) {
+            Some(t) => frame_index(t, v.fmt.rate_num, v.fmt.rate_den) * fields,
             None => {
                 self.stats.lock().untimed += 1;
-                st.instance.get_current_index(&v.rate)
+                let i = st.instance.get_current_index(&v.rate);
+                i - i % fields
             }
         };
-        if v.last_index.is_some_and(|l| index <= l) {
+        if v.last_index.is_some_and(|l| first <= l) {
             self.stats.lock().grains_repeated_index += 1;
             return Ok(());
         }
-        let mut g = v.writer.open_grain(index)?;
-        let slices = g.total_slices();
         let src = (**frame).as_ref();
-        to_v210(&v.fmt, src, g.payload_mut());
-        g.commit(slices)?;
-        v.last_index = Some(index);
-        self.stats.lock().grains += 1;
+        for k in 0..fields {
+            let mut g = v.writer.open_grain(first + k)?;
+            let slices = g.total_slices();
+            if fields == 2 {
+                to_v210_field(&v.fmt, src, g.payload_mut(), k as usize);
+            } else {
+                to_v210(&v.fmt, src, g.payload_mut());
+            }
+            g.commit(slices)?;
+        }
+        v.last_index = Some(first + fields - 1);
+        self.stats.lock().grains += fields;
         Ok(())
     }
 
@@ -595,7 +602,8 @@ impl Writer {
             id,
             fmt: fmt.clone(),
             writer,
-            rate: mxl::Rational { numerator: fmt.rate_num as _, denominator: fmt.rate_den as _ },
+            // The grain rate: fields per second for interlaced flows.
+            rate: mxl::Rational { numerator: (fmt.rate_num * if fmt.interlaced { 2 } else { 1 }) as _, denominator: fmt.rate_den as _ },
             last_index: None,
         })
     }
@@ -667,6 +675,13 @@ impl Writer {
     }
 }
 
+/// Index of the frame captured at TAI `t` (ns) at `num/den` frames per
+/// second (frames since the epoch, rounded to the nearest).
+fn frame_index(t: u128, num: u32, den: u32) -> u64 {
+    let period = den as u128 * 1_000_000_000;
+    ((t * num as u128 + period / 2) / period) as u64
+}
+
 /// One frame of 2110-20 4:2:2 (UYVP 10-bit or UYVY 8-bit rows, GStreamer
 /// stride) into v210 rows filling `dst` (row stride = `dst.len() / height`).
 ///
@@ -674,16 +689,36 @@ impl Writer {
 /// 10-bit components into each little-endian 32-bit word, rows padded to
 /// 128 bytes.
 pub fn to_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
-    let h = fmt.height as usize;
-    if h == 0 || dst.len() < h {
+    to_v210_rows(fmt, src, dst, None);
+}
+
+/// One field of an interlaced frame into a v210 field grain: `parity` 0 =
+/// the even lines (the top field), 1 = the odd lines. MXL carries
+/// interlaced video as fields, top first for `interlaced_tff`.
+pub fn to_v210_field(fmt: &VideoFormat, src: &[u8], dst: &mut [u8], parity: usize) {
+    to_v210_rows(fmt, src, dst, Some(parity));
+}
+
+/// The frame's rows: all, or every other one from `parity`.
+fn field_rows(h: usize, parity: Option<usize>) -> (usize, impl Iterator<Item = usize>) {
+    let (first, step) = match parity {
+        Some(p) => (p.min(1), 2),
+        None => (0, 1),
+    };
+    ((h.saturating_sub(first)).div_ceil(step), (first..h).step_by(step))
+}
+
+fn to_v210_rows(fmt: &VideoFormat, src: &[u8], dst: &mut [u8], parity: Option<usize>) {
+    let (n, rows) = field_rows(fmt.height as usize, parity);
+    if n == 0 || dst.len() < n {
         return;
     }
-    let dst_stride = dst.len() / h;
+    let dst_stride = dst.len() / n;
     let src_stride = fmt.stride();
     let comps = fmt.width as usize * 2;
-    for y in 0..h {
+    for (i, y) in rows.enumerate() {
         let s = src.get(y * src_stride..src.len().min((y + 1) * src_stride)).unwrap_or(&[]);
-        let d = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        let d = &mut dst[i * dst_stride..(i + 1) * dst_stride];
         if fmt.depth == 8 {
             row_8(s, d, comps);
         } else {
@@ -696,15 +731,25 @@ pub fn to_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
 /// 2110-20 4:2:2 at the format's stride: UYVP 10-bit, or UYVY 8-bit (the
 /// components' top 8 bits). The inverse of [`to_v210`].
 pub fn from_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
-    let h = fmt.height as usize;
-    if h == 0 || src.len() < h {
+    from_v210_rows(fmt, src, dst, None);
+}
+
+/// A v210 field grain into its lines of the frame (`parity` as in
+/// [`to_v210_field`]); the other field's lines are left as they are.
+pub fn from_v210_field(fmt: &VideoFormat, src: &[u8], dst: &mut [u8], parity: usize) {
+    from_v210_rows(fmt, src, dst, Some(parity));
+}
+
+fn from_v210_rows(fmt: &VideoFormat, src: &[u8], dst: &mut [u8], parity: Option<usize>) {
+    let (n, rows) = field_rows(fmt.height as usize, parity);
+    if n == 0 || src.len() < n {
         return;
     }
-    let src_stride = src.len() / h;
+    let src_stride = src.len() / n;
     let dst_stride = fmt.stride();
     let comps = fmt.width as usize * 2;
-    for y in 0..h {
-        let s = &src[y * src_stride..(y + 1) * src_stride];
+    for (i, y) in rows.enumerate() {
+        let s = &src[i * src_stride..(i + 1) * src_stride];
         let Some(d) = dst.get_mut(y * dst_stride..(y + 1) * dst_stride) else { break };
         let mut c = s
             .chunks_exact(4)
@@ -897,6 +942,43 @@ mod tests {
                 assert_eq!(back[r..r + used], src[r..r + used], "width {w} depth {depth} row {y}");
             }
         }
+    }
+
+    #[test]
+    fn fields_split_and_weave_back() {
+        let mut f = fmt(12, 10);
+        f.height = 6;
+        f.rate_num = 25;
+        f.interlaced = true;
+        let src: Vec<u8> = (0..f.frame_bytes()).map(|i| (i * 13 + 5) as u8).collect();
+        let used = 12 / 2 * 5;
+        let mut back = vec![0u8; f.frame_bytes()];
+        for parity in 0..2 {
+            // A field grain holds half the lines, top (even) field first.
+            let mut field = vec![0u8; 128 * 3];
+            to_v210_field(&f, &src, &mut field, parity);
+            let mut line = vec![0u8; 128];
+            let mut one = f.clone();
+            one.height = 1;
+            for i in 0..3 {
+                let y = parity + 2 * i;
+                to_v210(&one, &src[y * f.stride()..(y + 1) * f.stride()], &mut line);
+                assert_eq!(field[i * 128..(i + 1) * 128], line[..], "field {parity} line {i} is frame line {y}");
+            }
+            from_v210_field(&f, &field, &mut back, parity);
+        }
+        for y in 0..6 {
+            let r = y * f.stride();
+            assert_eq!(back[r..r + used], src[r..r + used], "row {y}");
+        }
+    }
+
+    #[test]
+    fn frame_index_rounds_to_nearest() {
+        assert_eq!(frame_index(0, 25, 1), 0);
+        assert_eq!(frame_index(39_000_000, 25, 1), 1);
+        assert_eq!(frame_index(41_000_000, 25, 1), 1);
+        assert_eq!(frame_index(1_000_000_000, 30000, 1001), 30);
     }
 
     #[test]

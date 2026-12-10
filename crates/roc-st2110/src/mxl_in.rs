@@ -217,7 +217,10 @@ fn read_video(
         .create_flow_reader(id)
         .and_then(|r| r.to_grain_reader())
         .map_err(|e| format!("flow {id}: {e}"))?;
-    let period = Duration::from_nanos(1_000_000_000 * fmt.rate_den as u64 / fmt.rate_num as u64);
+    // Interlaced flows carry fields: two grains per frame, top field first
+    // on an even index (the grain rate is twice the frame rate).
+    let fields: u64 = if fmt.interlaced { 2 } else { 1 };
+    let period = Duration::from_nanos(1_000_000_000 * fmt.rate_den as u64 / (fmt.rate_num as u64 * fields));
     let pool = crate::pool::FramePool::new(fmt.frame_bytes());
     pool.prefill(4);
     {
@@ -228,15 +231,30 @@ fn read_video(
         s.last_error = None;
     }
     tracing::info!(flow = %id, format = %fmt.describe(), stream = %stream, "MXL source: reading video");
-    let head = |r: &mxl::GrainReader| r.get_runtime_info().map(|i| i.headIndex).map_err(|e| format!("flow {id}: {e}"));
+    // The latest grain, or for fields the first field of the latest frame.
+    let head = |r: &mxl::GrainReader| {
+        r.get_runtime_info().map(|i| i.headIndex - i.headIndex % fields).map_err(|e| format!("flow {id}: {e}"))
+    };
     let mut next = head(&reader)?;
+    // The frame whose top field is in (interlaced).
+    let mut woven = None;
     while !stop.load(Ordering::Relaxed) {
         match reader.get_complete_grain(next, period * 2) {
             Ok(g) if g.index == next => {
-                let mut buf = pool.get();
-                crate::mxl_out::from_v210(&fmt, g.payload, buf.as_mut());
-                crate::tap::publish_video(stream, &fmt, Arc::new(buf));
-                stats.lock().grains += 1;
+                if fields == 1 {
+                    let mut buf = pool.get();
+                    crate::mxl_out::from_v210(&fmt, g.payload, buf.as_mut());
+                    crate::tap::publish_video(stream, &fmt, Arc::new(buf));
+                    stats.lock().grains += 1;
+                } else if next % 2 == 0 {
+                    let mut buf = pool.get();
+                    crate::mxl_out::from_v210_field(&fmt, g.payload, buf.as_mut(), 0);
+                    woven = Some(buf);
+                } else if let Some(mut buf) = woven.take() {
+                    crate::mxl_out::from_v210_field(&fmt, g.payload, buf.as_mut(), 1);
+                    crate::tap::publish_video(stream, &fmt, Arc::new(buf));
+                    stats.lock().grains += 1;
+                }
                 next += 1;
             }
             // An older grain still in the slot: ours is not written yet.
@@ -244,6 +262,7 @@ fn read_video(
             // A newer one: ours was overwritten (we are behind).
             Ok(_) | Err(mxl::Error::OutOfRangeTooLate) => {
                 stats.lock().video_resyncs += 1;
+                woven = None;
                 next = head(&reader)?;
             }
             Err(mxl::Error::Timeout) | Err(mxl::Error::OutOfRangeTooEarly) => {
@@ -252,7 +271,9 @@ fn read_video(
                 let h = head(&reader)?;
                 if h > next {
                     stats.lock().grains_missed += 1;
-                    next = if h - next > 4 { h } else { next + 1 };
+                    // Skip to the next frame (a half-woven one is dropped).
+                    woven = None;
+                    next = if h - next > 4 * fields { h } else { next + fields - next % fields };
                 }
                 if !crate::mxl_out::flow_exists(inst, id) {
                     return Err(format!("flow {id} went away"));
