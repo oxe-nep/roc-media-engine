@@ -11,6 +11,7 @@ pub mod assembler;
 pub mod audio;
 pub mod clock;
 pub mod format;
+pub mod module;
 pub mod monitor;
 pub mod multiview;
 pub mod pool;
@@ -32,6 +33,16 @@ pub mod gst_source;
 #[cfg(feature = "gst")]
 pub mod playback;
 #[cfg(feature = "mxl")]
+pub mod mxl_in;
+#[cfg(feature = "mxl")]
 pub mod mxl_out;
 
 pub use service::{check_source, set_sender_format, start, Service};
+
+/// Every flow in the MXL domain (the flow browser).
+pub fn mxl_flows() -> Result<serde_json::Value, String> {
+    #[cfg(feature = "mxl")]
+    return mxl_in::flows();
+    #[cfg(not(feature = "mxl"))]
+    Err("this build has no MXL support (--features mxl)".into())
+}

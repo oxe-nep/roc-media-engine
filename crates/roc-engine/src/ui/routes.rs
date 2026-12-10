@@ -34,6 +34,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/st2110/outputs/{device}/transport", get(st2110_output_transport).patch(st2110_output_transport_set))
         .route("/api/st2110/inputs/{device}", get(st2110_input))
         .route("/api/st2110/graph/layout", get(st2110_graph_layout).put(st2110_graph_layout_set))
+        .route("/api/st2110/modules", get(st2110_modules).post(st2110_module_add))
+        .route("/api/st2110/modules/{id}", put(st2110_module_update).delete(st2110_module_remove))
+        .route("/api/st2110/mxl/flows", get(st2110_mxl_flows))
         .route("/api/st2110/channels", axum::routing::post(st2110_channel_add))
         .route("/api/st2110/channels/{id}", put(st2110_channel_update).delete(st2110_channel_remove))
         .route("/api/st2110/channels/{id}/srt-preset", put(st2110_channel_srt_preset))
@@ -1794,6 +1797,56 @@ async fn st2110_graph_layout_set(Json(body): Json<Value>) -> Result<Json<Value>,
 /// `GET /api/st2110/inputs/{device}` — what input `device` receives (SDP, legs).
 async fn st2110_input(Path(device): Path<u32>) -> Result<Json<Value>, UiError> {
     crate::ui::st2110::input_json(device).map(Json).map_err(UiError::bad)
+}
+
+/// `GET /api/st2110/modules` — module kinds and running modules.
+async fn st2110_modules() -> Json<Value> {
+    Json(crate::ui::st2110::modules_json())
+}
+
+#[derive(Debug, Deserialize)]
+struct ModuleBody {
+    kind: Option<String>,
+    id: Option<String>,
+    #[serde(default)]
+    config: Value,
+}
+
+/// `POST /api/st2110/modules` — `{kind, config, id?}`: start a module.
+async fn st2110_module_add(Json(body): Json<ModuleBody>) -> Result<Json<Value>, UiError> {
+    let kind = body.kind.ok_or_else(|| UiError::bad("`kind` is required"))?;
+    let id = tokio::task::spawn_blocking(move || crate::ui::st2110::add_module(body.id.as_deref(), &kind, body.config))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "id": id })))
+}
+
+/// `PUT /api/st2110/modules/{id}` — `{config}`: reconfigure a module.
+async fn st2110_module_update(Path(id): Path<String>, Json(body): Json<ModuleBody>) -> Result<Json<Value>, UiError> {
+    tokio::task::spawn_blocking(move || crate::ui::st2110::update_module(&id, body.config))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `DELETE /api/st2110/modules/{id}` — stop and remove a module.
+async fn st2110_module_remove(Path(id): Path<String>) -> Result<Json<Value>, UiError> {
+    tokio::task::spawn_blocking(move || crate::ui::st2110::remove_module(&id))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// `GET /api/st2110/mxl/flows` — every flow in the MXL domain.
+async fn st2110_mxl_flows() -> Result<Json<Value>, UiError> {
+    tokio::task::spawn_blocking(crate::ui::st2110::mxl_flows_json)
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map(Json)
+        .map_err(UiError::bad)
 }
 
 /// `GET /api/st2110/outputs/{device}/transport` — the output's senders: legs and SDP.

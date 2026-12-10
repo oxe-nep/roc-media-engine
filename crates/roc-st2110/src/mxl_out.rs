@@ -34,6 +34,31 @@ static WANTED: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MA
 static INPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
 static OUTPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
 static DOMAIN: OnceLock<String> = OnceLock::new();
+/// The SDK instance on the domain (also used by [`crate::mxl_in`]).
+static INSTANCE: OnceLock<Arc<mxl::MxlInstance>> = OnceLock::new();
+
+/// The SDK instance and domain directory, once MXL has started.
+pub(crate) fn instance() -> Option<(Arc<mxl::MxlInstance>, &'static str)> {
+    Some((INSTANCE.get()?.clone(), DOMAIN.get()?.as_str()))
+}
+
+/// Does flow `id` exist in the domain?
+pub(crate) fn flow_exists(_inst: &mxl::MxlInstance, id: &str) -> bool {
+    DOMAIN.get().is_some_and(|d| std::path::Path::new(d).join(format!("{id}.mxl-flow")).is_dir())
+}
+
+/// Ids of the flows this engine writes.
+pub(crate) fn own_flows() -> Vec<String> {
+    let mut ids = Vec::new();
+    for m in [INPUTS.get(), OUTPUTS.get()].into_iter().flatten() {
+        for i in m.values() {
+            let s = i.stats.lock();
+            ids.extend(s.video_flow.clone());
+            ids.extend(s.audio_flow.clone());
+        }
+    }
+    ids
+}
 
 struct Input {
     tx: SyncSender<Msg>,
@@ -103,6 +128,7 @@ fn try_start(cfg: &MxlConfig, seed: &str, label_prefix: &str) -> anyhow::Result<
         outputs.insert(device, spawn("tx", device)?);
     }
     tracing::info!(domain = %domain, inputs = ?cfg.inputs, outputs = ?cfg.outputs, "MXL output started");
+    let _ = INSTANCE.set(instance);
     let _ = DOMAIN.set(domain);
     let _ = INPUTS.set(inputs);
     let _ = OUTPUTS.set(outputs);
@@ -475,6 +501,54 @@ pub fn to_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// v210 rows (`src`, row stride = `src.len() / height`) into one frame of
+/// 2110-20 4:2:2 at the format's stride: UYVP 10-bit, or UYVY 8-bit (the
+/// components' top 8 bits). The inverse of [`to_v210`].
+pub fn from_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
+    let h = fmt.height as usize;
+    if h == 0 || src.len() < h {
+        return;
+    }
+    let src_stride = src.len() / h;
+    let dst_stride = fmt.stride();
+    let comps = fmt.width as usize * 2;
+    for y in 0..h {
+        let s = &src[y * src_stride..(y + 1) * src_stride];
+        let Some(d) = dst.get_mut(y * dst_stride..(y + 1) * dst_stride) else { break };
+        let mut c = s
+            .chunks_exact(4)
+            .flat_map(|w| {
+                let w = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                [w & 0x3ff, (w >> 10) & 0x3ff, (w >> 20) & 0x3ff]
+            })
+            .take(comps);
+        if fmt.depth == 8 {
+            for (o, v) in d.iter_mut().zip(c) {
+                *o = (v >> 2) as u8;
+            }
+            continue;
+        }
+        for g in d.chunks_exact_mut(5) {
+            let mut q = [0u64; 4];
+            let mut n = 0;
+            for v in q.iter_mut() {
+                match c.next() {
+                    Some(x) => {
+                        *v = x as u64;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            if n == 0 {
+                break;
+            }
+            let v = q[0] << 30 | q[1] << 20 | q[2] << 10 | q[3];
+            g.copy_from_slice(&v.to_be_bytes()[3..]);
+        }
+    }
+}
+
 /// UYVP row → v210 row. 3 pgroups (15 bytes, 12 components) → 4 words.
 fn row_10(s: &[u8], d: &mut [u8], comps: usize) {
     let mut words = d.chunks_exact_mut(4);
@@ -588,6 +662,25 @@ mod tests {
         to_v210(&f, &src, &mut dst);
         assert_eq!(v210_comps(&dst, 16), comps);
         assert_eq!(v210_comps(&dst, 18)[16..], [0, 0]);
+    }
+
+    #[test]
+    fn from_v210_inverts_to_v210() {
+        for (w, depth) in [(12, 10), (8, 10), (1920, 10), (6, 8)] {
+            let mut f = fmt(w, depth);
+            f.height = 2;
+            let src: Vec<u8> = (0..f.frame_bytes()).map(|i| (i * 7 + 3) as u8).collect();
+            let row = (w as usize).div_ceil(48) * 128;
+            let mut v210 = vec![0u8; row * 2];
+            to_v210(&f, &src, &mut v210);
+            let mut back = vec![0u8; f.frame_bytes()];
+            from_v210(&f, &v210, &mut back);
+            let used = if depth == 8 { w as usize * 2 } else { w as usize / 2 * 5 };
+            for y in 0..2 {
+                let r = y * f.stride();
+                assert_eq!(back[r..r + used], src[r..r + used], "width {w} depth {depth} row {y}");
+            }
+        }
     }
 
     #[test]

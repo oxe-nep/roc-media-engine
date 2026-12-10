@@ -1,0 +1,180 @@
+//! Modules: the building blocks of the node's media graph.
+//!
+//! A module is an instance of a kind (an MXL source, later a multiviewer, a
+//! timecode inserter, …) with a JSON config. It publishes what it produces
+//! on the media bus as stream `module:ID` ([`crate::tap`]), where senders and
+//! other modules subscribe. The registry creates, reconfigures and removes
+//! modules at runtime; the engine keeps the list so it survives a restart.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+use crate::tap::StreamId;
+
+/// A running module. Dropping it stops it.
+pub trait Module: Send {
+    /// What it is doing (counters, errors), for the API.
+    fn status(&self) -> Value;
+}
+
+struct Entry {
+    kind: String,
+    config: Value,
+    module: Box<dyn Module>,
+}
+
+static MODULES: LazyLock<Mutex<BTreeMap<String, Entry>>> = LazyLock::new(Default::default);
+
+/// Kinds this build can create.
+pub fn kinds() -> Value {
+    let mut k = Vec::new();
+    #[cfg(feature = "mxl")]
+    k.push(json!({
+        "kind": "mxl-source",
+        "label": "MXL source",
+        "description": "Reads an MXL video flow and/or audio flow from the shared-memory domain.",
+        "config": { "video": "flow id (video/v210), optional", "audio": "flow id (audio/float32), optional" },
+        "inputs": [],
+        "outputs": ["video", "audio"],
+    }));
+    Value::Array(k)
+}
+
+/// Module ids: 1–32 of `A-Z a-z 0-9 - _`.
+pub fn valid_id(id: &str) -> bool {
+    (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn start(id: &str, kind: &str, config: &Value) -> Result<Box<dyn Module>, String> {
+    let stream = StreamId::Module(id.to_string());
+    match kind {
+        #[cfg(feature = "mxl")]
+        "mxl-source" => crate::mxl_in::MxlSource::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
+        _ => {
+            let _ = (&stream, config);
+            Err(format!("unknown module kind `{kind}` (this build has: {})", kind_names().join(", ")))
+        }
+    }
+}
+
+fn kind_names() -> Vec<String> {
+    kinds()
+        .as_array()
+        .map(|a| a.iter().filter_map(|k| k["kind"].as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+/// Check a config without starting anything.
+pub fn check(kind: &str, config: &Value) -> Result<(), String> {
+    match kind {
+        #[cfg(feature = "mxl")]
+        "mxl-source" => crate::mxl_in::MxlSource::check(config),
+        _ => {
+            let _ = config;
+            Err(format!("unknown module kind `{kind}`"))
+        }
+    }
+}
+
+/// Create module `id` (a fresh one if `None`) of `kind`. Returns its id.
+pub fn create(id: Option<&str>, kind: &str, config: Value) -> Result<String, String> {
+    check(kind, &config)?;
+    let mut all = MODULES.lock();
+    let id = match id {
+        Some(id) if !valid_id(id) => return Err(format!("bad module id `{id}`")),
+        Some(id) if all.contains_key(id) => return Err(format!("module `{id}` exists")),
+        Some(id) => id.to_string(),
+        None => fresh_id(&all, kind),
+    };
+    let module = start(&id, kind, &config)?;
+    tracing::info!(module = %id, kind, "module started");
+    all.insert(id.clone(), Entry { kind: kind.to_string(), config, module });
+    Ok(id)
+}
+
+fn fresh_id(all: &BTreeMap<String, Entry>, kind: &str) -> String {
+    let prefix: String = kind.split('-').filter_map(|w| w.chars().next()).collect();
+    (1..).map(|n| format!("{prefix}{n}")).find(|id| !all.contains_key(id)).expect("unbounded")
+}
+
+/// Replace module `id`'s config (restarts it; its stream keeps its id, so
+/// subscribers carry on).
+pub fn update(id: &str, config: Value) -> Result<(), String> {
+    let mut all = MODULES.lock();
+    let e = all.get_mut(id).ok_or_else(|| format!("no module `{id}`"))?;
+    check(&e.kind, &config)?;
+    let kind = e.kind.clone();
+    // Stop the old one first: it may hold resources the new one opens.
+    let old = std::mem::replace(&mut e.module, Box::new(Stopped));
+    drop(old);
+    e.module = start(id, &kind, &config)?;
+    e.config = config;
+    tracing::info!(module = %id, kind, "module reconfigured");
+    Ok(())
+}
+
+/// Stop and remove module `id`.
+pub fn remove(id: &str) -> Result<(), String> {
+    let e = MODULES.lock().remove(id).ok_or_else(|| format!("no module `{id}`"))?;
+    drop(e.module);
+    crate::tap::forget(&StreamId::Module(id.to_string()));
+    tracing::info!(module = %id, kind = %e.kind, "module removed");
+    Ok(())
+}
+
+pub fn exists(id: &str) -> bool {
+    MODULES.lock().contains_key(id)
+}
+
+/// `(id, kind, config)` of every module (what the engine saves).
+pub fn specs() -> Vec<(String, String, Value)> {
+    MODULES.lock().iter().map(|(id, e)| (id.clone(), e.kind.clone(), e.config.clone())).collect()
+}
+
+/// Every module with its stream and status.
+pub fn list() -> Value {
+    let all = MODULES.lock();
+    Value::Array(
+        all.iter()
+            .map(|(id, e)| {
+                let stream = StreamId::Module(id.clone());
+                json!({
+                    "id": id,
+                    "kind": e.kind,
+                    "config": e.config,
+                    "stream": stream.to_string(),
+                    "video_format": crate::tap::stream_format(&stream).map(|f| f.describe()),
+                    "status": e.module.status(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Placeholder while a module restarts.
+struct Stopped;
+
+impl Module for Stopped {
+    fn status(&self) -> Value {
+        json!({ "state": "stopped" })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_checked() {
+        assert!(valid_id("ms1") && valid_id("cam-a_2"));
+        assert!(!valid_id("") && !valid_id("a b") && !valid_id(&"x".repeat(33)));
+    }
+
+    #[test]
+    fn unknown_kind_is_refused() {
+        assert!(create(None, "no-such-kind", json!({})).is_err());
+    }
+}

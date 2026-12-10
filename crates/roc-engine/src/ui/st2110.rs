@@ -55,8 +55,106 @@ static STORE: OnceLock<Store> = OnceLock::new();
 static LAYOUT: OnceLock<(PathBuf, Mutex<Value>)> = OnceLock::new();
 const MAX_LAYOUT_BYTES: usize = 256 * 1024;
 
+/// Modules (MXL sources, …) are kept in `modules.json`: a list of
+/// `{id, kind, config}`, started again at load.
+static MODULES_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// Held while the module list is changed and saved.
+static MODULES_LOCK: Mutex<()> = parking_lot::const_mutex(());
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedModule {
+    id: String,
+    kind: String,
+    #[serde(default)]
+    config: Value,
+}
+
+fn load_modules(data_dir: &Path) {
+    let path = data_dir.join("modules.json");
+    let saved: Vec<SavedModule> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    for m in saved {
+        if let Err(e) = roc_st2110::module::create(Some(&m.id), &m.kind, m.config) {
+            tracing::warn!(module = %m.id, kind = %m.kind, error = %e, "saved module not started");
+        }
+    }
+    let _ = MODULES_PATH.set(path);
+}
+
+fn save_modules() -> Result<(), String> {
+    let path = MODULES_PATH.get().ok_or("modules are not available")?;
+    let list: Vec<SavedModule> = roc_st2110::module::specs()
+        .into_iter()
+        .map(|(id, kind, config)| SavedModule { id, kind, config })
+        .collect();
+    let raw = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+    crate::ui::state::write_atomic(path, raw.as_bytes()).map_err(|e| format!("save modules: {e}"))
+}
+
+/// Module kinds this build has, and the running modules with their status.
+pub fn modules_json() -> Value {
+    json!({ "kinds": roc_st2110::module::kinds(), "modules": roc_st2110::module::list() })
+}
+
+/// Start a module and keep it. Returns its id.
+pub fn add_module(id: Option<&str>, kind: &str, config: Value) -> Result<String, String> {
+    let _g = MODULES_LOCK.lock();
+    let id = roc_st2110::module::create(id, kind, config)?;
+    save_modules()?;
+    Ok(id)
+}
+
+/// Reconfigure module `id`.
+pub fn update_module(id: &str, config: Value) -> Result<(), String> {
+    let _g = MODULES_LOCK.lock();
+    roc_st2110::module::update(id, config)?;
+    save_modules()
+}
+
+/// Remove module `id`, unless an output plays it.
+pub fn remove_module(id: &str) -> Result<(), String> {
+    let _g = MODULES_LOCK.lock();
+    if let Ok(s) = store() {
+        let source = format!("module:{id}");
+        let users: Vec<String> = s
+            .node
+            .sender_outputs()
+            .into_iter()
+            .filter(|o| o.source.trim() == source)
+            .map(|o| format!("TX {}", o.device))
+            .collect();
+        if !users.is_empty() {
+            return Err(format!("{} plays this module: give it another source first", users.join(", ")));
+        }
+    }
+    roc_st2110::module::remove(id)?;
+    save_modules()
+}
+
+/// Every flow in the MXL domain.
+pub fn mxl_flows_json() -> Result<Value, String> {
+    let mut v = roc_st2110::mxl_flows()?;
+    // Which modules read each flow.
+    let modules = roc_st2110::module::specs();
+    if let Some(flows) = v["flows"].as_array_mut() {
+        for f in flows {
+            let id = f["id"].as_str().unwrap_or_default().to_string();
+            let used: Vec<&str> = modules
+                .iter()
+                .filter(|(_, kind, c)| kind == "mxl-source" && (c["video"] == id.as_str() || c["audio"] == id.as_str()))
+                .map(|(m, _, _)| m.as_str())
+                .collect();
+            f["modules"] = json!(used);
+        }
+    }
+    Ok(v)
+}
+
 /// Load the saved outputs and apply their sources and formats.
 pub fn init(node: Arc<NmosNode>, data_dir: &Path) {
+    load_modules(data_dir);
     let layout_path = data_dir.join("graph-layout.json");
     let layout = std::fs::read_to_string(&layout_path)
         .ok()
@@ -114,6 +212,11 @@ pub fn set_source(device: u32, source: Option<String>) -> Result<(), String> {
     let source = source.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     if let Some(v) = &source {
         roc_st2110::check_source(v)?;
+        if let Some(id) = v.strip_prefix("module:").map(str::trim) {
+            if !roc_st2110::module::exists(id) {
+                return Err(format!("no module `{id}`"));
+            }
+        }
     }
     if !s.node.sender_outputs().iter().any(|o| o.device == device) {
         return Err(format!("no sender device {device}"));

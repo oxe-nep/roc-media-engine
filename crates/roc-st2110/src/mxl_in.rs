@@ -1,0 +1,419 @@
+//! MXL input: the `mxl-source` module, which reads an MXL video flow and/or
+//! audio flow from the shared-memory domain and publishes it on the media bus
+//! (so a sender can play it out), and the flow browser (every flow in the
+//! domain, ours or another program's).
+//!
+//! Video: `video/v210` grains, read as they are committed (the reader follows
+//! the writer, one grain at a time) and converted to 2110-20 wire format in a
+//! recycled buffer. Audio: `audio/float32`, read in 5 ms chunks a little
+//! behind "now" (MXL indices are TAI-based, so "now" is the same clock the
+//! senders use) and put on the bus as S32LE. Each runs on its own thread, off
+//! the reserved CPUs; a flow that does not exist yet (or went away) is
+//! retried every second.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+
+use crate::format::VideoFormat;
+use crate::tap::StreamId;
+
+/// Audio read behind "now", in samples (20 ms: covers writer and fabric jitter).
+const AUDIO_DELAY: u64 = 960;
+/// Audio chunk read and published at a time (5 ms).
+const AUDIO_CHUNK: usize = 240;
+const BUS_CHANNELS: usize = 8;
+const RETRY: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Stats {
+    state: String,
+    video_format: Option<String>,
+    video_label: Option<String>,
+    audio_label: Option<String>,
+    audio_channels: Option<usize>,
+    grains: u64,
+    /// Grains not committed in time (the sender repeats a frame).
+    grains_missed: u64,
+    /// Fell behind the writer: jumped to its head.
+    video_resyncs: u64,
+    audio_chunks: u64,
+    /// Chunks not there in time (silence played).
+    audio_missed: u64,
+    audio_resyncs: u64,
+    errors: u64,
+    last_error: Option<String>,
+}
+
+pub struct MxlSource {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+    stats: Arc<Mutex<Stats>>,
+    video: Option<String>,
+    audio: Option<String>,
+}
+
+fn flow_arg(config: &Value, key: &str) -> Result<Option<String>, String> {
+    match &config[key] {
+        Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::String(s) => uuid::Uuid::parse_str(s.trim())
+            .map(|u| Some(u.to_string()))
+            .map_err(|_| format!("`{key}` is not a flow id: `{s}`")),
+        _ => Err(format!("`{key}` must be a flow id")),
+    }
+}
+
+impl MxlSource {
+    /// Config: `{"video": FLOW_ID?, "audio": FLOW_ID?}`, at least one.
+    pub fn check(config: &Value) -> Result<(), String> {
+        let (v, a) = (flow_arg(config, "video")?, flow_arg(config, "audio")?);
+        if v.is_none() && a.is_none() {
+            return Err("give a video flow, an audio flow or both".into());
+        }
+        Ok(())
+    }
+
+    pub fn start(stream: StreamId, config: &Value) -> Result<MxlSource, String> {
+        Self::check(config)?;
+        let video = flow_arg(config, "video")?;
+        let audio = flow_arg(config, "audio")?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(Stats { state: "starting".into(), ..Default::default() }));
+        let mut threads = Vec::new();
+        let name = match &stream {
+            StreamId::Module(id) => id.clone(),
+            StreamId::Input(n) => n.to_string(),
+        };
+        if let Some(id) = video.clone() {
+            let (stop, stats, stream) = (stop.clone(), stats.clone(), stream.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("mxl-src-v-{name}"))
+                    .spawn(move || run(&stop, &stats, "video", |inst| read_video(inst, &id, &stream, &stop, &stats)))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        if let Some(id) = audio.clone() {
+            let (stop, stats, stream) = (stop.clone(), stats.clone(), stream.clone());
+            threads.push(
+                std::thread::Builder::new()
+                    .name(format!("mxl-src-a-{name}"))
+                    .spawn(move || run(&stop, &stats, "audio", |inst| read_audio(inst, &id, &stream, &stop, &stats)))
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(MxlSource { stop, threads, stats, video, audio })
+    }
+}
+
+impl Drop for MxlSource {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+impl crate::module::Module for MxlSource {
+    fn status(&self) -> Value {
+        let s = self.stats.lock();
+        json!({
+            "state": s.state,
+            "video_flow": self.video,
+            "audio_flow": self.audio,
+            "video_label": s.video_label,
+            "audio_label": s.audio_label,
+            "video_format": s.video_format,
+            "audio_channels": s.audio_channels,
+            "grains": s.grains,
+            "grains_missed": s.grains_missed,
+            "video_resyncs": s.video_resyncs,
+            "audio_chunks": s.audio_chunks,
+            "audio_missed": s.audio_missed,
+            "audio_resyncs": s.audio_resyncs,
+            "errors": s.errors,
+            "last_error": s.last_error,
+        })
+    }
+}
+
+/// Run `body` until stopped: it returns on a lost flow or an error, which is
+/// recorded, and is started again after [`RETRY`].
+fn run(
+    stop: &AtomicBool,
+    stats: &Mutex<Stats>,
+    what: &'static str,
+    mut body: impl FnMut(&mxl::MxlInstance) -> Result<(), String>,
+) {
+    crate::recorder::run_off_reserved_cpus();
+    while !stop.load(Ordering::Relaxed) {
+        let r = match crate::mxl_out::instance() {
+            Some((inst, _)) => body(&inst),
+            None => Err("MXL is not running (st2110.mxl in the config)".into()),
+        };
+        if let Err(e) = r {
+            let mut s = stats.lock();
+            s.errors += 1;
+            s.state = format!("{what}: waiting");
+            if s.last_error.as_deref() != Some(e.as_str()) {
+                tracing::warn!(what, error = %e, "MXL source");
+                s.last_error = Some(e);
+            }
+        }
+        let mut waited = Duration::ZERO;
+        while waited < RETRY && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
+            waited += Duration::from_millis(50);
+        }
+    }
+}
+
+fn flow_def(inst: &mxl::MxlInstance, id: &str) -> Result<Value, String> {
+    let def = inst.get_flow_def(id).map_err(|e| format!("flow {id}: {e}"))?;
+    serde_json::from_str(&def).map_err(|e| format!("flow {id}: bad definition: {e}"))
+}
+
+fn rate(v: &Value) -> Option<(u32, u32)> {
+    let n = v["numerator"].as_u64()? as u32;
+    let d = v["denominator"].as_u64().unwrap_or(1) as u32;
+    (n > 0 && d > 0).then_some((n, d))
+}
+
+/// The video format of a `video/v210` flow definition (10-bit 4:2:2).
+fn video_format(def: &Value) -> Result<VideoFormat, String> {
+    if def["media_type"] != "video/v210" {
+        return Err(format!("flow is {}, not video/v210", def["media_type"]));
+    }
+    let (rate_num, rate_den) = rate(&def["grain_rate"]).ok_or("flow has no grain_rate")?;
+    let width = def["frame_width"].as_u64().ok_or("flow has no frame_width")? as u32;
+    let height = def["frame_height"].as_u64().ok_or("flow has no frame_height")? as u32;
+    Ok(VideoFormat {
+        width,
+        height,
+        rate_num,
+        rate_den,
+        interlaced: def["interlace_mode"].as_str().is_some_and(|m| m.starts_with("interlaced")),
+        depth: 10,
+        colorimetry: def["colorspace"].as_str().unwrap_or("BT709").to_string(),
+        tcs: def["transfer_characteristic"].as_str().unwrap_or("SDR").to_string(),
+    })
+}
+
+fn read_video(
+    inst: &mxl::MxlInstance,
+    id: &str,
+    stream: &StreamId,
+    stop: &AtomicBool,
+    stats: &Mutex<Stats>,
+) -> Result<(), String> {
+    let def = flow_def(inst, id)?;
+    let fmt = video_format(&def)?;
+    let reader = inst
+        .create_flow_reader(id)
+        .and_then(|r| r.to_grain_reader())
+        .map_err(|e| format!("flow {id}: {e}"))?;
+    let rate = mxl::Rational { numerator: fmt.rate_num as _, denominator: fmt.rate_den as _ };
+    let period = Duration::from_nanos(1_000_000_000 * fmt.rate_den as u64 / fmt.rate_num as u64);
+    let pool = crate::pool::FramePool::new(fmt.frame_bytes());
+    pool.prefill(4);
+    {
+        let mut s = stats.lock();
+        s.video_format = Some(fmt.describe());
+        s.video_label = def["label"].as_str().map(String::from);
+        s.state = "running".into();
+        s.last_error = None;
+    }
+    tracing::info!(flow = %id, format = %fmt.describe(), stream = %stream, "MXL source: reading video");
+    let head = |r: &mxl::GrainReader| r.get_runtime_info().map(|i| i.headIndex).map_err(|e| format!("flow {id}: {e}"));
+    let mut next = head(&reader)?;
+    while !stop.load(Ordering::Relaxed) {
+        match reader.get_complete_grain(next, period * 2) {
+            Ok(g) if g.index == next => {
+                let mut buf = pool.get();
+                crate::mxl_out::from_v210(&fmt, g.payload, buf.as_mut());
+                crate::tap::publish_video(stream, &fmt, Arc::new(buf));
+                stats.lock().grains += 1;
+                next += 1;
+            }
+            // An older grain still in the slot: ours is not written yet.
+            Ok(g) if g.index < next => std::thread::sleep(period / 4),
+            // A newer one: ours was overwritten (we are behind).
+            Ok(_) | Err(mxl::Error::OutOfRangeTooLate) => {
+                stats.lock().video_resyncs += 1;
+                next = head(&reader)?;
+            }
+            Err(mxl::Error::Timeout) | Err(mxl::Error::OutOfRangeTooEarly) => {
+                // Not committed in time: skip it if the writer has moved on,
+                // else keep waiting (a writer that stopped is waited for).
+                let h = head(&reader)?;
+                if h > next {
+                    stats.lock().grains_missed += 1;
+                    next = if h - next > 4 { h } else { next + 1 };
+                }
+                if !crate::mxl_out::flow_exists(inst, id) {
+                    return Err(format!("flow {id} went away"));
+                }
+            }
+            Err(e) => return Err(format!("flow {id}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn read_audio(
+    inst: &mxl::MxlInstance,
+    id: &str,
+    stream: &StreamId,
+    stop: &AtomicBool,
+    stats: &Mutex<Stats>,
+) -> Result<(), String> {
+    let def = flow_def(inst, id)?;
+    if def["media_type"] != "audio/float32" {
+        return Err(format!("flow is {}, not audio/float32", def["media_type"]));
+    }
+    if rate(&def["sample_rate"]) != Some((48_000, 1)) {
+        return Err("only 48 kHz audio flows can be read".into());
+    }
+    let channels = def["channel_count"].as_u64().unwrap_or(0) as usize;
+    let reader = inst
+        .create_flow_reader(id)
+        .and_then(|r| r.to_samples_reader())
+        .map_err(|e| format!("flow {id}: {e}"))?;
+    let rate = mxl::Rational { numerator: 48_000, denominator: 1 };
+    {
+        let mut s = stats.lock();
+        s.audio_channels = Some(channels);
+        s.audio_label = def["label"].as_str().map(String::from);
+        s.state = "running".into();
+        s.last_error = None;
+    }
+    tracing::info!(flow = %id, channels, stream = %stream, "MXL source: reading audio");
+    let mut chunk = vec![0u8; AUDIO_CHUNK * BUS_CHANNELS * 4];
+    // Index just after the last chunk read.
+    let mut end: Option<u64> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let now = inst.get_current_index(&rate);
+        let latest = now.saturating_sub(AUDIO_DELAY);
+        let want = match end {
+            Some(e) if e + 48_000 >= latest => e + AUDIO_CHUNK as u64,
+            Some(_) => {
+                stats.lock().audio_resyncs += 1;
+                latest
+            }
+            None => latest,
+        };
+        if want > latest {
+            let ns = (want - latest) * 1_000_000_000 / 48_000;
+            std::thread::sleep(Duration::from_nanos(ns.min(20_000_000)));
+            continue;
+        }
+        chunk.fill(0);
+        match reader.get_samples(want, AUDIO_CHUNK, Duration::from_millis(5)) {
+            Ok(d) => {
+                for ch in 0..d.num_of_channels().min(BUS_CHANNELS) {
+                    let (a, b) = d.channel_data(ch).map_err(|e| format!("flow {id}: {e}"))?;
+                    for (k, s) in a.chunks_exact(4).chain(b.chunks_exact(4)).take(AUDIO_CHUNK).enumerate() {
+                        let v = f32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                        let i = (v.clamp(-1.0, 1.0) as f64 * 2_147_483_647.0) as i32;
+                        let o = (k * BUS_CHANNELS + ch) * 4;
+                        chunk[o..o + 4].copy_from_slice(&i.to_le_bytes());
+                    }
+                }
+                stats.lock().audio_chunks += 1;
+            }
+            Err(mxl::Error::OutOfRangeTooLate) => {
+                stats.lock().audio_resyncs += 1;
+                end = None;
+                continue;
+            }
+            Err(mxl::Error::OutOfRangeTooEarly) | Err(mxl::Error::Timeout) => {
+                stats.lock().audio_missed += 1;
+                if !crate::mxl_out::flow_exists(inst, id) {
+                    return Err(format!("flow {id} went away"));
+                }
+            }
+            Err(e) => return Err(format!("flow {id}: {e}")),
+        }
+        crate::tap::publish_audio(stream, &chunk);
+        end = Some(want);
+    }
+    Ok(())
+}
+
+/// Every flow in the domain: definition summary, whether it is being
+/// written, and whether it is one of ours.
+pub fn flows() -> Result<Value, String> {
+    let (inst, domain) = crate::mxl_out::instance().ok_or("MXL is not running (st2110.mxl in the config)")?;
+    let own = crate::mxl_out::own_flows();
+    let now = inst.get_time();
+    let mut out = Vec::new();
+    let dir = std::fs::read_dir(domain).map_err(|e| format!("{domain}: {e}"))?;
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_suffix(".mxl-flow") else { continue };
+        let Ok(def) = flow_def(&inst, id) else { continue };
+        let runtime = inst.create_flow_reader(id).and_then(|r| r.get_info()).ok().map(|i| i.runtime);
+        let last_write = runtime.as_ref().map(|r| r.last_write_time()).unwrap_or(0);
+        let kind = match def["format"].as_str() {
+            Some("urn:x-nmos:format:video") => "video",
+            Some("urn:x-nmos:format:audio") => "audio",
+            Some("urn:x-nmos:format:data") => "data",
+            _ => "other",
+        };
+        let group = def["tags"]["urn:x-nmos:tag:grouphint/v1.0"][0]
+            .as_str()
+            .map(|g| g.rsplit_once(':').map(|(a, _)| a).unwrap_or(g).to_string());
+        out.push(json!({
+            "id": id,
+            "label": def["label"],
+            "description": def["description"],
+            "kind": kind,
+            "media_type": def["media_type"],
+            "group": group,
+            "video_format": video_format(&def).ok().map(|f| f.describe()),
+            "channels": def["channel_count"],
+            "sample_rate": def["sample_rate"]["numerator"],
+            "active": last_write > 0 && now.saturating_sub(last_write) < 2_000_000_000,
+            "head_index": runtime.as_ref().map(|r| r.head_index()),
+            "ours": own.iter().any(|o| o == id),
+        }));
+    }
+    out.sort_by(|a, b| {
+        (a["group"].as_str(), a["label"].as_str(), a["kind"].as_str()).cmp(&(b["group"].as_str(), b["label"].as_str(), b["kind"].as_str()))
+    });
+    Ok(json!({ "domain": domain, "flows": out }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_format_from_flow_definition() {
+        let def = json!({
+            "media_type": "video/v210",
+            "grain_rate": { "numerator": 30000, "denominator": 1001 },
+            "frame_width": 1920,
+            "frame_height": 1080,
+            "interlace_mode": "interlaced_tff",
+            "colorspace": "BT709",
+        });
+        let f = video_format(&def).unwrap();
+        assert_eq!((f.width, f.height, f.rate_num, f.rate_den, f.interlaced, f.depth), (1920, 1080, 30000, 1001, true, 10));
+        assert!(video_format(&json!({ "media_type": "video/raw" })).is_err());
+    }
+
+    #[test]
+    fn config_needs_a_flow_id() {
+        assert!(MxlSource::check(&json!({})).is_err());
+        assert!(MxlSource::check(&json!({ "video": "not-a-uuid" })).is_err());
+        assert!(MxlSource::check(&json!({ "video": "70d9c65b-8d9e-5e4a-86f8-fc0a28a60648" })).is_ok());
+        assert!(MxlSource::check(&json!({ "audio": "c539a2b5-1891-59a2-ba56-34a21fcc5705", "video": "" })).is_ok());
+    }
+}

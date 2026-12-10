@@ -1,11 +1,15 @@
-//! Pass-through taps: a sender can play out what an ST 2110 receiver gets.
+//! The media bus: streams that senders (and other modules) can subscribe to.
 //!
-//! The receive workers offer every assembled video frame and audio chunk of
-//! device N here; when a sender has tapped device N it gets a copy (video:
-//! the frame as-is, it is already in wire format; audio: back to L24). No
-//! tap, no copy.
+//! A stream is what an ST 2110 receiver gets (`in:N`) or what a module
+//! produces (`module:ID`, e.g. an MXL source). Publishers offer every video
+//! frame and audio chunk of their stream here; a subscriber gets a shared
+//! reference to each frame (video is already in wire format) and the audio
+//! converted back to L24. No subscriber, no copy.
+//!
+//! Audio on the bus is interleaved S32LE, 8 channels, 48 kHz (what the
+//! receivers produce).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
@@ -13,18 +17,48 @@ use parking_lot::Mutex;
 use crate::format::VideoFormat;
 use crate::tx::{AudioSource, FrameQueue};
 
+/// A stream on the bus.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StreamId {
+    /// What ST 2110 receiver device N gets.
+    Input(u32),
+    /// What module `id` produces.
+    Module(String),
+}
+
+impl StreamId {
+    /// `in:N` or `module:ID`.
+    pub fn parse(s: &str) -> Option<StreamId> {
+        let s = s.trim();
+        if let Some(n) = s.strip_prefix("in:") {
+            return n.trim().parse().ok().map(StreamId::Input);
+        }
+        let id = s.strip_prefix("module:")?.trim();
+        crate::module::valid_id(id).then(|| StreamId::Module(id.to_string()))
+    }
+}
+
+impl std::fmt::Display for StreamId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StreamId::Input(n) => write!(f, "in:{n}"),
+            StreamId::Module(id) => write!(f, "module:{id}"),
+        }
+    }
+}
+
 struct VideoTap {
-    device: u32,
+    stream: StreamId,
     fmt: VideoFormat,
-    /// The sender's queue (also identifies the tap).
+    /// The subscriber's queue (also identifies the tap).
     queue: FrameQueue,
     /// Through the sender's delay instead of straight into `queue`.
     delay: Option<crate::delay::VideoIn>,
 }
 
 struct AudioTap {
-    device: u32,
-    /// Follow the timecode output's input (`device` is its default).
+    stream: StreamId,
+    /// Follow the timecode output's input (`stream` is its default).
     follow_tc: bool,
     ring: AudioRing,
     delay: Option<crate::delay::AudioIn>,
@@ -32,6 +66,8 @@ struct AudioTap {
 
 static VIDEO: LazyLock<Mutex<Vec<VideoTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static AUDIO: LazyLock<Mutex<Vec<AudioTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// Last video format published on each module stream.
+static MODULE_FORMATS: LazyLock<Mutex<HashMap<String, VideoFormat>>> = LazyLock::new(Default::default);
 
 /// Removes its tap when dropped.
 pub enum TapGuard {
@@ -50,65 +86,73 @@ impl Drop for TapGuard {
     }
 }
 
-/// Frames of receiver `device` that match `fmt` (others are ignored, so a
-/// differently formatted input shows as a frozen / black picture).
-pub fn tap_video(device: u32, fmt: &VideoFormat) -> (FrameQueue, TapGuard) {
+/// Frames of `stream` that match `fmt` (others are ignored, so a differently
+/// formatted stream shows as a frozen / black picture), through sender
+/// `delay_of`'s delay ([`crate::delay`]) if given.
+pub fn subscribe_video(stream: StreamId, fmt: &VideoFormat, delay_of: Option<u32>) -> (FrameQueue, TapGuard) {
     let queue = FrameQueue::default();
     VIDEO.lock().push(VideoTap {
-        device,
+        stream,
         fmt: fmt.clone(),
         queue: queue.clone(),
-        delay: None,
+        delay: delay_of.map(|sender| crate::delay::video(sender, queue.clone())),
     });
     (queue.clone(), TapGuard::Video(queue))
+}
+
+/// Audio of `stream` as L24 with `channels` channels, through sender
+/// `delay_of`'s delay if given.
+pub fn subscribe_audio(stream: StreamId, channels: u16, delay_of: Option<u32>) -> (AudioRing, TapGuard) {
+    let ring = AudioRing::new(channels);
+    AUDIO.lock().push(AudioTap {
+        stream,
+        follow_tc: false,
+        ring: ring.clone(),
+        delay: delay_of.map(|sender| crate::delay::audio(sender, ring.clone())),
+    });
+    (ring.clone(), TapGuard::Audio(ring))
+}
+
+/// Frames of receiver `device` that match `fmt`.
+pub fn tap_video(device: u32, fmt: &VideoFormat) -> (FrameQueue, TapGuard) {
+    subscribe_video(StreamId::Input(device), fmt, None)
 }
 
 /// Like [`tap_video`], through sender `sender`'s delay ([`crate::delay`]).
 pub fn tap_video_delayed(device: u32, fmt: &VideoFormat, sender: u32) -> (FrameQueue, TapGuard) {
-    let queue = FrameQueue::default();
-    VIDEO.lock().push(VideoTap {
-        device,
-        fmt: fmt.clone(),
-        queue: queue.clone(),
-        delay: Some(crate::delay::video(sender, queue.clone())),
-    });
-    (queue.clone(), TapGuard::Video(queue))
+    subscribe_video(StreamId::Input(device), fmt, Some(sender))
 }
 
 /// Like [`tap_audio`], through sender `sender`'s delay.
 pub fn tap_audio_delayed(device: u32, channels: u16, sender: u32) -> (AudioRing, TapGuard) {
-    let ring = AudioRing::new(channels);
-    AUDIO.lock().push(AudioTap {
-        device,
-        follow_tc: false,
-        ring: ring.clone(),
-        delay: Some(crate::delay::audio(sender, ring.clone())),
-    });
-    (ring.clone(), TapGuard::Audio(ring))
+    subscribe_audio(StreamId::Input(device), channels, Some(sender))
 }
 
 /// Audio of receiver `device`, as L24 with `channels` channels.
 pub fn tap_audio(device: u32, channels: u16) -> (AudioRing, TapGuard) {
-    let ring = AudioRing::new(channels);
-    AUDIO.lock().push(AudioTap {
-        device,
-        follow_tc: false,
-        ring: ring.clone(),
-        delay: None,
-    });
-    (ring.clone(), TapGuard::Audio(ring))
+    subscribe_audio(StreamId::Input(device), channels, None)
 }
 
 /// Audio of whichever input the timecode output plays (default `device`).
 pub fn tap_audio_following_tc(device: u32, channels: u16) -> (AudioRing, TapGuard) {
     let ring = AudioRing::new(channels);
     AUDIO.lock().push(AudioTap {
-        device,
+        stream: StreamId::Input(device),
         follow_tc: true,
         ring: ring.clone(),
         delay: None,
     });
     (ring.clone(), TapGuard::Audio(ring))
+}
+
+fn dispatch_video(stream: &StreamId, fmt: &VideoFormat, frame: &crate::tx::FrameRef) {
+    let taps = VIDEO.lock();
+    for t in taps.iter().filter(|t| t.stream == *stream && t.fmt.same_raster(fmt)) {
+        match &t.delay {
+            Some(d) => d.offer(frame.clone()),
+            None => t.queue.push(frame.clone()),
+        }
+    }
 }
 
 /// From a receive worker: a frame of `device` was assembled.
@@ -118,19 +162,48 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
     }
     crate::multiview::offer_video(device, fmt, &frame);
     crate::scope::offer(device, fmt, &frame);
-    let taps = VIDEO.lock();
-    for t in taps.iter().filter(|t| t.device == device && t.fmt.same_raster(fmt)) {
-        match &t.delay {
-            Some(d) => d.offer(frame.clone()),
-            None => t.queue.push(frame.clone()),
+    dispatch_video(&StreamId::Input(device), fmt, &frame);
+}
+
+/// From a module: a frame of its stream.
+pub fn publish_video(stream: &StreamId, fmt: &VideoFormat, frame: crate::tx::FrameRef) {
+    if (*frame).as_ref().len() < fmt.frame_bytes() {
+        return;
+    }
+    if let StreamId::Module(id) = stream {
+        let mut f = MODULE_FORMATS.lock();
+        if f.get(id) != Some(fmt) {
+            f.insert(id.clone(), fmt.clone());
         }
+    }
+    dispatch_video(stream, fmt, &frame);
+}
+
+/// Video format last published on `stream` (module streams only).
+pub fn stream_format(stream: &StreamId) -> Option<VideoFormat> {
+    match stream {
+        StreamId::Module(id) => MODULE_FORMATS.lock().get(id).cloned(),
+        StreamId::Input(_) => None,
+    }
+}
+
+/// A module stream ended (its module was removed).
+pub fn forget(stream: &StreamId) {
+    if let StreamId::Module(id) = stream {
+        MODULE_FORMATS.lock().remove(id);
     }
 }
 
 /// Does any sender use `device`'s video? (Checked per frame on the receive
 /// worker, so the frame is only shared when needed.)
 pub fn wants_video(device: u32) -> bool {
-    VIDEO.lock().iter().any(|t| t.device == device) || crate::multiview::wants(device) || crate::scope::wants(device)
+    let me = StreamId::Input(device);
+    VIDEO.lock().iter().any(|t| t.stream == me) || crate::multiview::wants(device) || crate::scope::wants(device)
+}
+
+/// Does anyone subscribe to `stream` (video or audio)?
+pub fn has_subscribers(stream: &StreamId) -> bool {
+    VIDEO.lock().iter().any(|t| t.stream == *stream) || AUDIO.lock().iter().any(|t| t.stream == *stream)
 }
 
 /// From a receive worker: an audio chunk of `device` (interleaved S32LE, 8 channels).
@@ -139,9 +212,24 @@ pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
     let taps = AUDIO.lock();
     let tc_input = taps.iter().any(|t| t.follow_tc).then(|| crate::tc_burn::control().input);
     for t in taps.iter().filter(|t| {
-        let want = if t.follow_tc { tc_input.flatten().unwrap_or(t.device) } else { t.device };
+        let want = match (&t.stream, t.follow_tc) {
+            (StreamId::Input(d), true) => tc_input.flatten().unwrap_or(*d),
+            (StreamId::Input(d), false) => *d,
+            (StreamId::Module(_), _) => return false,
+        };
         want == device
     }) {
+        match &t.delay {
+            Some(d) => d.offer(s32le_8ch),
+            None => t.ring.push_s32le_8ch(s32le_8ch),
+        }
+    }
+}
+
+/// From a module: an audio chunk of its stream (interleaved S32LE, 8 channels).
+pub fn publish_audio(stream: &StreamId, s32le_8ch: &[u8]) {
+    let taps = AUDIO.lock();
+    for t in taps.iter().filter(|t| t.stream == *stream) {
         match &t.delay {
             Some(d) => d.offer(s32le_8ch),
             None => t.ring.push_s32le_8ch(s32le_8ch),

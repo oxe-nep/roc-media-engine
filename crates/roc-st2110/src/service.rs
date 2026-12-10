@@ -75,10 +75,12 @@ enum SenderSource {
     Tc(u32),
     /// Files from the media library.
     Playback,
+    /// What module ID publishes on the media bus (e.g. an MXL source).
+    Module(String),
 }
 
 /// Is `s` a valid sender source (`test`, `channel:N`, `tc:N`, `multiview`,
-/// `playback`)?
+/// `playback`, `module:ID`)?
 pub fn check_source(s: &str) -> Result<(), String> {
     parse_source(s).map(|_| ())
 }
@@ -97,12 +99,16 @@ fn parse_source(s: &str) -> Result<SenderSource, String> {
     if let Some(n) = s.strip_prefix("tc:") {
         return n.trim().parse().map(SenderSource::Tc).map_err(|_| format!("bad source `{s}`"));
     }
+    if let Some(id) = s.strip_prefix("module:") {
+        let id = id.trim();
+        return if crate::module::valid_id(id) { Ok(SenderSource::Module(id.to_string())) } else { Err(format!("bad module id in `{s}`")) };
+    }
     for prefix in ["channel:", "rx:", "input:"] {
         if let Some(n) = s.strip_prefix(prefix) {
             return n.trim().parse().map(SenderSource::Input).map_err(|_| format!("bad source `{s}`"));
         }
     }
-    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N`, `multiview[:N]`, `multiview:CxR:a,b,..[@A]` or `playback`)"))
+    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N`, `multiview[:N]`, `multiview:CxR:a,b,..[@A]`, `playback` or `module:ID`)"))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -407,6 +413,14 @@ impl Service {
                     let qd = q.clone();
                     source_dropped = Some(Box::new(move || qd.counts()));
                     crate::tx::Media::Video(pk, Box::new(q))
+                } else if let SenderSource::Module(id) = &source {
+                    let stream = crate::tap::StreamId::Module(id.clone());
+                    let (q, guard) = crate::tap::subscribe_video(stream, &fmt, Some(s.device));
+                    snap_queue = Some((fmt.clone(), q.clone()));
+                    let qd = q.clone();
+                    source_dropped = Some(Box::new(move || qd.counts()));
+                    tap = Some(guard);
+                    crate::tx::Media::Video(pk, Box::new(q))
                 } else if let SenderSource::Input(n) = source {
                     let (q, guard) = crate::tap::tap_video_delayed(n, &fmt, s.device);
                     snap_queue = Some((fmt.clone(), q.clone()));
@@ -454,6 +468,12 @@ impl Service {
                     }
                     SenderSource::Multiview(ref spec) => {
                         let (ring, guard) = crate::tap::tap_audio(spec.audio, fmt.channels as u16);
+                        tap = Some(guard);
+                        Box::new(ring)
+                    }
+                    SenderSource::Module(ref id) => {
+                        let stream = crate::tap::StreamId::Module(id.clone());
+                        let (ring, guard) = crate::tap::subscribe_audio(stream, fmt.channels as u16, Some(s.device));
                         tap = Some(guard);
                         Box::new(ring)
                     }
@@ -564,27 +584,31 @@ impl Service {
             .collect()
     }
 
-    /// Senders that play out an input (`channel:N`, `tc:N`) take that input's
-    /// video mode, so a 1080i50 source goes out as 1080i50. Only 10-bit inputs
-    /// are followed (senders are 10-bit).
+    /// Senders that play out an input (`channel:N`, `tc:N`) or a module
+    /// (`module:ID`) take its video mode, so a 1080i50 source goes out as
+    /// 1080i50. Only 10-bit sources are followed (senders are 10-bit).
     fn follow_inputs(&self, node: &NmosNode, senders: &[ActiveSender]) {
         let inputs = self.input_formats();
         for s in senders.iter().filter(|s| s.format == Format::Video) {
-            let n = match parse_source(&s.cfg.source) {
-                Ok(SenderSource::Input(n)) => n,
-                Ok(SenderSource::Tc(n)) => crate::tc_burn::input_or(n),
-                _ => {
-                    // Fixed format: set through the API, else the config, else 1080p50.
-                    let mode = sender_format(s.device)
-                        .or_else(|| s.cfg.video_format.as_deref().and_then(roc_nmos::senders::VideoMode::parse))
-                        .unwrap_or_default();
-                    if node.set_sender_video(s.device, mode) {
-                        tracing::info!(sender = s.device, format = %mode.name(), "ST 2110 sender format set");
-                    }
-                    continue;
-                }
+            // Sources that set the format: what they currently carry (None:
+            // not known yet, keep the sender's format as it is).
+            let followed = match parse_source(&s.cfg.source) {
+                Ok(SenderSource::Input(n)) => Some(inputs.get(&n).cloned()),
+                Ok(SenderSource::Tc(n)) => Some(inputs.get(&crate::tc_burn::input_or(n)).cloned()),
+                Ok(SenderSource::Module(id)) => Some(crate::tap::stream_format(&crate::tap::StreamId::Module(id))),
+                _ => None,
             };
-            let Some(f) = inputs.get(&n).filter(|f| f.depth == 10) else { continue };
+            let Some(followed) = followed else {
+                // Fixed format: set through the API, else the config, else 1080p50.
+                let mode = sender_format(s.device)
+                    .or_else(|| s.cfg.video_format.as_deref().and_then(roc_nmos::senders::VideoMode::parse))
+                    .unwrap_or_default();
+                if node.set_sender_video(s.device, mode) {
+                    tracing::info!(sender = s.device, format = %mode.name(), "ST 2110 sender format set");
+                }
+                continue;
+            };
+            let Some(f) = followed.filter(|f| f.depth == 10) else { continue };
             let mode = roc_nmos::senders::VideoMode {
                 width: f.width,
                 height: f.height,
@@ -593,7 +617,7 @@ impl Service {
                 interlaced: f.interlaced,
             };
             if node.set_sender_video(s.device, mode) {
-                tracing::info!(sender = s.device, input = n, format = %f.describe(), "ST 2110 sender follows its input");
+                tracing::info!(sender = s.device, source = %s.cfg.source, format = %f.describe(), "ST 2110 sender follows its source");
             }
         }
     }
