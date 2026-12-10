@@ -1,6 +1,8 @@
-//! MXL output: received ST 2110 inputs as MXL flows (EBU DMF Media eXchange
-//! Layer) in a shared-memory domain, so other processes on this host can
-//! read them without going through the network.
+//! MXL output: received ST 2110 inputs, and what senders send (e.g. a
+//! multiviewer), as MXL flows (EBU DMF Media eXchange Layer) in a
+//! shared-memory domain, so other processes on this host can read them
+//! without going through the network (and MXL fabrics can carry them to
+//! another host).
 //!
 //! Video goes out as `video/v210` grains, audio as a continuous
 //! `audio/float32` flow. Grain and sample indices come from the RTP
@@ -30,6 +32,7 @@ const AUDIO_QUEUE: usize = 64;
 
 static WANTED: [AtomicBool; MAX_DEVICES] = [const { AtomicBool::new(false) }; MAX_DEVICES];
 static INPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
+static OUTPUTS: OnceLock<HashMap<u32, Input>> = OnceLock::new();
 static DOMAIN: OnceLock<String> = OnceLock::new();
 
 struct Input {
@@ -72,32 +75,125 @@ fn try_start(cfg: &MxlConfig, seed: &str, label_prefix: &str) -> anyhow::Result<
     let domain = cfg.domain.to_string_lossy().to_string();
     let api = mxl::load_api(&cfg.library).map_err(|e| anyhow::anyhow!("loading {}: {e}", cfg.library.display()))?;
     let instance = Arc::new(mxl::MxlInstance::new(api, &domain, "").map_err(|e| anyhow::anyhow!("domain {domain}: {e}"))?);
-    let mut inputs = HashMap::new();
-    for &device in &cfg.inputs {
-        if device as usize >= MAX_DEVICES {
-            continue;
-        }
+    let spawn = |role: &'static str, device: u32| -> anyhow::Result<Input> {
         let (tx, rx) = sync_channel(VIDEO_QUEUE + AUDIO_QUEUE);
         let stats = Arc::new(Mutex::new(Stats::default()));
         let w = Writer {
             device,
+            role,
             instance: instance.clone(),
             seed: seed.to_string(),
-            label: format!("{label_prefix} RX {device}"),
+            label: format!("{label_prefix} {} {device}", role.to_ascii_uppercase()),
             stats: stats.clone(),
             video: None,
             audio: None,
         };
         std::thread::Builder::new()
-            .name(format!("mxl-rx{device}"))
+            .name(format!("mxl-{role}{device}"))
             .spawn(move || w.run(rx))?;
-        inputs.insert(device, Input { tx, stats });
+        Ok(Input { tx, stats })
+    };
+    let mut inputs = HashMap::new();
+    for &device in cfg.inputs.iter().filter(|d| (**d as usize) < MAX_DEVICES) {
+        inputs.insert(device, spawn("rx", device)?);
         WANTED[device as usize].store(true, Ordering::Relaxed);
     }
-    tracing::info!(domain = %domain, inputs = ?cfg.inputs, "MXL output started");
+    let mut outputs = HashMap::new();
+    for &device in &cfg.outputs {
+        outputs.insert(device, spawn("tx", device)?);
+    }
+    tracing::info!(domain = %domain, inputs = ?cfg.inputs, outputs = ?cfg.outputs, "MXL output started");
     let _ = DOMAIN.set(domain);
     let _ = INPUTS.set(inputs);
+    let _ = OUTPUTS.set(outputs);
     Ok(())
+}
+
+/// Wrap a sender's source so what it sends is also published, if sender
+/// `device` is in `st2110.mxl.outputs`. The wrappers only pass a frame
+/// reference (or a 5 ms audio chunk) on; the transmit thread never waits.
+pub fn tee(device: u32, media: crate::tx::Media) -> crate::tx::Media {
+    use crate::tx::Media;
+    let Some(out) = OUTPUTS.get().and_then(|m| m.get(&device)) else { return media };
+    match media {
+        Media::Video(pk, src) => {
+            let fmt = pk.format().clone();
+            Media::Video(pk, Box::new(VideoTee { inner: src, fmt, tx: out.tx.clone(), stats: out.stats.clone() }))
+        }
+        Media::Audio(pk, src) => {
+            let channels = pk.channels();
+            let tee = AudioTee { inner: src, channels, tx: out.tx.clone(), stats: out.stats.clone(), buf: Vec::new(), first: 0 };
+            Media::Audio(pk, Box::new(tee))
+        }
+    }
+}
+
+/// RTP time (90 kHz) now: a frame taken by the transmit thread goes out now
+/// (its packets start within the frame), so it is the frame's media time.
+fn rtp_now(rate: u32) -> Option<u32> {
+    Some((crate::clock::tai_now_ns()? * rate as u128 / 1_000_000_000) as u32)
+}
+
+struct VideoTee {
+    inner: Box<dyn crate::tx::VideoSource>,
+    fmt: VideoFormat,
+    tx: SyncSender<Msg>,
+    stats: Arc<Mutex<Stats>>,
+}
+
+impl crate::tx::VideoSource for VideoTee {
+    fn next_frame(&mut self) -> Option<FrameRef> {
+        let f = self.inner.next_frame()?;
+        if let Some(rtp_ts) = rtp_now(90_000) {
+            let m = Msg::Video { fmt: self.fmt.clone(), rtp_ts, frame: f.clone() };
+            if let Err(TrySendError::Full(_)) = self.tx.try_send(m) {
+                self.stats.lock().dropped_video += 1;
+            }
+        }
+        Some(f)
+    }
+}
+
+/// Samples per chunk handed to the writer (5 ms at 48 kHz).
+const TEE_CHUNK: usize = 240;
+
+struct AudioTee {
+    inner: Box<dyn crate::tx::AudioSource>,
+    channels: usize,
+    tx: SyncSender<Msg>,
+    stats: Arc<Mutex<Stats>>,
+    /// Samples collected (`MON_CHANNELS` interleaved, S32 left-justified).
+    buf: Vec<i32>,
+    /// Sample index (48 kHz since the TAI epoch) of `buf[0]`.
+    first: u64,
+}
+
+impl crate::tx::AudioSource for AudioTee {
+    fn fill(&mut self, first_sample: u64, out: &mut [u8]) {
+        self.inner.fill(first_sample, out);
+        let ch = self.channels.max(1);
+        let n = out.len() / (3 * ch);
+        let have = self.buf.len() / MON_CHANNELS;
+        if have > 0 && self.first + have as u64 != first_sample {
+            self.buf.clear(); // not contiguous (resync): start a new chunk
+        }
+        if self.buf.is_empty() {
+            self.first = first_sample;
+            self.buf.reserve(TEE_CHUNK * MON_CHANNELS);
+        }
+        for s in out.chunks_exact(3 * ch).take(n) {
+            for c in 0..MON_CHANNELS {
+                self.buf.push(if c < ch { i32::from_be_bytes([s[c * 3], s[c * 3 + 1], s[c * 3 + 2], 0]) } else { 0 });
+            }
+        }
+        if self.buf.len() >= TEE_CHUNK * MON_CHANNELS {
+            let pcm = std::mem::take(&mut self.buf);
+            let m = Msg::Audio { rtp_ts: self.first as u32, rate: 48_000, channels: ch.min(MON_CHANNELS), pcm };
+            if let Err(TrySendError::Full(_)) = self.tx.try_send(m) {
+                self.stats.lock().dropped_audio += 1;
+            }
+        }
+    }
 }
 
 /// Is `device` published? (Checked per frame on the receive worker.)
@@ -127,7 +223,11 @@ pub fn offer_audio(device: u32, rtp_ts: u32, rate: u32, channels: usize, full: &
 
 pub fn status_json() -> Value {
     let Some(inputs) = INPUTS.get() else { return Value::Null };
-    let mut list: Vec<(u32, Value)> = inputs
+    json!({ "domain": DOMAIN.get(), "inputs": stats_list(inputs), "outputs": OUTPUTS.get().map(stats_list).unwrap_or_default() })
+}
+
+fn stats_list(map: &HashMap<u32, Input>) -> Vec<Value> {
+    let mut list: Vec<(u32, Value)> = map
         .iter()
         .map(|(d, i)| {
             let s = i.stats.lock();
@@ -151,7 +251,7 @@ pub fn status_json() -> Value {
         })
         .collect();
     list.sort_by_key(|(d, _)| *d);
-    json!({ "domain": DOMAIN.get(), "inputs": list.into_iter().map(|(_, v)| v).collect::<Vec<_>>() })
+    list.into_iter().map(|(_, v)| v).collect()
 }
 
 struct VideoFlow {
@@ -171,6 +271,8 @@ struct AudioFlow {
 
 struct Writer {
     device: u32,
+    /// `rx` (an input) or `tx` (what a sender sends).
+    role: &'static str,
     instance: Arc<mxl::MxlInstance>,
     seed: String,
     label: String,
@@ -192,7 +294,7 @@ impl Writer {
                 s.errors += 1;
                 let e = e.to_string();
                 if s.last_error.as_deref() != Some(e.as_str()) {
-                    tracing::warn!(device = self.device, error = %e, "MXL write failed");
+                    tracing::warn!(role = self.role, device = self.device, error = %e, "MXL write failed");
                     s.last_error = Some(e);
                 }
             }
@@ -201,7 +303,7 @@ impl Writer {
 
     fn id(&self, what: &str) -> uuid::Uuid {
         let ns = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"urn:x-roc:roc-media-engine:mxl");
-        uuid::Uuid::new_v5(&ns, format!("{}/rx/{}/{what}", self.seed, self.device).as_bytes())
+        uuid::Uuid::new_v5(&ns, format!("{}/{}/{}/{what}", self.seed, self.role, self.device).as_bytes())
     }
 
     /// Capture time (TAI ns) of RTP timestamp `rtp_ts`: the latest time the
@@ -268,7 +370,7 @@ impl Writer {
         });
         let (w, _info, created) = self.instance.create_flow_writer(&def.to_string(), None)?;
         let writer = w.to_grain_writer()?;
-        tracing::info!(device = self.device, flow = %id, format = %fmt.describe(), created, "MXL video flow open");
+        tracing::info!(role = self.role, device = self.device, flow = %id, format = %fmt.describe(), created, "MXL video flow open");
         let mut s = self.stats.lock();
         s.video_flow = Some(id.to_string());
         s.video_format = Some(fmt.describe());
@@ -342,7 +444,7 @@ impl Writer {
         });
         let (w, _info, created) = self.instance.create_flow_writer(&def.to_string(), None)?;
         let writer = w.to_samples_writer()?;
-        tracing::info!(device = self.device, flow = %id, rate, channels, created, "MXL audio flow open");
+        tracing::info!(role = self.role, device = self.device, flow = %id, rate, channels, created, "MXL audio flow open");
         self.stats.lock().audio_flow = Some(id.to_string());
         Ok(AudioFlow { rate, channels, writer, next: None })
     }

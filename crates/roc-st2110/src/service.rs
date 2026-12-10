@@ -470,6 +470,8 @@ impl Service {
                 crate::tx::Media::Audio(pk, src)
             }
         };
+        #[cfg(feature = "mxl")]
+        let media = crate::mxl_out::tee(s.device, media);
         let _ = &mut source_dropped;
         #[cfg(feature = "gst")]
         let snapshot = match (&snap_queue, &self.snapshot_dir) {

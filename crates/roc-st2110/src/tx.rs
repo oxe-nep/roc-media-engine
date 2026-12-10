@@ -292,6 +292,10 @@ impl VideoPacketizer {
         self.npackets
     }
 
+    pub fn format(&self) -> &VideoFormat {
+        &self.fmt
+    }
+
     /// Start of unit `k`, TAI ns (exact for fractional rates too).
     fn frame_start(&self, k: u64) -> u64 {
         (k as u128 * 1_000_000_000 * self.fmt.rate_den as u128 / (self.fmt.rate_num as u128 * self.fpu as u128)) as u64
@@ -392,6 +396,10 @@ pub struct AudioPacketizer {
 impl AudioPacketizer {
     pub fn new(channels: u16, ssrc: u32, pt: u8) -> Self {
         AudioPacketizer { channels: channels as usize, ssrc, pt, seq: 0, packet: 0, packets: 0, skipped: 0 }
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
     }
 
     pub fn payload_len(&self) -> usize {

@@ -94,7 +94,8 @@ const GROUP_GAP = 28;
 const HEAD = 24;
 const GRID = 8;
 
-type MxlStatus = { domain: string | null; inputs: { device: number; grains: number; errors: number }[] } | null;
+type MxlFlow = { device: number; grains: number; errors: number };
+type MxlStatus = { domain: string | null; inputs: MxlFlow[]; outputs?: MxlFlow[] } | null;
 
 function mxlOf(status: St2110StatusWithSenders | null): MxlStatus {
   const m = (status as unknown as { mxl?: MxlStatus } | null)?.mxl;
@@ -258,9 +259,13 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
     if (hasInput(c.input)) edges.push({ id: `e:${id}`, from: `in:${c.input}`, to: id });
   }
   if (mxl) {
-    nodes.push({ id: "mxl", kind: "mxl", col: 2, title: "MXL shared memory", sub: mxl.domain ?? "", state: mxl.inputs.some((i) => i.errors > 0) ? "warn" : "ok", accepts: false, emits: false });
+    const flows = [...mxl.inputs, ...(mxl.outputs ?? [])];
+    nodes.push({ id: "mxl", kind: "mxl", col: 2, title: "MXL shared memory", sub: mxl.domain ?? "", state: flows.some((i) => i.errors > 0) ? "warn" : "ok", accepts: false, emits: false });
     for (const i of mxl.inputs) {
       if (hasInput(i.device)) edges.push({ id: `e:mxl:${i.device}`, from: `in:${i.device}`, to: "mxl", faint: true });
+    }
+    for (const o of mxl.outputs ?? []) {
+      if (outputs.some((x) => x.device === o.device)) edges.push({ id: `e:mxl:tx:${o.device}`, from: `out:${o.device}`, to: "mxl", faint: true });
     }
   }
   return { nodes, edges };

@@ -96,6 +96,10 @@ pub struct MxlConfig {
     /// Receiver devices whose video and audio are published.
     #[serde(default)]
     pub inputs: Vec<u32>,
+    /// Sender devices whose video and audio (what they send, e.g. a
+    /// multiviewer) are published.
+    #[serde(default)]
+    pub outputs: Vec<u32>,
 }
 
 fn default_st2110_tx_pp() -> u32 {
