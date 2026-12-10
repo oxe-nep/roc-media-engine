@@ -558,6 +558,10 @@ pub(crate) mod dpdk {
     const LATE_NS: u64 = 2_000_000;
     /// Packets built per stream per loop pass (fairness).
     const BURST: usize = 64;
+    /// With hardware pacing, a stream is built only once this much of it is
+    /// due, so each NIC burst carries ~10 video packets instead of 1–2 (the
+    /// per-call cost of tx_burst dominated at 20+ senders a core).
+    const MIN_BATCH_NS: u64 = 50_000;
     /// Pending packets per leg before giving up on a stuck queue.
     const MAX_PENDING: usize = 4096;
     const PUBLISH_EVERY: Duration = Duration::from_millis(500);
@@ -745,6 +749,7 @@ pub(crate) mod dpdk {
             tracing::info!(nic_minus_system_tai_us = (n as i64 - s as i64) / 1000, "ST 2110 transmit: NIC clock check");
         }
         let lead = if hw { LEAD_NS } else { 0 };
+        let batch = if hw { MIN_BATCH_NS } else { 0 };
         // Passes over 400 µs: logged at most every 10 s, with the count since.
         let mut slow_passes = 0u64;
         let mut last_slow_log: Option<Instant> = None;
@@ -786,7 +791,6 @@ pub(crate) mod dpdk {
             let mut slowest: (u128, &'static str, Option<StreamKey>) = (pass_start.elapsed().as_micros(), "clock read", None);
             let mut worked = false;
             for s in streams.iter_mut() {
-                let part = Instant::now();
                 if !s.started {
                     s.start_after(t + lead);
                     s.started = true;
@@ -794,8 +798,17 @@ pub(crate) mod dpdk {
                 if s.next_time() + LATE_NS < t {
                     s.resync_after(t + lead);
                 }
+                // Nothing to build, send or publish: skip without reading the clock.
+                let due = s.next_time() + batch <= t + lead;
+                if !due
+                    && s.legs.iter().all(|l| l.pending.is_empty())
+                    && pass_start.saturating_duration_since(s.last_publish) < PUBLISH_EVERY
+                {
+                    continue;
+                }
+                let part = Instant::now();
                 let mut built = 0;
-                while built < BURST && s.next_time() <= t + lead {
+                while due && built < BURST && s.next_time() <= t + lead {
                     let when = s.next_time();
                     let len = s.write_next(&mut scratch);
                     let total = HDR_LEN + len;
@@ -882,7 +895,7 @@ pub(crate) mod dpdk {
             }
             // Packets queued this pass whose send time had already passed
             // when the pass ended: the NIC counts these as timestamp_past.
-            if hw {
+            if hw && worked {
                 let t_end = now();
                 for s in streams.iter_mut() {
                     for (i, leg) in s.legs.iter_mut().enumerate() {
