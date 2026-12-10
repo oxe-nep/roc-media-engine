@@ -11,7 +11,9 @@ What it watches (deltas between samples; totals in summary.json):
   outputs  late packets and queue-full sends per leg, NIC drops, skipped
            frames (transport); repeated / dropped source frames (source side)
   NIC      RX imissed / ierrors / rx_nombuf, TX oerrors, send-scheduler
-           (tx_pp_*) errors per port
+           (tx_pp_*) errors per port; from the kernel (ethtool -S) the port's
+           own drops (rx_discards_phy: the NIC had no room, before DPDK sees
+           the packet) and the PAUSE frames it sent (tx_pause_ctrl_phy)
   host     RX worker and TX thread busy %, PTP offset per port (pmc),
            engine restarts, load average
 
@@ -68,15 +70,43 @@ def ptp_offset(domain, uds):
     return float(m.group(1)) if m else None
 
 
+def netdevs():
+    try:
+        import yaml
+
+        return [i["netdev"] for i in yaml.safe_load(open(CONFIG))["nmos"]["interfaces"] if i.get("netdev")]
+    except Exception:
+        return []
+
+
+ETHTOOL = ("rx_discards_phy", "tx_pause_ctrl_phy", "rx_crc_errors_phy", "rx_symbol_err_phy", "link_down_events_phy")
+
+
+def ethtool_counters(devs):
+    out = {}
+    for d in devs:
+        r = subprocess.run(["ethtool", "-S", d], capture_output=True, text=True, timeout=5).stdout
+        for line in r.splitlines():
+            k, _, v = line.strip().partition(":")
+            if k in ETHTOOL:
+                try:
+                    out[(d, k)] = int(v)
+                except ValueError:
+                    pass
+    return out
+
+
 def engine_pid():
     out = subprocess.run(["systemctl", "show", "-p", "MainPID", "--value", "roc-media-engine"], capture_output=True, text=True)
     return out.stdout.strip()
 
 
-def counters(d):
+def counters(d, eth=None):
     """Flatten the status into {(entity, counter): value} for counters that
     must not grow, split into 'fault' and 'source' classes."""
     c = {}
+    for (dev, k), v in (eth or {}).items():
+        c[("nic." + dev, k, "fault")] = v
 
     def put(ent, name, v, cls="fault"):
         if isinstance(v, (int, float)):
@@ -145,6 +175,7 @@ class Soak:
         self.end = time.time() + hours * 3600
         self.key = api_key()
         self.domain, self.uds = ptp_sockets()
+        self.devs = netdevs()
         self.prev = None
         self.pid = None
         self.summary = {
@@ -179,7 +210,11 @@ class Soak:
             self.summary["api_failures"] += 1
             self.event("API FAILURE %s" % e)
             return
-        cur = counters(d)
+        try:
+            eth = ethtool_counters(self.devs)
+        except Exception:
+            eth = {}
+        cur = counters(d, eth)
         g = gauges(d)
         ptp = {}
         for u in self.uds:

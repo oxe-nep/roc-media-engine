@@ -272,6 +272,13 @@ struct rte_mempool *roc_dpdk_tx_pool(uint32_t n, uint16_t port, char *err, size_
     return mp;
 }
 
+// Hardware rate limit of a TX queue, Mbps (0 = none). mlx5 supports it
+// from DPDK 26.07; older builds return -ENOTSUP.
+int roc_dpdk_set_rate(uint16_t port, uint16_t queue, uint32_t mbps)
+{
+    return rte_eth_set_queue_rate_limit(port, queue, mbps);
+}
+
 // The pool's handler ("stack", "ring_mp_mc", ...), for the log.
 const char *roc_dpdk_pool_ops(struct rte_mempool *mp)
 {

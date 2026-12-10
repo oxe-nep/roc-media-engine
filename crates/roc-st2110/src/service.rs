@@ -172,6 +172,9 @@ fn rx_config(nmos: &NmosConfig, cfg: &St2110Config) -> Result<RxConfig, String> 
         tx_queues: (nmos.senders.len() * 2) as u16,
         tx_pp_ns: cfg.tx_pp_ns,
         tx_ts_gap_ns: cfg.tx_ts_gap_ns,
+        tx_rate_pacing: cfg.tx_pacing == roc_config::TxPacing::Rate,
+        tx_rate_margin: cfg.tx_rate_margin_pct.clamp(0.0, 5.0) / 100.0,
+        tx_devargs: cfg.tx_devargs.clone().filter(|d| !d.trim().is_empty()),
     })
 }
 

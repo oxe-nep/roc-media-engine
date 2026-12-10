@@ -92,10 +92,38 @@ pub struct St2110Config {
     /// work for 1080p50 (timed pairs, still ST 2110-21 narrow: CMAX ≥ 4).
     #[serde(default)]
     pub tx_ts_gap_ns: u32,
+    /// How video senders are paced with hardware pacing on. `timestamps`:
+    /// every packet carries its send time (the ConnectX-6 Dx scheduler tops
+    /// out near 6 Mpps a port). `rate`: each video queue gets a hardware rate
+    /// limit (one packet per TRS) and only the first packet of each frame or
+    /// field is timed; needs DPDK 26.07 or later (mlx5 per-queue rate limit).
+    #[serde(default)]
+    pub tx_pacing: TxPacing,
+    /// `rate` pacing: added to the computed rate, % (default 1). Keep it
+    /// under ~2.5: a frame may finish at most the build-ahead (500 µs) early.
+    #[serde(default = "default_st2110_tx_rate_margin")]
+    pub tx_rate_margin_pct: f64,
+    /// Extra mlx5 devargs for both ports, e.g.
+    /// `tx_burst_bound=2600,tx_typical_pkt_sz=1266` (DPDK 26.07+).
+    #[serde(default)]
+    pub tx_devargs: Option<String>,
     /// Publish received inputs as MXL flows in a shared-memory domain, for
     /// other processes on this host. Needs a build with `--features mxl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mxl: Option<MxlConfig>,
+}
+
+/// See `St2110Config::tx_pacing`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TxPacing {
+    #[default]
+    Timestamps,
+    Rate,
+}
+
+fn default_st2110_tx_rate_margin() -> f64 {
+    1.0
 }
 
 impl St2110Config {

@@ -292,6 +292,22 @@ impl VideoPacketizer {
         self.npackets
     }
 
+    /// TRS: time between packets within the active part of a unit, ns.
+    pub fn packet_spacing_ns(&self) -> f64 {
+        let t_frame = 1e9 * self.fmt.rate_den as f64 / self.fmt.rate_num as f64;
+        t_frame * self.unit_lines as f64 / (self.tro.1 as f64 * self.npackets as f64)
+    }
+
+    /// The largest RTP packet (header + payload), bytes.
+    pub fn max_packet_len(&self) -> usize {
+        VIDEO_RTP_HDR + self.segments.iter().map(|s| s.len).max().unwrap_or(0)
+    }
+
+    /// The next packet is the first of a frame (or field).
+    pub fn at_unit_start(&self) -> bool {
+        self.pkt == 0
+    }
+
     pub fn format(&self) -> &VideoFormat {
         &self.fmt
     }
@@ -476,6 +492,18 @@ pub enum Media {
 }
 
 impl Media {
+    /// Rate for a hardware rate limit, Mbps, rounded up: one packet per TRS
+    /// (Ethernet frame incl. FCS), plus `margin` (0.01 = 1 %). Video only.
+    pub fn rate_limit_mbps(&self, margin: f64) -> Option<u32> {
+        match self {
+            Media::Video(pk, _) => {
+                let bits = ((HDR_LEN + pk.max_packet_len() + 4) * 8) as f64;
+                Some((bits / pk.packet_spacing_ns() * 1000.0 * (1.0 + margin)).ceil() as u32)
+            }
+            Media::Audio(..) => None,
+        }
+    }
+
     /// Packets per second (per leg), to spread streams over transmit threads.
     pub fn packet_rate(&self) -> u64 {
         match self {
@@ -527,6 +555,8 @@ pub struct SendStatus {
     pub leg_queue_full: Vec<u64>,
     pub mbps: f64,
     pub legs: usize,
+    /// Hardware rate limit on the queue (`rate` pacing), Mbps.
+    pub rate_limit_mbps: Option<u32>,
 }
 
 #[cfg(feature = "dpdk")]
@@ -613,6 +643,8 @@ pub(crate) mod dpdk {
         bytes_at_publish: u64,
         /// Send time of the last packet handed to the NIC with a timestamp.
         last_timed: u64,
+        /// The queue has a hardware rate limit: only frame starts are timed.
+        pub rate_paced: bool,
     }
 
     impl Active {
@@ -636,6 +668,15 @@ pub(crate) mod dpdk {
                 last_publish: Instant::now(),
                 bytes_at_publish: 0,
                 last_timed: 0,
+                rate_paced: false,
+            }
+        }
+
+        /// The next packet starts a frame (or field); always true for audio.
+        fn at_unit_start(&self) -> bool {
+            match &self.media {
+                Media::Video(p, _) => p.at_unit_start(),
+                Media::Audio(..) => true,
             }
         }
 
@@ -814,11 +855,15 @@ pub(crate) mod dpdk {
                 let mut built = 0;
                 while due && built < BURST && s.next_time() <= t + lead {
                     let when = s.next_time();
+                    let unit_start = s.at_unit_start();
                     let len = s.write_next(&mut scratch);
                     let total = HDR_LEN + len;
-                    // 0 = right behind the previous packet of this queue.
+                    // 0 = right behind the previous packet of this queue
+                    // (or, rate paced, one rate interval after it).
                     let ts = if !hw {
                         0
+                    } else if s.rate_paced {
+                        if unit_start { when } else { 0 }
                     } else if ts_gap == 0 || when >= s.last_timed + ts_gap || when < s.last_timed {
                         s.last_timed = when;
                         when
@@ -1063,6 +1108,25 @@ mod tests {
         assert_eq!(rate(&p), 4 * 1080 * 50);
         assert_eq!(rate(&i), rate(&p) / 2);
         assert_eq!(Media::Audio(AudioPacketizer::new(16, 1, 97), Box::new(ToneSource::new(16))).packet_rate(), 8000);
+    }
+
+    #[test]
+    fn rate_limit_is_one_packet_per_trs() {
+        let p = fmt1080p50();
+        let i = VideoFormat { rate_num: 25, interlaced: true, ..p.clone() };
+        let media = |f: &VideoFormat| Media::Video(VideoPacketizer::new(f.clone(), 1, 96).unwrap(), Box::new(FrameQueue::default()));
+        let mp = media(&p);
+        if let Media::Video(pk, _) = &mp {
+            // 20 ms × 1080/1125 over 4320 packets.
+            assert!((pk.packet_spacing_ns() - 4444.444).abs() < 0.01, "{}", pk.packet_spacing_ns());
+            assert!(pk.at_unit_start());
+        }
+        // (42 + 20 + 1200 + 4 FCS) × 8 bits every 4.444 µs = 2278.8 Mbps.
+        assert_eq!(mp.rate_limit_mbps(0.0), Some(2279));
+        assert_eq!(mp.rate_limit_mbps(0.01), Some(2302));
+        // Fields: half the packets, twice the spacing.
+        assert_eq!(media(&i).rate_limit_mbps(0.0), Some(1140));
+        assert_eq!(Media::Audio(AudioPacketizer::new(16, 1, 97), Box::new(ToneSource::new(16))).rate_limit_mbps(0.01), None);
     }
 
     #[test]

@@ -71,6 +71,8 @@ pub struct TxThreadStatus {
 pub struct TxStatus {
     pub cpus: Vec<u32>,
     pub threads: Vec<TxThreadStatus>,
+    /// `timestamps` or `rate` (see st2110.tx_pacing).
+    pub pacing: String,
     /// The NIC paces packets (mlx5 tx_pp).
     pub hardware_pacing: bool,
     pub streams: usize,
@@ -96,6 +98,12 @@ pub struct RxConfig {
     pub tx_pp_ns: u32,
     /// Minimum gap between timed packets of a stream, ns (0 = all timed).
     pub tx_ts_gap_ns: u32,
+    /// Video queues get a hardware rate limit; only frame starts are timed.
+    pub tx_rate_pacing: bool,
+    /// Added to the computed rate (0.01 = 1 %).
+    pub tx_rate_margin: f64,
+    /// Extra mlx5 devargs, appended to each port's.
+    pub tx_devargs: Option<String>,
 }
 
 /// Handle to the receive path (its control thread).
@@ -208,6 +216,7 @@ mod dpdk {
         ) -> c_int;
         fn roc_dpdk_tx_pool(n: u32, port: u16, err: *mut c_char, errlen: usize) -> *mut c_void;
         fn roc_dpdk_pool_ops(mp: *mut c_void) -> *const c_char;
+        fn roc_dpdk_set_rate(port: u16, queue: u16, mbps: u32) -> c_int;
         fn roc_dpdk_mac(port: u16, mac: *mut u8) -> c_int;
         fn roc_dpdk_tx_stats(port: u16, opackets: *mut u64, oerrors: *mut u64) -> c_int;
         fn roc_dpdk_xstat(port: u16, name: *const c_char, value: *mut u64) -> c_int;
@@ -339,7 +348,11 @@ mod dpdk {
         for pci in &cfg.pci {
             a.push("-a".into());
             // Send scheduling is a probe-time devarg.
-            a.push(if tx_hw(cfg) { format!("{pci},tx_pp={}", cfg.tx_pp_ns) } else { pci.clone() });
+            let mut d = if tx_hw(cfg) { format!("{pci},tx_pp={}", cfg.tx_pp_ns) } else { pci.clone() };
+            if let Some(extra) = cfg.tx_devargs.as_deref().filter(|_| tx_enabled(cfg)) {
+                d = format!("{d},{}", extra.trim().trim_start_matches(','));
+            }
+            a.push(d);
         }
         a.extend(cfg.eal_args.iter().cloned());
         a
@@ -419,6 +432,11 @@ mod dpdk {
         let (tx_cpus, tx_queues, hw) =
             (if tx_enabled(&cfg) { cfg.tx_cpus.clone() } else { Vec::new() }, cfg.tx_queues, tx_hw(&cfg));
         let ts_gap = cfg.tx_ts_gap_ns as u64;
+        // Rate pacing times frame starts with the NIC clock: needs tx_pp.
+        let rate = cfg.tx_rate_pacing.then_some(cfg.tx_rate_margin).filter(|_| hw);
+        if cfg.tx_rate_pacing && rate.is_none() {
+            tracing::warn!("st2110.tx_pacing: rate needs hardware pacing (tx_pp_ns > 0); using timestamps");
+        }
         let pcis = cfg.pci.clone();
         status.lock().workers = cpus.iter().map(|&cpu| WorkerStatus { cpu, ..Default::default() }).collect();
 
@@ -480,11 +498,12 @@ mod dpdk {
         tracing::info!(cpus = ?cpus, "ST 2110: receive workers running");
 
         let mut tx = match tx_cpus.is_empty() {
-            false => match start_tx(&tx_cpus, tx_queues, hw, ts_gap, &ports) {
+            false => match start_tx(&tx_cpus, tx_queues, hw, ts_gap, rate, &ports) {
                 Ok(t) => {
                     status.lock().tx = Some(TxStatus {
                         cpus: tx_cpus.clone(),
                         threads: tx_cpus.iter().map(|&cpu| TxThreadStatus { cpu, ..Default::default() }).collect(),
+                        pacing: if rate.is_some() { "rate" } else { "timestamps" }.into(),
                         hardware_pacing: hw,
                         ports: pcis.iter().map(|p| TxPortStatus { pci: p.clone(), ..Default::default() }).collect(),
                         ..Default::default()
@@ -607,10 +626,12 @@ mod dpdk {
     /// The transmit threads' handle, held by the control thread.
     struct TxHandle {
         threads: Vec<TxThread>,
-        /// Stream → (thread, weight in packets/s).
-        placed: Vec<(StreamKey, usize, u64)>,
+        /// Stream → (thread, weight in packets/s, queue, rate-limited ports).
+        placed: Vec<(StreamKey, usize, u64, u16, Vec<u16>)>,
         ports: Vec<u16>,
         macs: Vec<[u8; 6]>,
+        /// `rate` pacing, with its margin.
+        rate: Option<f64>,
     }
 
     impl TxHandle {
@@ -636,20 +657,50 @@ mod dpdk {
             let key = s.key;
             let weight = s.media.packet_rate();
             let t = self.pick();
-            let active = Active::new(s.key, legs, s.media, s.status, s.source_dropped);
-            self.threads[t].cmds.send(TxCmd::Add(Box::new(active))).map_err(|_| "transmit thread is gone".to_string())?;
-            self.placed.push((key, t, weight));
-            tracing::info!(device = key.0, kind = ?key.1, queue, legs = n, cpu = self.threads[t].cpu, "ST 2110: sending started");
+            // Rate pacing: the queue's limit is set before the first packet.
+            let mbps = self.rate.and_then(|m| s.media.rate_limit_mbps(m));
+            let mut limited = Vec::new();
+            if let Some(mbps) = mbps {
+                for leg in &legs {
+                    let rc = unsafe { roc_dpdk_set_rate(leg.port, queue, mbps) };
+                    if rc != 0 {
+                        for &p in &limited {
+                            unsafe { roc_dpdk_set_rate(p, queue, 0) };
+                        }
+                        let why = if rc == -libc::ENOTSUP { " (not supported: DPDK 26.07+ needed)".to_string() } else { String::new() };
+                        return Err(format!("rate limit {mbps} Mbps on port {} queue {queue}: error {rc}{why}", leg.port));
+                    }
+                    limited.push(leg.port);
+                }
+                s.status.lock().rate_limit_mbps = Some(mbps);
+            }
+            let mut active = Active::new(s.key, legs, s.media, s.status, s.source_dropped);
+            active.rate_paced = mbps.is_some();
+            if self.threads[t].cmds.send(TxCmd::Add(Box::new(active))).is_err() {
+                for &p in &limited {
+                    unsafe { roc_dpdk_set_rate(p, queue, 0) };
+                }
+                return Err("transmit thread is gone".to_string());
+            }
+            self.placed.push((key, t, weight, queue, limited));
+            tracing::info!(device = key.0, kind = ?key.1, queue, legs = n, cpu = self.threads[t].cpu, rate_mbps = ?mbps, "ST 2110: sending started");
             Ok(())
         }
 
         fn remove(&mut self, key: StreamKey) {
             let Some(i) = self.placed.iter().position(|p| p.0 == key) else { return };
-            let (_, t, _) = self.placed.swap_remove(i);
+            let (_, t, _, queue, limited) = self.placed.swap_remove(i);
             let (reply, rx) = std::sync::mpsc::channel();
             if self.threads[t].cmds.send(crate::tx::dpdk::Cmd::Remove { key, reply }).is_ok() {
                 // Dropped here, off the transmit thread.
                 let _ = rx.recv();
+            }
+            // The queue may next carry a stream that must not be limited.
+            for p in limited {
+                let rc = unsafe { roc_dpdk_set_rate(p, queue, 0) };
+                if rc != 0 {
+                    tracing::warn!(port = p, queue, rc, "ST 2110: clearing a TX rate limit failed");
+                }
             }
         }
 
@@ -672,7 +723,7 @@ mod dpdk {
     }
 
     /// Create the TX mempool and start a transmit thread on each of `cpus`.
-    fn start_tx(cpus: &[u32], tx_queues: u16, hw: bool, ts_gap: u64, ports: &[u16]) -> Result<TxHandle, String> {
+    fn start_tx(cpus: &[u32], tx_queues: u16, hw: bool, ts_gap: u64, rate: Option<f64>, ports: &[u16]) -> Result<TxHandle, String> {
         let mut err = ErrBuf::new();
         // One pool for all threads: each registered thread has its own cache.
         let n = (ports.len() as u32 * tx_queues as u32 * TX_DESC as u32 * 2).max(4096) - 1;
@@ -717,7 +768,7 @@ mod dpdk {
             threads.push(TxThread { cpu, cmds: tx, busy_ns, last: (0, std::time::Instant::now()), busy_pct: 0.0 });
         }
         tracing::info!(?cpus, tx_queues, mbufs = n, pool = %ops, hardware_pacing = hw, ts_gap_ns = ts_gap, "ST 2110: transmit threads running");
-        Ok(TxHandle { threads, placed: Vec::new(), ports: ports.to_vec(), macs })
+        Ok(TxHandle { threads, placed: Vec::new(), ports: ports.to_vec(), macs, rate })
     }
 
     fn read_tx_counters(ports: &[u16], status: &Arc<Mutex<RxStatus>>) {
