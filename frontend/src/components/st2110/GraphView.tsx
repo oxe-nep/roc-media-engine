@@ -8,16 +8,24 @@ import {
   useState,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
 } from "react";
 import {
+  addModule,
   addSt2110Channel,
   fetchGraphLayout,
+  fetchModules,
+  fetchMxlFlows,
+  removeModule,
   removeSt2110Channel,
   saveGraphLayout,
   setSt2110OutputDelay,
   setSt2110OutputSource,
   updateSt2110Channel,
   type GraphLayout,
+  type ModuleInfo,
+  type Modules,
+  type MxlFlowInfo,
   type St2110Outputs,
   type St2110StatusWithSenders,
 } from "@/lib/api";
@@ -34,6 +42,7 @@ import {
   signalOf,
   sourceInput,
   sourceKind,
+  sourceModule,
   useSt2110,
   type MvSpec,
   type Signal,
@@ -47,9 +56,11 @@ import {
  * dropped on another moves to the nearest free spot), added from the toolbar
  * or the right-click menu, and removed from their panel or menu. Phase 1 of
  * the module graph: drawn from, and edited through, the existing routing API.
+ * Modules (MXL sources so far) are real engine objects: added from the flow
+ * browser, wired to an output like any source.
  */
 
-type Kind = "input" | "test" | "player" | "tc" | "multiview" | "output" | "channel" | "mxl";
+type Kind = "input" | "module" | "test" | "player" | "tc" | "multiview" | "output" | "channel" | "mxl";
 
 type GNode = {
   id: string;
@@ -65,6 +76,8 @@ type GNode = {
   /** ST 2110 input number. */
   input?: number;
   channel?: number;
+  /** Engine module id. */
+  module?: string;
   /** Placed from the toolbar, not on air yet. */
   pending?: boolean;
   /** Multiviewer layout (null: pending one not set up yet). */
@@ -102,9 +115,23 @@ function mxlOf(status: St2110StatusWithSenders | null): MxlStatus {
   return m && Array.isArray(m.inputs) ? m : null;
 }
 
-function sourceLabel(source: string): string {
+/** A module as a node title: an MXL source by its flow's label. */
+function moduleTitle(m: ModuleInfo): string {
+  if (m.kind === "mxl-source") {
+    const label = m.status.video_label ?? m.status.audio_label;
+    return label ? `MXL · ${label.replace(/ (video|audio)$/i, "")}` : `MXL source ${m.id}`;
+  }
+  return `${m.kind} ${m.id}`;
+}
+
+function sourceLabel(source: string, mods?: ModuleInfo[]): string {
   const k = sourceKind(source);
   const n = sourceInput(source);
+  if (k === "module") {
+    const id = sourceModule(source);
+    const m = mods?.find((x) => x.id === id);
+    return m ? moduleTitle(m) : `Module ${id}`;
+  }
   if (k === "test") return "Test signal";
   if (k === "playback") return "Media player";
   if (k === "multiview") {
@@ -116,7 +143,13 @@ function sourceLabel(source: string): string {
   return source;
 }
 
-function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | null, showAll: boolean, pending: GraphLayout["pending"]) {
+function build(
+  status: St2110StatusWithSenders | null,
+  outs: St2110Outputs | null,
+  showAll: boolean,
+  pending: GraphLayout["pending"],
+  mods: ModuleInfo[],
+) {
   const nodes: GNode[] = [];
   const edges: GEdge[] = [];
   const outputs = outs?.outputs ?? [];
@@ -158,6 +191,23 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
     });
   }
   const hasInput = (n: number | null | undefined) => n != null && inputs.includes(n);
+
+  for (const m of mods) {
+    const st = m.status;
+    const running = st.state === "running";
+    const what = [m.video_format ?? st.video_format, st.audio_channels ? `${st.audio_channels} ch` : null].filter(Boolean).join(" · ");
+    nodes.push({
+      id: `mod:${m.id}`,
+      kind: "module",
+      col: 0,
+      title: moduleTitle(m),
+      sub: running ? what || "running" : (st.last_error ?? st.state ?? "starting"),
+      state: running ? "ok" : "warn",
+      accepts: false,
+      emits: true,
+      module: m.id,
+    });
+  }
 
   nodes.push({ id: "test", kind: "test", col: 1, title: "Test signal", sub: "bars · tone · ident · time", accepts: false, emits: true });
   const players = outputs.filter((o) => sourceKind(o.source) === "playback");
@@ -202,6 +252,9 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
       edges.push({ id: `e:player:${o.device}`, from: "player", to, output: o.device });
     } else if (k === "test") {
       edges.push({ id: `e:test:${o.device}`, from: "test", to, output: o.device });
+    } else if (k === "module") {
+      const id = sourceModule(o.source);
+      if (id && mods.some((m) => m.id === id)) edges.push({ id: `e:mod:${id}:${o.device}`, from: `mod:${id}`, to, output: o.device });
     } else if (k === "channel" && hasInput(n)) {
       edges.push({ id: `e:in:${n}:${o.device}`, from: `in:${n}`, to, output: o.device, label: o.delay_ms > 0 ? `+${o.delay_ms} ms` : undefined });
     }
@@ -246,7 +299,7 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
       kind: "output",
       col: 2,
       title: `TX ${o.device}${o.label ? ` · ${o.label}` : ""}`,
-      sub: `${o.video_format} · ${sourceLabel(o.source)}${o.enabled ? "" : " · disabled"}`,
+      sub: `${o.video_format} · ${sourceLabel(o.source, mods)}${o.enabled ? "" : " · disabled"}`,
       state,
       accepts: true,
       emits: false,
@@ -260,7 +313,7 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
   }
   if (mxl) {
     const flows = [...mxl.inputs, ...(mxl.outputs ?? [])];
-    nodes.push({ id: "mxl", kind: "mxl", col: 2, title: "MXL shared memory", sub: mxl.domain ?? "", state: flows.some((i) => i.errors > 0) ? "warn" : "ok", accepts: false, emits: false });
+    nodes.push({ id: "mxl", kind: "mxl", col: 2, title: "MXL publish", sub: mxl.domain ?? "", state: flows.some((i) => i.errors > 0) ? "warn" : "ok", accepts: false, emits: false });
     for (const i of mxl.inputs) {
       if (hasInput(i.device)) edges.push({ id: `e:mxl:${i.device}`, from: `in:${i.device}`, to: "mxl", faint: true });
     }
@@ -273,6 +326,7 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
 
 const GROUP: Record<Kind, string> = {
   input: "inputs",
+  module: "modules",
   test: "generators",
   player: "generators",
   tc: "processing",
@@ -354,6 +408,9 @@ export default function GraphView() {
   /** The add-channel form: closed, open, or open for one input. */
   const [adding, setAdding] = useState<boolean | number>(false);
   const [menu, setMenu] = useState<Menu | null>(null);
+  /** The MXL flow browser: closed, open, or open to place the new node at a spot. */
+  const [browse, setBrowse] = useState<Pos | true | null>(null);
+  const [mods, setMods] = useState<Modules | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const press = useRef<{ id: string; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
   /** When the last drag ended: its trailing click must not close a popover. */
@@ -365,6 +422,20 @@ export default function GraphView() {
       .catch(() => {});
   }, []);
 
+  // Modules carry live counters: poll them (an engine without them: none).
+  const reloadMods = useCallback(() => {
+    fetchModules()
+      .then(setMods)
+      .catch(() => setMods(null));
+  }, []);
+  useEffect(() => {
+    reloadMods();
+    const t = setInterval(reloadMods, 3000);
+    return () => clearInterval(t);
+  }, [reloadMods]);
+  const modList = useMemo(() => mods?.modules ?? [], [mods]);
+  const canMxl = !!mods?.kinds.some((k) => k.kind === "mxl-source");
+
   const persist = useCallback(async (next: GraphLayout) => {
     setSaved(next);
     try {
@@ -374,7 +445,7 @@ export default function GraphView() {
     }
   }, []);
 
-  const { nodes, edges } = useMemo(() => build(status, outputs, showAll, saved.pending), [status, outputs, showAll, saved.pending]);
+  const { nodes, edges } = useMemo(() => build(status, outputs, showAll, saved.pending, modList), [status, outputs, showAll, saved.pending, modList]);
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const auto = useMemo(() => autoLayout(nodes), [nodes]);
   const custom = Object.keys(saved.positions ?? {}).length > 0;
@@ -470,6 +541,9 @@ export default function GraphView() {
           };
         }
         if (from.kind === "test") return { ...at, title, body: onAir, choices: [{ label: "Test signal", run: set("test") }] };
+        if (from.kind === "module" && from.module) {
+          return { ...at, title, body: `${onAir} The output takes the module's video format.`, choices: [{ label: from.title, run: set(`module:${from.module}`) }] };
+        }
         if (from.kind === "player") return { ...at, title, body: `${onAir} Pick the files on the Outputs tab.`, choices: [{ label: "Media player", run: set("playback") }] };
         if (from.kind === "tc" || from.kind === "multiview") {
           const source =
@@ -628,6 +702,7 @@ export default function GraphView() {
       const items: MenuItem[] = [
         { label: "Add multiviewer", icon: "fa-table-cells", run: () => addPending("multiview", at) },
         { label: "Add timecode inserter", icon: "fa-clock", run: () => addPending("tc", at) },
+        ...(canMxl ? [{ label: "Add MXL source…", icon: "fa-right-to-bracket", run: () => setBrowse(at) }] : []),
         { label: "Add channel…", icon: "fa-plus", run: () => setAdding(true) },
         "sep",
         { label: showAll ? "Hide unused inputs" : "Show unused inputs", run: () => setShowAll((v) => !v) },
@@ -644,6 +719,18 @@ export default function GraphView() {
     if (n.kind === "input" && n.input != null) {
       const k = n.input;
       items.push({ label: `New channel on RX ${k}…`, icon: "fa-plus", run: () => setAdding(k) });
+    }
+    if (n.kind === "module" && n.module) {
+      const id = n.module;
+      items.push("sep", {
+        label: "Remove…",
+        danger: true,
+        run: ask(`Remove ${n.title}`, "Stops reading its flows and removes it.", "Remove", async () => {
+          await removeModule(id);
+          reloadMods();
+          setSel((s) => (s === n.id ? null : s));
+        }),
+      });
     }
     if (n.kind === "channel" && n.channel != null) {
       const id = n.channel;
@@ -691,8 +778,8 @@ export default function GraphView() {
     setError(null);
     setPop({
       ...local(e.clientX, e.clientY),
-      title: `TX ${d}: ${sourceLabel(o.source)}`,
-      body: `Startup source: ${sourceLabel(o.configured_source)}.`,
+      title: `TX ${d}: ${sourceLabel(o.source, modList)}`,
+      body: `Startup source: ${sourceLabel(o.configured_source, modList)}.`,
       choices: o.source !== o.configured_source ? [{ label: "Back to the startup source", run: () => setSt2110OutputSource(d, null) }] : [],
       delayFor: sourceKind(o.source) === "channel" ? d : undefined,
     });
@@ -741,6 +828,18 @@ export default function GraphView() {
           <button type="button" className="s2-btn sm" onClick={() => addPending("multiview")}>
             + Multiviewer
           </button>
+          {canMxl ? (
+            <button
+              type="button"
+              className="s2-btn sm"
+              onClick={(e) => {
+                e.stopPropagation();
+                setBrowse((b) => (b ? null : true));
+              }}
+            >
+              + MXL source
+            </button>
+          ) : null}
           <span className="s2-graph-sep" />
           <button type="button" className="s2-btn sm" disabled={!custom} onClick={() => void persist({ ...saved, positions: {} })} title="Back to the column layout">
             Reset layout
@@ -757,6 +856,18 @@ export default function GraphView() {
           inputs={outputs.inputs ?? []}
           initial={typeof adding === "number" ? adding : undefined}
           onDone={() => setAdding(false)}
+        />
+      ) : null}
+      {browse ? (
+        <MxlBrowser
+          onClose={() => setBrowse(null)}
+          onCreate={(id) => {
+            const at = browse;
+            setBrowse(null);
+            reloadMods();
+            if (at && at !== true) void persist({ ...saved, positions: withSpot(`mod:${id}`, at) });
+            setSel(`mod:${id}`);
+          }}
         />
       ) : null}
       {error ? <div className="s2-err">{error}</div> : null}
@@ -885,8 +996,10 @@ export default function GraphView() {
           key={selNode.id}
           node={selNode}
           outputs={outputs}
+          mods={modList}
           onClose={() => setSel(null)}
           onPending={(patch) => setPending(selNode.id, patch)}
+          onModules={reloadMods}
         />
       ) : null}
     </div>
@@ -896,16 +1009,45 @@ export default function GraphView() {
 function NodePanel({
   node,
   outputs,
+  mods,
   onClose,
   onPending,
+  onModules,
 }: {
   node: GNode;
   outputs: St2110Outputs;
+  mods: ModuleInfo[];
   onClose: () => void;
   /** Change (or with null, remove) a node that is not on air yet. */
   onPending: (patch: { source?: string } | null) => Promise<void>;
+  /** Modules changed: reload them. */
+  onModules: () => void;
 }) {
   const { refresh } = useSt2110();
+  if (node.kind === "module" && node.module) {
+    const m = mods.find((x) => x.id === node.module);
+    const users = outputs.outputs.filter((o) => o.source === `module:${node.module}`).map((o) => `TX ${o.device}`);
+    return (
+      <Panel title={node.title} onClose={onClose}>
+        {m ? <ModuleDetails m={m} users={users} /> : <p className="s2-muted s2-gpanel-note">Module {node.module} is gone.</p>}
+        <section className="s2-gsec">
+          {users.length ? (
+            <p className="s2-muted s2-gpanel-note">{users.join(", ")} plays this module: give it another source to remove the module.</p>
+          ) : (
+            <Confirm
+              label="Remove"
+              question="Stops reading its flows and removes the module."
+              run={() => removeModule(node.module!)}
+              onDone={() => {
+                onModules();
+                onClose();
+              }}
+            />
+          )}
+        </section>
+      </Panel>
+    );
+  }
   if (node.kind === "input" && node.input != null) {
     return (
       <Panel title={`RX ${node.input}`} onClose={onClose}>
@@ -959,7 +1101,7 @@ function NodePanel({
           ) : o && o.source !== o.configured_source ? (
             <Confirm
               label="Remove"
-              question={`TX ${o.device} goes back to its startup source: ${sourceLabel(o.configured_source)}.`}
+              question={`TX ${o.device} goes back to its startup source: ${sourceLabel(o.configured_source, mods)}.`}
               run={() => setSt2110OutputSource(o.device, null)}
               onDone={onClose}
             />
@@ -997,7 +1139,7 @@ function NodePanel({
   const text: Partial<Record<Kind, string>> = {
     test: "Colour bars, tone, ident and time. Wire it to an output to send it.",
     player: "Plays files from the media library. Wire it to an output, then pick the files on the Outputs tab.",
-    mxl: "Inputs published as MXL flows in shared memory (st2110.mxl in the config).",
+    mxl: "Inputs and outputs published as MXL flows in shared memory (st2110.mxl.inputs and .outputs in the config).",
   };
   return (
     <Panel title={node.title} onClose={onClose}>
@@ -1042,6 +1184,136 @@ function ChannelPanel({ id, name, input, onRemoved }: { id: number; name: string
         <Confirm label="Delete channel" question="Stops its preview, recordings and stream, and removes it." run={() => removeSt2110Channel(id)} onDone={onRemoved} />
       </section>
     </>
+  );
+}
+
+/** What a module reads and how it is doing. */
+function ModuleDetails({ m, users }: { m: ModuleInfo; users: string[] }) {
+  const st = m.status;
+  const row = (k: string, v: ReactNode) =>
+    v == null || v === "" ? null : (
+      <div className="s2-kv">
+        <span>{k}</span>
+        <span>{v}</span>
+      </div>
+    );
+  return (
+    <>
+      <p className="s2-muted s2-gpanel-note">
+        Reads MXL flows from shared memory and publishes them as <code>{m.stream}</code>. Wire it to an output to send it.
+        {users.length ? ` On air on ${users.join(", ")}.` : ""}
+      </p>
+      <section className="s2-gsec">
+        <h4>Flows</h4>
+        {row("video", st.video_flow ? `${st.video_label ?? ""} ${st.video_format ? `· ${st.video_format}` : ""}`.trim() || st.video_flow : "none")}
+        {st.video_flow ? row("video id", <code>{st.video_flow}</code>) : null}
+        {row("audio", st.audio_flow ? `${st.audio_label ?? ""} ${st.audio_channels ? `· ${st.audio_channels} ch (first 8 used)` : ""}`.trim() || st.audio_flow : "none")}
+        {st.audio_flow ? row("audio id", <code>{st.audio_flow}</code>) : null}
+      </section>
+      <section className="s2-gsec">
+        <h4>Status</h4>
+        {row("state", st.state)}
+        {st.video_flow ? row("grains read", `${st.grains ?? 0} · missed ${st.grains_missed ?? 0} · resyncs ${st.video_resyncs ?? 0}`) : null}
+        {st.audio_flow ? row("audio chunks", `${st.audio_chunks ?? 0} · missed ${st.audio_missed ?? 0} · resyncs ${st.audio_resyncs ?? 0}`) : null}
+        {st.last_error ? <div className="s2-err">{st.last_error}</div> : null}
+      </section>
+    </>
+  );
+}
+
+/** The MXL domain's flows, paired by group (video + audio); pick some to read as a new MXL source. */
+function MxlBrowser({ onCreate, onClose }: { onCreate: (id: string) => void; onClose: () => void }) {
+  const [flows, setFlows] = useState<MxlFlowInfo[] | null>(null);
+  const [domain, setDomain] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => {
+    setError(null);
+    fetchMxlFlows()
+      .then((r) => {
+        setFlows(r.flows);
+        setDomain(r.domain);
+      })
+      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+  }, []);
+  useEffect(load, [load]);
+  const groups = useMemo(() => {
+    const g = new Map<string, MxlFlowInfo[]>();
+    for (const f of flows ?? []) {
+      if (f.kind !== "video" && f.kind !== "audio") continue;
+      const k = f.group ?? f.id;
+      g.set(k, [...(g.get(k) ?? []), f]);
+    }
+    return [...g.entries()];
+  }, [flows]);
+  const add = async (video?: string, audio?: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await addModule("mxl-source", { video: video ?? null, audio: audio ?? null });
+      onCreate(r.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="s2-mxl-browser" onClick={(e) => e.stopPropagation()}>
+      <div className="s2-mxl-head">
+        <span>
+          MXL flows <span className="s2-muted">{domain}</span>
+        </span>
+        <span className="s2-gactions">
+          <button type="button" className="s2-btn sm" onClick={load} disabled={busy}>
+            Refresh
+          </button>
+          <button type="button" className="s2-btn sm" onClick={onClose}>
+            Close
+          </button>
+        </span>
+      </div>
+      {error ? <div className="s2-err">{error}</div> : null}
+      {flows && groups.length === 0 ? <p className="s2-muted">No video or audio flows in the domain.</p> : null}
+      {groups.map(([name, fs]) => {
+        const v = fs.find((f) => f.kind === "video");
+        const a = fs.find((f) => f.kind === "audio");
+        return (
+          <div key={name} className="s2-mxl-group">
+            <div className="s2-mxl-gname">
+              <span title={name}>{name}</span>
+              {fs.some((f) => f.ours) ? <span className="s2-chip">this engine</span> : null}
+              {v && a ? (
+                <button type="button" className="s2-btn sm primary" disabled={busy} onClick={() => add(v.id, a.id)}>
+                  Add video + audio
+                </button>
+              ) : null}
+            </div>
+            {fs.map((f) => (
+              <div key={f.id} className="s2-mxl-flow">
+                <span className={`s2-dot ${f.active ? "ok" : "none"}`} title={f.active ? "being written" : "not written in the last 2 s"} />
+                <span className="s2-mxl-kind">{f.kind}</span>
+                <span className="s2-mxl-label" title={`${f.id}\n${f.description ?? ""}`}>
+                  {f.label ?? f.id}
+                </span>
+                <span className="s2-muted">
+                  {f.kind === "video" ? (f.video_format ?? f.media_type) : `${f.channels ?? "?"} ch · ${f.media_type}`}
+                  {f.modules.length ? ` · read by ${f.modules.join(", ")}` : ""}
+                </span>
+                <button
+                  type="button"
+                  className="s2-btn sm"
+                  disabled={busy}
+                  onClick={() => (f.kind === "video" ? add(f.id, undefined) : add(undefined, f.id))}
+                >
+                  Add
+                </button>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 

@@ -88,8 +88,9 @@ export function snapshotURL(path: string, tick: number): string {
 
 export const FIXED_FORMATS = ["1080p50", "1080i50", "1080p25", "720p50", "1080p5994", "1080i5994", "1080p2997", "720p5994"];
 
-export function sourceKind(source: string): "test" | "multiview" | "playback" | "tc" | "channel" | "other" {
+export function sourceKind(source: string): "test" | "multiview" | "playback" | "tc" | "channel" | "module" | "other" {
   if (source === "test") return "test";
+  if (source.startsWith("module:")) return "module";
   if (source.startsWith("multiview")) return "multiview";
   if (source === "playback") return "playback";
   if (source.startsWith("tc:")) return "tc";
@@ -149,6 +150,12 @@ export function mvDescribe(s: MvSpec): string {
   const seq = ins.length > 2 && ins.every((v, i) => v === ins[0] + i);
   const list = ins.length === 0 ? "empty" : seq ? `RX ${ins[0]}–${ins[ins.length - 1]}` : `RX ${ins.join(", ")}`;
   return `${s.cols}×${s.rows} · ${list}`;
+}
+
+/** The module id of a `module:ID` source. */
+export function sourceModule(source: string): string | null {
+  const m = source.match(/^module:\s*([A-Za-z0-9_-]+)$/);
+  return m ? m[1] : null;
 }
 
 export function sourceInput(source: string): number | null {

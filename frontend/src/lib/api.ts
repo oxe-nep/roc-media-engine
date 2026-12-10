@@ -1276,6 +1276,87 @@ export async function saveGraphLayout(layout: GraphLayout): Promise<GraphLayout>
   return jsonOrThrow(await apiFetch("/api/st2110/graph/layout", { method: "PUT", body: JSON.stringify(layout) }), "save graph layout");
 }
 
+/** A module (MXL source, …): publishes stream `module:ID` that outputs can play. */
+export interface ModuleInfo {
+  id: string;
+  kind: string;
+  config: Record<string, unknown>;
+  stream: string;
+  video_format: string | null;
+  status: {
+    state?: string;
+    last_error?: string | null;
+    errors?: number;
+    video_flow?: string | null;
+    audio_flow?: string | null;
+    video_label?: string | null;
+    audio_label?: string | null;
+    video_format?: string | null;
+    audio_channels?: number | null;
+    grains?: number;
+    grains_missed?: number;
+    video_resyncs?: number;
+    audio_chunks?: number;
+    audio_missed?: number;
+    audio_resyncs?: number;
+  };
+}
+
+export interface ModuleKind {
+  kind: string;
+  label: string;
+  description: string;
+}
+
+export interface Modules {
+  kinds: ModuleKind[];
+  modules: ModuleInfo[];
+}
+
+/** A flow in the MXL domain (the flow browser). */
+export interface MxlFlowInfo {
+  id: string;
+  label: string | null;
+  description: string | null;
+  kind: "video" | "audio" | "data" | "other";
+  media_type: string | null;
+  /** NMOS group hint without its role (`…:Video`), pairing video and audio. */
+  group: string | null;
+  video_format: string | null;
+  channels: number | null;
+  sample_rate: number | null;
+  /** Written in the last 2 s. */
+  active: boolean;
+  head_index: number | null;
+  /** Written by this engine. */
+  ours: boolean;
+  /** Modules reading it. */
+  modules: string[];
+}
+
+export async function fetchModules(): Promise<Modules> {
+  return jsonOrThrow(await apiFetch("/api/st2110/modules"), "modules");
+}
+
+export async function addModule(kind: string, config: Record<string, unknown>): Promise<{ id: string }> {
+  const res = await apiFetch("/api/st2110/modules", { method: "POST", body: JSON.stringify({ kind, config }) });
+  return jsonOrThrow(res, "add module");
+}
+
+export async function updateModule(id: string, config: Record<string, unknown>): Promise<void> {
+  const res = await apiFetch(`/api/st2110/modules/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify({ config }) });
+  await jsonOrThrow(res, "update module");
+}
+
+export async function removeModule(id: string): Promise<void> {
+  const res = await apiFetch(`/api/st2110/modules/${encodeURIComponent(id)}`, { method: "DELETE" });
+  await jsonOrThrow(res, "remove module");
+}
+
+export async function fetchMxlFlows(): Promise<{ domain: string; flows: MxlFlowInfo[] }> {
+  return jsonOrThrow(await apiFetch("/api/st2110/mxl/flows"), "MXL flows");
+}
+
 export async function fetchSt2110Input(device: number): Promise<St2110InputDetail> {
   return jsonOrThrow(await apiFetch(`/api/st2110/inputs/${device}`), "input");
 }

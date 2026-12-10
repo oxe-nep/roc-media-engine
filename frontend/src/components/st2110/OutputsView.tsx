@@ -77,7 +77,7 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
     run(() => setSt2110OutputSource(o.device, next === o.configured_source ? null : next));
   };
 
-  const follows = kind === "channel" || kind === "tc";
+  const follows = kind === "channel" || kind === "tc" || kind === "module";
 
   return (
     <article className="s2-card">
@@ -120,6 +120,7 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
                   </option>
                 ))}
               </optgroup>
+              {kind === "module" ? <option value={o.source}>Module {o.source.slice("module:".length)} (set in the graph)</option> : null}
               {kind === "other" ? <option value={o.source}>{o.source}</option> : null}
             </select>
           </label>
@@ -127,7 +128,7 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
             <span>Format</span>
             {follows ? (
               <select disabled value="follow">
-                <option value="follow">Follows input · {o.video_format}</option>
+                <option value="follow">Follows {kind === "module" ? "module" : "input"} · {o.video_format}</option>
               </select>
             ) : (
               <select
