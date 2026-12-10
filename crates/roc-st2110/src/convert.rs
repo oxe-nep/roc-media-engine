@@ -95,12 +95,24 @@ fn progressive(fmt: &VideoFormat) -> VideoFormat {
 // Steps
 
 /// Field `parity` (0: even lines, the top field) of `src` as a full frame
-/// in `dst` (same raster).
+/// in `dst` (same raster). Bands of rows run on their own threads.
 fn field_to_frame(fmt: &VideoFormat, src: &[u8], parity: usize, linear: bool, dst: &mut [u8]) {
+    let (h, stride) = (fmt.height as usize, fmt.stride());
+    let per = h.div_ceil(SCALE_THREADS).max(1);
+    std::thread::scope(|s| {
+        for (k, band) in dst[..h * stride].chunks_mut(per * stride).enumerate() {
+            s.spawn(move || field_rows(fmt, src, parity, linear, k * per, band));
+        }
+    });
+}
+
+/// Rows `first..` of [`field_to_frame`] into `band`.
+fn field_rows(fmt: &VideoFormat, src: &[u8], parity: usize, linear: bool, first: usize, band: &mut [u8]) {
     let (h, stride, n) = (fmt.height as usize, fmt.stride(), comps_per_row(fmt));
     let row = |y: usize| &src[y * stride..(y + 1) * stride];
     let (mut a, mut b) = (vec![0u16; n], vec![0u16; n]);
-    for (y, d) in dst.chunks_exact_mut(stride).take(h).enumerate() {
+    for (r, d) in band.chunks_exact_mut(stride).enumerate() {
+        let y = first + r;
         if y % 2 == parity {
             d.copy_from_slice(row(y));
             continue;
