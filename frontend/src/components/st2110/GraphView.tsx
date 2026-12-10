@@ -1484,8 +1484,8 @@ type Ov = {
 
 const OV_DEFAULT: Record<Ov["type"], Partial<Ov>> = {
   text: { text: "TEXT", size: 4.5, x: 50, y: 50, font: "Sans" },
-  clock: { format: "%Y-%m-%d %H:%M:%S", size: 3.5, x: 3, y: 96, font: "Monospace" },
-  counter: { mode: "time", size: 3.5, x: 97, y: 96, font: "Monospace" },
+  clock: { format: "%Y-%m-%d %H:%M:%S", size: 3.5, x: 5, y: 94, font: "Monospace" },
+  counter: { mode: "time", size: 3.5, x: 95, y: 94, font: "Monospace" },
 };
 
 function normOv(o: Partial<Ov>): Ov {
@@ -1509,15 +1509,15 @@ function normOv(o: Partial<Ov>): Ov {
 
 /** Where an overlay sits: nine title-safe spots, else "custom". */
 const SPOTS: [string, number, number][] = [
-  ["Top left", 3, 4],
-  ["Top", 50, 4],
-  ["Top right", 97, 4],
-  ["Left", 3, 50],
+  ["Top left", 5, 6],
+  ["Top", 50, 6],
+  ["Top right", 95, 6],
+  ["Left", 5, 50],
   ["Centre", 50, 50],
-  ["Right", 97, 50],
-  ["Bottom left", 3, 96],
-  ["Bottom", 50, 96],
-  ["Bottom right", 97, 96],
+  ["Right", 95, 50],
+  ["Bottom left", 5, 94],
+  ["Bottom", 50, 94],
+  ["Bottom right", 95, 94],
 ];
 
 /** The test signal's texts, clocks and counters: what, where, how big, how it looks. */

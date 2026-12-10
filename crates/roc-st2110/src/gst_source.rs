@@ -174,10 +174,10 @@ impl Look {
     pub fn standard(ident: &str) -> Look {
         let mut overlays = Vec::new();
         if !ident.trim().is_empty() {
-            overlays.push(Overlay::new(OverlayKind::Text(ident.to_string())).at(50.0, 4.0));
+            overlays.push(Overlay::new(OverlayKind::Text(ident.to_string())).at(50.0, 6.0));
         }
-        overlays.push(Overlay::new(OverlayKind::Clock(DEFAULT_CLOCK.into())).at(3.0, 96.0));
-        overlays.push(Overlay::new(OverlayKind::Counter(false)).at(97.0, 96.0));
+        overlays.push(Overlay::new(OverlayKind::Clock(DEFAULT_CLOCK.into())).at(5.0, 94.0));
+        overlays.push(Overlay::new(OverlayKind::Counter(false)).at(95.0, 94.0));
         Look { pattern: "smpte100".into(), color: 0x808080, overlays }
     }
 }
@@ -252,7 +252,7 @@ mod tests {
         assert!(std.contains("clockoverlay") && std.contains("timeoverlay time-mode=running-time"));
         // Sizes in pixels of the raster, never scaled by the element.
         assert!(std.contains("font-desc=\"Sans Bold 49px\"") && std.contains("auto-resize=false"), "{std}");
-        assert!(std.contains("xpos=0.5000 ypos=0.0400"));
+        assert!(std.contains("xpos=0.5000 ypos=0.0600"));
         let mut o = Overlay::new(OverlayKind::Counter(true)).at(100.0, 0.0);
         o.box_shade = 0;
         o.outline = false;
