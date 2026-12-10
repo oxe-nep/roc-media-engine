@@ -97,6 +97,60 @@ export function sourceKind(source: string): "test" | "multiview" | "playback" | 
   return "other";
 }
 
+/** A multiviewer: `cols`×`rows` tiles (row by row, 0 = empty), sound from `audio`. */
+export type MvSpec = { cols: number; rows: number; tiles: number[]; audio: number };
+
+export const MV_MAX = 4;
+
+export function mvBlock(first: number): MvSpec {
+  return { cols: 4, rows: 4, tiles: Array.from({ length: 16 }, (_, i) => first + i), audio: first };
+}
+
+/** Parse a `multiview…` source as the engine does; null if it is not one. */
+export function parseMv(source: string): MvSpec | null {
+  if (!source.startsWith("multiview")) return null;
+  const rest = source.slice("multiview".length).trim();
+  if (!rest) return mvBlock(1);
+  const n = rest.match(/^:\s*(\d+)\s*$/);
+  if (n) return mvBlock(Number(n[1]));
+  const g = rest.match(/^:\s*(\d)\s*[xX]\s*(\d)\s*:([^@]*)(?:@\s*(\d+))?\s*$/);
+  if (!g) return null;
+  const cols = Number(g[1]);
+  const rows = Number(g[2]);
+  const tiles = g[3].split(",").map((t) => (t.trim() === "-" ? 0 : Number(t.trim()) || 0));
+  return mvResize({ cols, rows, tiles, audio: Number(g[4]) || 0 }, cols, rows);
+}
+
+/** Same tiles in reading order on a new grid; sound stays if still shown. */
+export function mvResize(s: MvSpec, cols: number, rows: number): MvSpec {
+  const tiles = Array.from({ length: cols * rows }, (_, i) => s.tiles[i] ?? 0);
+  const first = tiles.find((t) => t > 0) ?? 0;
+  return { cols, rows, tiles, audio: tiles.includes(s.audio) && s.audio > 0 ? s.audio : first };
+}
+
+/** Inputs shown, without empties or repeats. */
+export function mvInputs(s: MvSpec): number[] {
+  return [...new Set(s.tiles.filter((t) => t > 0))];
+}
+
+/** The sender source for `s` (`multiview:N` for the classic 4×4 block). */
+export function mvSource(s: MvSpec): string {
+  const t0 = s.tiles[0];
+  if (s.cols === 4 && s.rows === 4 && t0 > 0 && s.audio === t0 && s.tiles.every((t, i) => t === t0 + i)) return `multiview:${t0}`;
+  const t = [...s.tiles];
+  while (t.length && t[t.length - 1] === 0) t.pop();
+  const first = t.find((x) => x > 0);
+  return `multiview:${s.cols}x${s.rows}:${t.map((x) => (x > 0 ? String(x) : "-")).join(",")}${s.audio > 0 && s.audio !== first ? `@${s.audio}` : ""}`;
+}
+
+/** "4×4 · RX 1–16", "2×2 · RX 3, 7, 9". */
+export function mvDescribe(s: MvSpec): string {
+  const ins = mvInputs(s);
+  const seq = ins.length > 2 && ins.every((v, i) => v === ins[0] + i);
+  const list = ins.length === 0 ? "empty" : seq ? `RX ${ins[0]}–${ins[ins.length - 1]}` : `RX ${ins.join(", ")}`;
+  return `${s.cols}×${s.rows} · ${list}`;
+}
+
 export function sourceInput(source: string): number | null {
   const m = source.match(/^(?:channel|rx|input|tc):\s*(\d+)$/);
   return m ? Number(m[1]) : null;

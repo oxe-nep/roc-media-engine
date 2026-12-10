@@ -1264,7 +1264,8 @@ export interface GraphLayout {
   /** Node id → top-left position. */
   positions?: Record<string, { x: number; y: number }>;
   /** Processing nodes placed but not yet wired to an output. */
-  pending?: { id: string; kind: "tc" | "multiview"; input?: number }[];
+  /** Placed but not on air yet: a timecode inserter's input, a multiviewer's source string. */
+  pending?: { id: string; kind: "tc" | "multiview"; input?: number; source?: string }[];
 }
 
 export async function fetchGraphLayout(): Promise<GraphLayout> {

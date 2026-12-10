@@ -21,16 +21,32 @@ import {
   type St2110Outputs,
   type St2110StatusWithSenders,
 } from "@/lib/api";
+import MvEditor from "./MvEditor";
 import { InputDetails, OutputDetails, Panel } from "./NodeDetails";
-import { inputStream, signalOf, sourceInput, sourceKind, useSt2110, type Signal } from "./useSt2110";
+import {
+  inputStream,
+  mvBlock,
+  mvDescribe,
+  mvInputs,
+  mvResize,
+  mvSource,
+  parseMv,
+  signalOf,
+  sourceInput,
+  sourceKind,
+  useSt2110,
+  type MvSpec,
+  type Signal,
+} from "./useSt2110";
 
 /**
  * The node as a graph: inputs → generators/processing → outputs, channels
  * and MXL. Wires show what feeds what; dragging from a source's port onto a
  * target rewires it (after a confirmation where it changes what is on air).
- * Nodes can be moved (the layout is kept by the engine for everyone), added
- * from the toolbar and removed from their side panel. Phase 1 of the module
- * graph: drawn from, and edited through, the existing routing API.
+ * Nodes can be moved (the layout is kept by the engine for everyone; a node
+ * dropped on another moves to the nearest free spot), added from the toolbar
+ * or the right-click menu, and removed from their panel or menu. Phase 1 of
+ * the module graph: drawn from, and edited through, the existing routing API.
  */
 
 type Kind = "input" | "test" | "player" | "tc" | "multiview" | "output" | "channel" | "mxl";
@@ -51,6 +67,8 @@ type GNode = {
   channel?: number;
   /** Placed from the toolbar, not on air yet. */
   pending?: boolean;
+  /** Multiviewer layout (null: pending one not set up yet). */
+  mv?: MvSpec | null;
 };
 
 type GEdge = {
@@ -83,16 +101,15 @@ function mxlOf(status: St2110StatusWithSenders | null): MxlStatus {
   return m && Array.isArray(m.inputs) ? m : null;
 }
 
-function mvFirst(source: string): number {
-  return Number(source.split(":")[1] ?? 1) || 1;
-}
-
 function sourceLabel(source: string): string {
   const k = sourceKind(source);
   const n = sourceInput(source);
   if (k === "test") return "Test signal";
   if (k === "playback") return "Media player";
-  if (k === "multiview") return `Multiviewer RX ${mvFirst(source)}–${mvFirst(source) + 15}`;
+  if (k === "multiview") {
+    const m = parseMv(source);
+    return m ? `Multiviewer ${mvDescribe(m)}` : "Multiviewer";
+  }
   if (k === "tc") return `RX ${n} + timecode`;
   if (k === "channel") return `RX ${n}`;
   return source;
@@ -113,9 +130,15 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
   outputs.forEach((o) => {
     const n = sourceInput(o.source);
     if (n != null) used.add(n);
+    const m = parseMv(o.source);
+    if (m) mvInputs(m).forEach((i) => used.add(i));
   });
   mxl?.inputs.forEach((i) => used.add(i.device));
-  pending?.forEach((p) => p.input != null && used.add(p.input));
+  pending?.forEach((p) => {
+    if (p.input != null) used.add(p.input);
+    const m = p.source ? parseMv(p.source) : null;
+    if (m) mvInputs(m).forEach((i) => used.add(i));
+  });
   const inputs = [...all].filter((n) => showAll || used.has(n)).sort((a, b) => a - b);
   for (const n of inputs) {
     const stream = inputStream(status, n);
@@ -157,11 +180,21 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
       if (hasInput(n)) edges.push({ id: `e:${id}:in`, from: `in:${n}`, to: id, output: o.device });
       edges.push({ id: `e:${id}:out`, from: id, to, output: o.device });
     } else if (k === "multiview") {
-      const first = mvFirst(o.source);
+      const m = parseMv(o.source) ?? mvBlock(1);
       const id = `mv:${o.device}`;
-      nodes.push({ id, kind: "multiview", col: 1, title: "Multiviewer 4×4", sub: `RX ${first}–${first + 15} → TX ${o.device}`, accepts: true, emits: true, output: o.device, input: first });
-      for (let i = first; i < first + 16; i++) {
-        if (hasInput(i)) edges.push({ id: `e:${id}:${i}`, from: `in:${i}`, to: id, faint: true });
+      nodes.push({
+        id,
+        kind: "multiview",
+        col: 1,
+        title: `Multiviewer ${m.cols}×${m.rows}`,
+        sub: `${mvDescribe(m).split(" · ")[1]} → TX ${o.device}`,
+        accepts: true,
+        emits: true,
+        output: o.device,
+        mv: m,
+      });
+      for (const i of mvInputs(m)) {
+        if (hasInput(i)) edges.push({ id: `e:${id}:${i}`, from: `in:${i}`, to: id, faint: i !== m.audio });
       }
       edges.push({ id: `e:${id}:out`, from: id, to, output: o.device });
     } else if (k === "playback") {
@@ -173,12 +206,29 @@ function build(status: St2110StatusWithSenders | null, outs: St2110Outputs | nul
     }
   }
   for (const p of pending ?? []) {
+    if (p.kind === "multiview") {
+      const m = p.source ? parseMv(p.source) : null;
+      const ins = m ? mvInputs(m) : [];
+      nodes.push({
+        id: p.id,
+        kind: "multiview",
+        col: 1,
+        title: `Multiviewer ${m ? `${m.cols}×${m.rows}` : ""}`.trim(),
+        sub: ins.length ? `${mvDescribe(m!).split(" · ")[1]} → wire to an output` : "empty · wire inputs in",
+        accepts: true,
+        emits: true,
+        pending: true,
+        mv: m,
+      });
+      for (const i of ins) if (hasInput(i)) edges.push({ id: `e:${p.id}:${i}`, from: `in:${i}`, to: p.id, dashed: true });
+      continue;
+    }
     nodes.push({
       id: p.id,
       kind: p.kind,
       col: 1,
-      title: p.kind === "tc" ? "Timecode inserter" : "Multiviewer 4×4",
-      sub: p.input == null ? "unassigned · wire an input in" : p.kind === "tc" ? `RX ${p.input} → wire to an output` : `RX ${p.input}–${p.input + 15} → wire to an output`,
+      title: "Timecode inserter",
+      sub: p.input == null ? "unassigned · wire an input in" : `RX ${p.input} → wire to an output`,
       accepts: true,
       emits: true,
       pending: true,
@@ -249,7 +299,41 @@ function autoLayout(nodes: GNode[]) {
   return { pos, heads };
 }
 
+/** `m` with input `n` in its first empty tile, the grid grown (to 4×4) if full; null if no room or already shown. */
+function mvAdd(m: MvSpec, n: number): MvSpec | null {
+  if (m.tiles.includes(n)) return null;
+  let cur = m;
+  while (!cur.tiles.includes(0)) {
+    if (cur.cols >= 4 && cur.rows >= 4) return null;
+    const side = Math.min(4, Math.max(cur.cols, cur.rows) + 1);
+    cur = mvResize(cur, side, side);
+  }
+  const tiles = [...cur.tiles];
+  tiles[tiles.indexOf(0)] = n;
+  return { ...cur, tiles, audio: cur.audio || n };
+}
+
 const snap = (v: number) => Math.max(0, Math.round(v / GRID) * GRID);
+
+/** `at`, or the nearest grid spot (straight down, up, right, left) where a node clears every node in `others`. */
+function freeSpot(at: Pos, others: Pos[]): Pos {
+  const hit = (p: Pos) => others.some((o) => Math.abs(o.x - p.x) < NODE_W + GAP / 2 && Math.abs(o.y - p.y) < NODE_H + GAP / 2);
+  if (!hit(at)) return at;
+  for (let d = GRID; d < 4000; d += GRID) {
+    for (const c of [
+      { x: at.x, y: at.y + d },
+      { x: at.x, y: at.y - d },
+      { x: at.x + d, y: at.y },
+      { x: at.x - d, y: at.y },
+    ]) {
+      if (c.x >= 0 && c.y >= 0 && !hit(c)) return c;
+    }
+  }
+  return at;
+}
+
+type MenuItem = { label: string; icon?: string; danger?: boolean; run: () => void } | "sep";
+type Menu = { x: number; y: number; node?: string };
 
 export default function GraphView() {
   const { status, outputs, refresh } = useSt2110();
@@ -262,7 +346,9 @@ export default function GraphView() {
   const [hover, setHover] = useState<string | null>(null);
   const [sel, setSel] = useState<string | null>(null);
   const [moving, setMoving] = useState<{ id: string; x: number; y: number } | null>(null);
-  const [adding, setAdding] = useState(false);
+  /** The add-channel form: closed, open, or open for one input. */
+  const [adding, setAdding] = useState<boolean | number>(false);
+  const [menu, setMenu] = useState<Menu | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const press = useRef<{ id: string; sx: number; sy: number; ox: number; oy: number; moved: boolean } | null>(null);
   /** When the last drag ended: its trailing click must not close a popover. */
@@ -287,12 +373,35 @@ export default function GraphView() {
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const auto = useMemo(() => autoLayout(nodes), [nodes]);
   const custom = Object.keys(saved.positions ?? {}).length > 0;
+  // Where every node is: saved spots first, then the rest (new nodes) at
+  // their column spot or the nearest free one, so nothing lands on top.
+  const placed = useMemo(() => {
+    const m = new Map<string, Pos>();
+    const auto0 = (id: string) => auto.pos.get(id) ?? { x: 0, y: 0 };
+    if (!custom) {
+      for (const n of nodes) m.set(n.id, auto0(n.id));
+      return m;
+    }
+    for (const n of nodes) {
+      const p = saved.positions?.[n.id];
+      if (p) m.set(n.id, p);
+    }
+    for (const n of nodes) {
+      if (!m.has(n.id)) m.set(n.id, freeSpot(auto0(n.id), [...m.values()]));
+    }
+    return m;
+  }, [nodes, custom, saved.positions, auto]);
   const posOf = useCallback(
-    (id: string): Pos => {
-      if (moving?.id === id) return moving;
-      return saved.positions?.[id] ?? auto.pos.get(id) ?? { x: 0, y: 0 };
+    (id: string): Pos => (moving?.id === id ? moving : (placed.get(id) ?? { x: 0, y: 0 })),
+    [moving, placed],
+  );
+  /** Every node's spot fixed as it is now, plus `id` at `at` (moved off any node it would cover). */
+  const withSpot = useCallback(
+    (id: string, at: Pos): Record<string, Pos> => {
+      const others = [...placed.entries()].filter(([k]) => k !== id).map(([, p]) => p);
+      return { ...(saved.positions ?? {}), ...Object.fromEntries(placed), [id]: freeSpot({ x: snap(at.x), y: snap(at.y) }, others) };
     },
-    [moving, saved.positions, auto],
+    [placed, saved.positions],
   );
   const { width, height } = useMemo(() => {
     let w = COL_X[2] + NODE_W;
@@ -325,7 +434,7 @@ export default function GraphView() {
   };
 
   const setPending = useCallback(
-    (id: string, patch: { input?: number } | null) => {
+    (id: string, patch: { input?: number; source?: string } | null) => {
       const list = (saved.pending ?? []).flatMap((p) => (p.id !== id ? [p] : patch ? [{ ...p, ...patch }] : []));
       const positions = { ...(saved.positions ?? {}) };
       if (!patch) delete positions[id];
@@ -357,8 +466,10 @@ export default function GraphView() {
         }
         if (from.kind === "test") return { ...at, title, body: onAir, choices: [{ label: "Test signal", run: set("test") }] };
         if (from.kind === "player") return { ...at, title, body: `${onAir} Pick the files on the Outputs tab.`, choices: [{ label: "Media player", run: set("playback") }] };
-        if ((from.kind === "tc" || from.kind === "multiview") && from.input != null) {
-          const source = from.kind === "tc" ? `tc:${from.input}` : `multiview:${from.input}`;
+        if (from.kind === "tc" || from.kind === "multiview") {
+          const source =
+            from.kind === "tc" ? (from.input != null ? `tc:${from.input}` : null) : from.mv && mvInputs(from.mv).length ? mvSource(from.mv) : null;
+          if (!source) return null;
           const pendingId = from.pending ? from.id : null;
           return {
             ...at,
@@ -377,17 +488,30 @@ export default function GraphView() {
         }
         return null;
       }
-      if ((to.kind === "tc" || to.kind === "multiview") && from.kind === "input" && n != null) {
+      if (to.kind === "multiview" && from.kind === "input" && n != null) {
+        const cur = to.mv ?? { cols: 2, rows: 2, tiles: [0, 0, 0, 0], audio: 0 };
+        if (to.pending) {
+          const next = mvAdd(cur, n);
+          return next ? () => void setPending(to.id, { source: mvSource(next) }) : null;
+        }
+        if (to.output == null) return null;
+        const d = to.output;
+        const set = (m: MvSpec) => () => setSt2110OutputSource(d, mvSource(m));
+        const choices: Choice[] = [];
+        const added = cur.tiles.includes(n) ? null : mvAdd(cur, n);
+        if (added) {
+          const grew = added.cols !== cur.cols || added.rows !== cur.rows;
+          choices.push({ label: grew ? `Add RX ${n} (grid → ${added.cols}×${added.rows})` : `Add RX ${n} to tile ${added.tiles.indexOf(n) + 1}`, run: set(added) });
+        }
+        if (cur.tiles.includes(n) && cur.audio !== n) choices.push({ label: `Sound from RX ${n}`, run: set({ ...cur, audio: n }) });
+        choices.push({ label: `4×4 from RX ${n} (RX ${n}–${n + 15})`, run: set(mvBlock(n)) });
+        return { ...at, title: `${to.title} → TX ${d}`, body: `${onAir} Tiles one by one: click the node.`, choices };
+      }
+      if (to.kind === "tc" && from.kind === "input" && n != null) {
         if (to.pending) return () => void setPending(to.id, { input: n });
         if (to.output == null) return null;
         const d = to.output;
-        const source = to.kind === "tc" ? `tc:${n}` : `multiview:${n}`;
-        return {
-          ...at,
-          title: `${to.title} → TX ${d}`,
-          body: onAir,
-          choices: [{ label: to.kind === "tc" ? `Use RX ${n}` : `Tiles from RX ${n}–${n + 15}`, run: () => setSt2110OutputSource(d, source) }],
-        };
+        return { ...at, title: `${to.title} → TX ${d}`, body: onAir, choices: [{ label: `Use RX ${n}`, run: () => setSt2110OutputSource(d, `tc:${n}`) }] };
       }
       if (to.kind === "channel" && to.channel != null && from.kind === "input" && n != null) {
         const id = to.channel;
@@ -467,21 +591,90 @@ export default function GraphView() {
         setSel(pr.id);
         return;
       }
-      const at = { x: snap(pr.ox + ev.clientX - pr.sx), y: snap(pr.oy + ev.clientY - pr.sy) };
       setMoving(null);
-      // The first move fixes every node where it is now.
-      const positions: Record<string, Pos> = {};
-      if (!custom) for (const n of nodes) positions[n.id] = auto.pos.get(n.id) ?? { x: 0, y: 0 };
-      void persist({ ...saved, positions: { ...positions, ...(saved.positions ?? {}), [pr.id]: at } });
+      // Fixes every node where it is now (the first move leaves the column
+      // layout); dropped on a node, it moves to the nearest free spot.
+      void persist({ ...saved, positions: withSpot(pr.id, { x: pr.ox + ev.clientX - pr.sx, y: pr.oy + ev.clientY - pr.sy }) });
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up, { once: true });
   };
 
-  const addPending = (kind: "tc" | "multiview") => {
+  /** Place a new timecode inserter or multiviewer (at `at`, else in its column). */
+  const addPending = (kind: "tc" | "multiview", at?: Pos) => {
     const id = `p:${kind}:${Date.now().toString(36)}`;
-    void persist({ ...saved, pending: [...(saved.pending ?? []), { id, kind }] });
+    const pending = [...(saved.pending ?? []), { id, kind }];
+    void persist({ ...saved, pending, positions: at ? withSpot(id, at) : saved.positions });
     setSel(id);
+  };
+
+  useEffect(() => {
+    if (!menu) return;
+    const key = (e: KeyboardEvent) => e.key === "Escape" && setMenu(null);
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [menu]);
+
+  /** Right-click menu: on the canvas, what can be added; on a node, what can be done to it. */
+  const menuItems = (m: Menu): MenuItem[] => {
+    const at = { x: m.x, y: m.y };
+    const n = m.node ? byId.get(m.node) : undefined;
+    if (!n) {
+      const items: MenuItem[] = [
+        { label: "Add multiviewer", icon: "fa-table-cells", run: () => addPending("multiview", at) },
+        { label: "Add timecode inserter", icon: "fa-clock", run: () => addPending("tc", at) },
+        { label: "Add channel…", icon: "fa-plus", run: () => setAdding(true) },
+        "sep",
+        { label: showAll ? "Hide unused inputs" : "Show unused inputs", run: () => setShowAll((v) => !v) },
+      ];
+      if (custom) items.push({ label: "Reset layout", run: () => void persist({ ...saved, positions: {} }) });
+      return items;
+    }
+    const ask = (title: string, body: string, label: string, f: () => Promise<unknown>) => () => {
+      dropped.current = Date.now();
+      setPop({ ...at, title, body, choices: [{ label, run: f }] });
+    };
+    const items: MenuItem[] = [{ label: n.kind === "multiview" ? "Configure…" : "Details…", icon: "fa-sliders", run: () => setSel(n.id) }];
+    const o = n.output != null ? outputs?.outputs.find((x) => x.device === n.output) : undefined;
+    if (n.kind === "input" && n.input != null) {
+      const k = n.input;
+      items.push({ label: `New channel on RX ${k}…`, icon: "fa-plus", run: () => setAdding(k) });
+    }
+    if (n.kind === "channel" && n.channel != null) {
+      const id = n.channel;
+      items.push("sep", {
+        label: "Delete channel…",
+        danger: true,
+        run: ask(`Delete ${n.title}`, "Stops its preview, recordings and stream, and removes it.", "Delete channel", async () => {
+          await removeSt2110Channel(id);
+          setSel((s) => (s === n.id ? null : s));
+        }),
+      });
+    }
+    if (n.pending) {
+      items.push("sep", {
+        label: "Remove",
+        danger: true,
+        run: () => {
+          void setPending(n.id, null);
+          setSel((s) => (s === n.id ? null : s));
+        },
+      });
+    } else if ((n.kind === "tc" || n.kind === "multiview") && o && o.source !== o.configured_source) {
+      items.push("sep", {
+        label: "Remove…",
+        danger: true,
+        run: ask(`Remove ${n.title}`, `TX ${o.device} goes back to its startup source: ${sourceLabel(o.configured_source)}.`, "Remove", () =>
+          setSt2110OutputSource(o.device, null),
+        ),
+      });
+    } else if (n.kind === "output" && o && o.source !== o.configured_source) {
+      items.push("sep", {
+        label: "Back to startup source…",
+        run: ask(`TX ${o.device}`, `Back to ${sourceLabel(o.configured_source)}, on air.`, "Back to the startup source", () => setSt2110OutputSource(o.device, null)),
+      });
+    }
+    return items;
   };
 
   const edgeClick = (edge: GEdge) => (e: ReactMouseEvent) => {
@@ -521,6 +714,7 @@ export default function GraphView() {
     <div
       className="s2-graph-wrap"
       onClick={() => {
+        setMenu(null);
         if (Date.now() - dropped.current > 300) setPop(null);
       }}
     >
@@ -531,7 +725,7 @@ export default function GraphView() {
             className="s2-btn sm"
             onClick={(e) => {
               e.stopPropagation();
-              setAdding((a) => !a);
+              setAdding((a) => (a === false ? true : false));
             }}
           >
             + Channel
@@ -550,11 +744,28 @@ export default function GraphView() {
             <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} /> unused inputs
           </label>
         </div>
-        <span className="s2-muted">drag a node to move it · drag from a port to wire · click for details</span>
+        <span className="s2-muted">drag to move · drag from a port to wire · click for details · right-click to add or remove</span>
       </div>
-      {adding ? <AddChannel inputs={outputs.inputs ?? []} onDone={() => setAdding(false)} /> : null}
+      {adding !== false ? (
+        <AddChannel
+          key={String(adding)}
+          inputs={outputs.inputs ?? []}
+          initial={typeof adding === "number" ? adding : undefined}
+          onDone={() => setAdding(false)}
+        />
+      ) : null}
       {error ? <div className="s2-err">{error}</div> : null}
-      <div className="s2-graph" ref={box} style={{ width, height }}>
+      <div
+        className="s2-graph"
+        ref={box}
+        style={{ width, height }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          const el = (e.target as HTMLElement).closest("[data-node]");
+          setPop(null);
+          setMenu({ ...local(e.clientX, e.clientY), node: el?.getAttribute("data-node") ?? undefined });
+        }}
+      >
         <svg className="s2-graph-wires" width={width} height={height}>
           {edges.map((e) => {
             const a = byId.get(e.from);
@@ -631,6 +842,38 @@ export default function GraphView() {
             </button>
           </div>
         ) : null}
+        {menu ? (
+          <div
+            className="s2-menu"
+            style={{ left: Math.min(menu.x, width - 230), top: menu.y }}
+            onClick={(e) => e.stopPropagation()}
+            onPointerDown={(e) => e.stopPropagation()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+          >
+            {menu.node ? <div className="s2-menu-head">{byId.get(menu.node)?.title}</div> : null}
+            {menuItems(menu).map((it, i) =>
+              it === "sep" ? (
+                <div key={i} className="s2-menu-sep" />
+              ) : (
+                <button
+                  key={i}
+                  type="button"
+                  className={`s2-menu-item${it.danger ? " danger" : ""}`}
+                  onClick={() => {
+                    setMenu(null);
+                    it.run();
+                  }}
+                >
+                  <i className={`fa-solid ${it.icon ?? "fa-fw"} fa-fw`} aria-hidden />
+                  {it.label}
+                </button>
+              ),
+            )}
+          </div>
+        ) : null}
       </div>
       {selNode ? (
         <NodePanel
@@ -638,9 +881,7 @@ export default function GraphView() {
           node={selNode}
           outputs={outputs}
           onClose={() => setSel(null)}
-          onRemovePending={() => {
-            void setPending(selNode.id, null).then(() => setSel(null));
-          }}
+          onPending={(patch) => setPending(selNode.id, patch)}
         />
       ) : null}
     </div>
@@ -651,13 +892,15 @@ function NodePanel({
   node,
   outputs,
   onClose,
-  onRemovePending,
+  onPending,
 }: {
   node: GNode;
   outputs: St2110Outputs;
   onClose: () => void;
-  onRemovePending: () => void;
+  /** Change (or with null, remove) a node that is not on air yet. */
+  onPending: (patch: { source?: string } | null) => Promise<void>;
 }) {
+  const { refresh } = useSt2110();
   if (node.kind === "input" && node.input != null) {
     return (
       <Panel title={`RX ${node.input}`} onClose={onClose}>
@@ -679,19 +922,54 @@ function NodePanel({
       </Panel>
     );
   }
+  if (node.kind === "multiview") {
+    const names = new Map<number, string>();
+    for (const c of outputs.channels) if (c.input != null && !names.has(c.input)) names.set(c.input, c.name);
+    const o = node.output != null ? outputs.outputs.find((x) => x.device === node.output) : undefined;
+    return (
+      <Panel title={node.title || "Multiviewer"} onClose={onClose}>
+        <p className="s2-muted s2-gpanel-note">
+          {node.pending
+            ? "Not on air. Set it up here or wire inputs into it, then wire it to an output."
+            : `On air on TX ${node.output}. Labels and REC tally come from the channels.`}
+        </p>
+        <MvEditor
+          key={node.mv ? mvSource(node.mv) : "new"}
+          spec={node.mv ?? null}
+          inputs={outputs.inputs ?? []}
+          names={names}
+          onAir={node.pending ? undefined : `TX ${node.output} changes on air.`}
+          applyLabel={node.pending ? "Save" : "Apply"}
+          onApply={async (s) => {
+            if (node.pending) await onPending({ source: mvSource(s) });
+            else if (node.output != null) {
+              await setSt2110OutputSource(node.output, mvSource(s));
+              refresh();
+            }
+          }}
+        />
+        <section className="s2-gsec">
+          {node.pending ? (
+            <Confirm label="Remove" question="Remove this multiviewer?" run={() => onPending(null)} />
+          ) : o && o.source !== o.configured_source ? (
+            <Confirm
+              label="Remove"
+              question={`TX ${o.device} goes back to its startup source: ${sourceLabel(o.configured_source)}.`}
+              run={() => setSt2110OutputSource(o.device, null)}
+              onDone={onClose}
+            />
+          ) : (
+            <p className="s2-muted s2-gpanel-note">The startup source of TX {o?.device}: give the output another source to take it off.</p>
+          )}
+        </section>
+      </Panel>
+    );
+  }
   if (node.pending) {
     return (
       <Panel title={node.title} onClose={onClose}>
-        <p className="s2-muted s2-gpanel-note">
-          Not on air. Wire an input into it{node.kind === "multiview" ? " (the first of its 16 tiles)" : ""}, then wire it to an output.
-        </p>
-        <Confirm
-          label="Remove"
-          question="Remove this node?"
-          run={async () => {
-            onRemovePending();
-          }}
-        />
+        <p className="s2-muted s2-gpanel-note">Not on air. Wire an input into it, then wire it to an output.</p>
+        <Confirm label="Remove" question="Remove this node?" run={() => onPending(null)} />
       </Panel>
     );
   }
@@ -805,10 +1083,10 @@ function Confirm({ label, question, run, onDone }: { label: string; question: st
   );
 }
 
-function AddChannel({ inputs, onDone }: { inputs: number[]; onDone: () => void }) {
+function AddChannel({ inputs, initial, onDone }: { inputs: number[]; initial?: number; onDone: () => void }) {
   const { refresh } = useSt2110();
   const [name, setName] = useState("");
-  const [input, setInput] = useState<number | "">(inputs[0] ?? "");
+  const [input, setInput] = useState<number | "">(initial ?? inputs[0] ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const create = async () => {

@@ -64,13 +64,13 @@ fn sender_format(device: u32) -> Option<roc_nmos::senders::VideoMode> {
 }
 
 /// What a sender plays out.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum SenderSource {
     Test,
     /// What ST 2110 receiver device N gets (channel N's input).
     Input(u32),
-    /// 4×4 mosaic of inputs N..N+15 (sound from input N).
-    Multiview(u32),
+    /// Mosaic of inputs (grid, tiles and sound from the spec).
+    Multiview(crate::multiview::MvSpec),
     /// Input N with time-of-day timecode burnt in.
     Tc(u32),
     /// Files from the media library.
@@ -88,11 +88,8 @@ fn parse_source(s: &str) -> Result<SenderSource, String> {
     if s == "test" {
         return Ok(SenderSource::Test);
     }
-    if s == "multiview" {
-        return Ok(SenderSource::Multiview(1));
-    }
-    if let Some(n) = s.strip_prefix("multiview:") {
-        return n.trim().parse().map(SenderSource::Multiview).map_err(|_| format!("bad source `{s}`"));
+    if let Some(rest) = s.strip_prefix("multiview") {
+        return crate::multiview::MvSpec::parse(rest).map(SenderSource::Multiview);
     }
     if s == "playback" {
         return Ok(SenderSource::Playback);
@@ -105,7 +102,7 @@ fn parse_source(s: &str) -> Result<SenderSource, String> {
             return n.trim().parse().map(SenderSource::Input).map_err(|_| format!("bad source `{s}`"));
         }
     }
-    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N`, `multiview[:N]` or `playback`)"))
+    Err(format!("source `{s}` is not available (use `test`, `channel:N`, `tc:N`, `multiview[:N]`, `multiview:CxR:a,b,..[@A]` or `playback`)"))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -383,9 +380,8 @@ impl Service {
             Kind::Video => {
                 let fmt = crate::format::parse_sdp(&s.sdp)?;
                 let pk = crate::tx::VideoPacketizer::new(fmt.clone(), s.ssrc, roc_nmos::senders::VIDEO_PT)?;
-                if let SenderSource::Multiview(first) = source {
-                    let devices: Vec<u32> = (first..first + 16).collect();
-                    let (m, q) = crate::multiview::Multiview::start(devices, &fmt, self.busy_cpus.clone())?;
+                if let SenderSource::Multiview(spec) = &source {
+                    let (m, q) = crate::multiview::Multiview::start(spec, &fmt, self.busy_cpus.clone())?;
                     mv = Some(m);
                     snap_queue = Some((fmt.clone(), q.clone()));
                     let qd = q.clone();
@@ -456,8 +452,8 @@ impl Service {
                         tap = Some(guard);
                         Box::new(ring)
                     }
-                    SenderSource::Multiview(n) => {
-                        let (ring, guard) = crate::tap::tap_audio(n, fmt.channels as u16);
+                    SenderSource::Multiview(ref spec) => {
+                        let (ring, guard) = crate::tap::tap_audio(spec.audio, fmt.channels as u16);
                         tap = Some(guard);
                         Box::new(ring)
                     }

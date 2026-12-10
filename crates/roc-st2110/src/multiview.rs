@@ -1,4 +1,5 @@
-//! Multiviewer: a 4×4 mosaic of ST 2110 inputs as a sender source.
+//! Multiviewer: a mosaic of ST 2110 inputs (1×1 to 4×4, any input in any
+//! tile) as a sender source.
 //!
 //! The receive worker that assembled a frame only drops a reference to it
 //! into its tile's in-box (the frame memory is shared, never copied). Scaler
@@ -19,11 +20,73 @@ use parking_lot::Mutex;
 use crate::format::VideoFormat;
 use crate::tx::{FrameQueue, FrameRef};
 
-/// Scaler threads per multiviewer.
+/// Scaler threads per multiviewer (at most one per tile).
 const SCALERS: usize = 12;
 
-pub const COLS: usize = 4;
-pub const ROWS: usize = 4;
+/// Largest grid side (4×4 = 16 tiles).
+pub const MAX_SIDE: usize = 4;
+
+/// What a multiviewer shows: a `cols`×`rows` grid, tile i (row by row)
+/// showing input `tiles[i]` (0 = empty), sound from input `audio`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MvSpec {
+    pub cols: usize,
+    pub rows: usize,
+    pub tiles: Vec<u32>,
+    pub audio: u32,
+}
+
+impl MvSpec {
+    /// The classic 4×4 of inputs `first`..`first + 15`.
+    pub fn block(first: u32) -> MvSpec {
+        MvSpec { cols: MAX_SIDE, rows: MAX_SIDE, tiles: (first..first + 16).collect(), audio: first }
+    }
+
+    /// Parse what follows `multiview` in a sender source: nothing (4×4 from
+    /// input 1), `:N` (4×4 from input N) or `:CxR:a,b,-,d[@A]` (tiles row by
+    /// row, `-` or 0 = empty; sound from input A, else the first tile).
+    pub fn parse(rest: &str) -> Result<MvSpec, String> {
+        let bad = || format!("bad multiviewer source `multiview{rest}`");
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Ok(Self::block(1));
+        }
+        let rest = rest.strip_prefix(':').ok_or_else(bad)?.trim();
+        let Some((grid, list)) = rest.split_once(':') else {
+            return rest.parse::<u32>().ok().filter(|n| *n > 0).map(Self::block).ok_or_else(bad);
+        };
+        let (c, r) = grid.trim().split_once(['x', 'X']).ok_or("multiviewer grid must be CxR, e.g. 3x3")?;
+        let (cols, rows): (usize, usize) = (c.trim().parse().map_err(|_| bad())?, r.trim().parse().map_err(|_| bad())?);
+        if !(1..=MAX_SIDE).contains(&cols) || !(1..=MAX_SIDE).contains(&rows) {
+            return Err(format!("multiviewer grid is 1x1 to {MAX_SIDE}x{MAX_SIDE}"));
+        }
+        let (list, audio) = match list.split_once('@') {
+            Some((l, a)) => (l, Some(a.trim().parse::<u32>().map_err(|_| bad())?)),
+            None => (list, None),
+        };
+        let mut tiles = Vec::new();
+        for t in list.split(',').map(str::trim) {
+            tiles.push(if t.is_empty() || t == "-" { 0 } else { t.parse().map_err(|_| format!("bad multiviewer tile `{t}`"))? });
+        }
+        if tiles.len() > cols * rows {
+            return Err(format!("{} tiles do not fit a {cols}x{rows} grid", tiles.len()));
+        }
+        tiles.resize(cols * rows, 0);
+        let first = tiles.iter().copied().find(|&d| d > 0).ok_or("a multiviewer needs at least one input")?;
+        Ok(MvSpec { cols, rows, tiles, audio: audio.filter(|&a| a > 0).unwrap_or(first) })
+    }
+
+    /// Inputs shown (no empties, no repeats), in tile order.
+    pub fn inputs(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = Vec::new();
+        for &d in &self.tiles {
+            if d > 0 && !v.contains(&d) {
+                v.push(d);
+            }
+        }
+        v
+    }
+}
 /// Inputs older than this show as "NO SIGNAL".
 const STALE: Duration = Duration::from_millis(400);
 
@@ -314,7 +377,10 @@ struct Tile {
 }
 
 struct Shared {
+    /// Input per tile (0 = empty).
     devices: Vec<u32>,
+    cols: usize,
+    rows: usize,
     tiles: Vec<Mutex<Tile>>,
     tile_w_pg: usize,
     tile_h: usize,
@@ -338,7 +404,7 @@ pub fn set_tallies(t: std::collections::HashMap<u32, Tally>) {
 
 /// Is `device` on any multiviewer?
 pub fn wants(device: u32) -> bool {
-    ACTIVE.lock().iter().any(|m| m.devices.contains(&device))
+    device > 0 && ACTIVE.lock().iter().any(|m| m.devices.contains(&device))
 }
 
 /// From a receive worker: the newest frame of `device` (a reference; the
@@ -352,9 +418,9 @@ pub fn offer_video(device: u32, fmt: &VideoFormat, frame: &FrameRef) {
     }
 }
 
-/// Scaler thread `idx`: tiles idx, idx+SCALERS, ...
-fn scaler(sh: Arc<Shared>, idx: usize, stop: Arc<AtomicBool>) {
-    let mine: Vec<usize> = (idx..sh.tiles.len()).step_by(SCALERS).collect();
+/// Scaler thread `idx` of `n`: tiles idx, idx+n, ...
+fn scaler(sh: Arc<Shared>, idx: usize, n: usize, stop: Arc<AtomicBool>) {
+    let mine: Vec<usize> = (idx..sh.tiles.len()).step_by(n).collect();
     let mut scratch: Vec<Picture> = mine.iter().map(|_| Picture::new(sh.tile_w_pg, sh.tile_h)).collect();
     while !stop.load(Ordering::Relaxed) {
         let mut did = false;
@@ -439,17 +505,21 @@ impl Drop for Multiview {
 }
 
 impl Multiview {
-    /// Mosaic of `devices` (row by row, up to 16) in output format `out`
-    /// (10-bit). Its threads stay off `avoid` (receive/transmit cores).
-    pub fn start(devices: Vec<u32>, out: &VideoFormat, avoid: Vec<u32>) -> Result<(Multiview, FrameQueue), String> {
-        if out.depth != 10 || out.interlaced || out.width < 1280 || out.width % (COLS as u32 * 2) != 0 {
+    /// Mosaic `spec` in output format `out` (10-bit progressive). Its
+    /// threads stay off `avoid` (receive/transmit cores).
+    pub fn start(spec: &MvSpec, out: &VideoFormat, avoid: Vec<u32>) -> Result<(Multiview, FrameQueue), String> {
+        if out.depth != 10 || out.interlaced || out.width < 1280 {
             return Err("multiviewer output must be progressive 10-bit, at least 1280 wide".into());
         }
-        let layout = Layout::new(out);
+        let (cols, rows) = (spec.cols.clamp(1, MAX_SIDE), spec.rows.clamp(1, MAX_SIDE));
+        let layout = Layout::new(out, cols, rows);
         let (tile_w_pg, tile_h) = (layout.pic_w_pg, layout.pic_h);
-        let devices: Vec<u32> = devices.into_iter().take(COLS * ROWS).collect();
+        let mut devices = spec.tiles.clone();
+        devices.resize(cols * rows, 0);
         let shared = Arc::new(Shared {
             devices: devices.clone(),
+            cols,
+            rows,
             tiles: devices
                 .iter()
                 .map(|&device| {
@@ -481,14 +551,15 @@ impl Multiview {
                 })
                 .map_err(|e| format!("spawn multiviewer: {e}"))?,
         );
-        for idx in 0..SCALERS {
+        let n = SCALERS.min(devices.len()).max(1);
+        for idx in 0..n {
             let (sh, st, av) = (shared.clone(), stop.clone(), avoid.clone());
             threads.push(
                 std::thread::Builder::new()
                     .name(format!("st2110-mvs{idx}"))
                     .spawn(move || {
                         avoid_cpus(&av);
-                        scaler(sh, idx, st)
+                        scaler(sh, idx, n, st)
                     })
                     .map_err(|e| format!("spawn multiviewer scaler: {e}"))?,
             );
@@ -510,7 +581,7 @@ fn meter_rows(peak: f32, h: usize) -> usize {
 pub const METERS: usize = 8;
 const METER_PG: usize = 3;
 const BAR_PG: usize = 2;
-/// Rows under the meters for the channel numbers.
+/// Rows under the meters for the channel numbers (at text scale 1).
 const METER_LABEL_H: usize = 18;
 
 /// Cell layout: picture (16:9) top-left, UMD under it, meters to the right.
@@ -522,26 +593,31 @@ struct Layout {
     pic_w_pg: usize,
     pic_h: usize,
     meter_x: usize,
+    /// Text size factor: 1 for a 4×4 at 1080 lines, up to 2 for big tiles.
+    text: f32,
 }
 
 impl Layout {
-    fn new(fmt: &VideoFormat) -> Layout {
-        let tile_w_pg = fmt.width as usize / 2 / COLS;
-        let tile_h = fmt.height as usize / ROWS;
-        // Picture as large as the UMD (≥ 30 rows) and the meters allow.
-        let pic_w_pg = (tile_w_pg - METERS * METER_PG - 5).min((tile_h - 2 - 32) * 16 / 9 / 2);
+    fn new(fmt: &VideoFormat, cols: usize, rows: usize) -> Layout {
+        let tile_w_pg = fmt.width as usize / 2 / cols;
+        let tile_h = fmt.height as usize / rows;
+        let text = (tile_h as f32 / 270.0).clamp(1.0, 2.0);
+        let umd = (32.0 * text) as usize;
+        // Picture as large as the UMD and the meters allow.
+        let pic_w_pg = (tile_w_pg - METERS * METER_PG - 5).min((tile_h - 2 - umd) * 16 / 9 / 2);
         let pic_h = pic_w_pg * 2 * 9 / 16;
-        Layout { tile_w_pg, tile_h, pic_x: 2, pic_y: 2, pic_w_pg, pic_h, meter_x: 2 + pic_w_pg + 2 }
+        Layout { tile_w_pg, tile_h, pic_x: 2, pic_y: 2, pic_w_pg, pic_h, meter_x: 2 + pic_w_pg + 2, text }
     }
 }
 
 fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<AtomicBool>) {
     let mut canvas = Picture::new(fmt.width as usize / 2, fmt.height as usize);
     let mut shown = vec![[0f32; METERS]; sh.tiles.len()];
-    let l = Layout::new(&fmt);
+    let l = Layout::new(&fmt, sh.cols, sh.rows);
     let (tw, th) = (l.tile_w_pg, l.tile_h);
+    let px_of = |p: f32| p * l.text;
     let frame_bytes = fmt.frame_bytes();
-    let mh = th - 4 - METER_LABEL_H; // meter height
+    let mh = th - 4 - (METER_LABEL_H as f32 * l.text) as usize; // meter height
     let mut fonts = Fonts::load();
     while !stop.load(Ordering::Relaxed) {
         // Keep one frame ready: compose only when the transmit side has taken it.
@@ -553,7 +629,10 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
         let stride = canvas.stride();
         let tallies = TALLIES.lock().clone();
         for (i, t) in sh.tiles.iter().enumerate() {
-            let (x0, y0) = ((i % COLS) * tw, (i / COLS) * th);
+            if sh.devices[i] == 0 {
+                continue; // empty tile: black
+            }
+            let (x0, y0) = ((i % sh.cols) * tw, (i / sh.cols) * th);
             let (px, py) = (x0 + l.pic_x, y0 + l.pic_y);
             let mut t = t.lock();
             let live = t.last.is_some_and(|last| last.elapsed() < STALE);
@@ -574,7 +653,7 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
             drop(t);
             if !live {
                 canvas.fill(px, py, l.pic_w_pg, l.pic_h, Color(100, 512, 512));
-                let m = fonts.mask("NO SIGNAL", 34.0, true);
+                let m = fonts.mask("NO SIGNAL", px_of(34.0), true);
                 canvas.draw_mask(px * 2 + (l.pic_w_pg * 2).saturating_sub(m.w) / 2, py + (l.pic_h.saturating_sub(m.h)) / 2, m, RED);
             }
             let tally = tallies.get(&device).cloned().unwrap_or_default();
@@ -583,11 +662,11 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
             let umd_h = th - l.pic_h - l.pic_y - 5;
             canvas.fill(px, umd_y, l.pic_w_pg, umd_h, PANEL);
             let label = tally.name.clone().unwrap_or_else(|| format!("RX {device}"));
-            let name = fonts.mask(&label, 24.0, true);
+            let name = fonts.mask(&label, px_of(24.0), true);
             canvas.draw_mask(px * 2 + 10, umd_y + umd_h.saturating_sub(name.h) / 2, name, WHITE);
             let mut right = (px + l.pic_w_pg) * 2 - 8;
             if tally.recording {
-                let r = fonts.mask("REC", 19.0, true);
+                let r = fonts.mask("REC", px_of(19.0), true);
                 let (rw, rh) = (r.w + 16, r.h + 6);
                 let rx = right - rw;
                 let ry = umd_y + umd_h.saturating_sub(rh) / 2;
@@ -596,7 +675,7 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
                 right = rx - 10;
             }
             if live && !format.is_empty() {
-                let f = fonts.mask(&format, 20.0, false);
+                let f = fonts.mask(&format, px_of(20.0), false);
                 canvas.draw_mask(right.saturating_sub(f.w), umd_y + umd_h.saturating_sub(f.h) / 2, f, Color(700, 512, 512));
             }
             // Meters to the right of the picture, channel number under each.
@@ -613,7 +692,7 @@ fn compositor(sh: Arc<Shared>, fmt: VideoFormat, queue: FrameQueue, stop: Arc<At
                 }
                 // -18 dBFS reference tick.
                 canvas.fill(mx, my + mh - 1 - (mh * 42 / 60), BAR_PG, 1, WHITE);
-                let num = fonts.mask(&(ch + 1).to_string(), 12.0, false);
+                let num = fonts.mask(&(ch + 1).to_string(), px_of(12.0), false);
                 let cx = mx * 2 + BAR_PG; // bar centre in pixels
                 canvas.draw_mask(cx.saturating_sub(num.w / 2), my + mh + 3, num, Color(640, 512, 512));
             }
@@ -708,7 +787,8 @@ mod tests {
     #[test]
     fn composes_on_demand_with_no_signal_tiles() {
         let out = fmt(1920, 1080);
-        let (mv, mut q) = Multiview::start(vec![9101, 9102], &out, vec![]).unwrap();
+        let spec = MvSpec { cols: 4, rows: 4, tiles: vec![9101, 9102], audio: 9101 };
+        let (mv, mut q) = Multiview::start(&spec, &out, vec![]).unwrap();
         use crate::tx::VideoSource;
         let t0 = Instant::now();
         let first = loop {
@@ -742,6 +822,43 @@ mod tests {
             }
             assert!(t0.elapsed() < Duration::from_secs(2), "tile never turned white");
         }
+        drop(mv);
+    }
+
+    #[test]
+    fn parses_specs() {
+        assert_eq!(MvSpec::parse("").unwrap(), MvSpec::block(1));
+        assert_eq!(MvSpec::parse(":17").unwrap(), MvSpec::block(17));
+        let s = MvSpec::parse(":2x2:3,-,0,7@7").unwrap();
+        assert_eq!(s, MvSpec { cols: 2, rows: 2, tiles: vec![3, 0, 0, 7], audio: 7 });
+        let s = MvSpec::parse(":3x2:5,6").unwrap();
+        assert_eq!((s.tiles.len(), s.audio, s.inputs()), (6, 5, vec![5, 6]));
+        assert!(MvSpec::parse(":5x5:1").is_err());
+        assert!(MvSpec::parse(":2x2:1,2,3,4,5").is_err());
+        assert!(MvSpec::parse(":2x2:-,-").is_err());
+        assert!(MvSpec::parse(":0").is_err());
+        assert!(MvSpec::parse("x").is_err());
+    }
+
+    #[test]
+    fn empty_tiles_stay_black_in_a_2x2() {
+        let out = fmt(1920, 1080);
+        let spec = MvSpec::parse(":2x2:-,9201").unwrap();
+        let (mv, mut q) = Multiview::start(&spec, &out, vec![]).unwrap();
+        use crate::tx::VideoSource;
+        let t0 = Instant::now();
+        let f = loop {
+            if let Some(f) = q.next_frame() {
+                break f;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let f: &[u8] = (*f).as_ref();
+        let luma = |x_pg: usize, y: usize| read_pg(&f[y * out.stride() + x_pg * 5..], 10)[1];
+        assert_eq!(luma(50, 10), 64, "tile 0 is empty: black");
+        assert_eq!(luma(480 + 50, 10), 100, "tile 1 has no signal yet: grey");
+        assert!(wants(9201) && !wants(0));
         drop(mv);
     }
 }

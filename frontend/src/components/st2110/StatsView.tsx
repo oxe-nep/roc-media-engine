@@ -401,7 +401,7 @@ function Interfaces({ status, rates }: { status: St2110StatusWithSenders; rates:
 
 /** "channel:5" → "RX 5" etc.; the raw value stays in the cell's tooltip. */
 function sourceName(src: string): string {
-  if (src === "multiview") return "Multiviewer";
+  if (src.startsWith("multiview")) return "Multiviewer";
   if (src === "playback") return "File playback";
   if (src === "test") return "Test signal";
   if (src === "tc" || src.startsWith("tc:")) return "Timecode inserter";

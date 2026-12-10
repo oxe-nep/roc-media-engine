@@ -4374,3 +4374,38 @@ a.s2-btn { text-decoration: none; display: inline-flex; align-items: center; gap
 .s2-gconfirm .s2-gactions { margin-top: 0; }
 .s2-gactions.start { justify-content: flex-start; margin-top: 0; }
 .s2-ginput.wide { width: 200px; }
+.s2-ginput.narrow { width: 52px; }
+.s2-gnode.selected { z-index: 2; }
+/* Right-click menu. */
+.s2-menu {
+  position: absolute; z-index: 6; min-width: 210px; padding: 4px 0; display: flex; flex-direction: column;
+  background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 2px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+}
+.s2-menu-head {
+  padding: 3px 12px 6px; margin-bottom: 4px; border-bottom: 1px solid var(--border-subtle);
+  font: 600 0.68rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px;
+}
+.s2-menu-item {
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px; background: none; border: 0; text-align: left;
+  color: var(--text-primary); font-size: 0.8rem; cursor: pointer;
+}
+.s2-menu-item:hover { background: rgba(255, 255, 255, 0.06); }
+.s2-menu-item i { color: var(--text-muted); font-size: 0.72rem; }
+.s2-menu-item.danger, .s2-menu-item.danger i { color: var(--red); }
+.s2-menu-sep { height: 1px; margin: 4px 0; background: var(--border-subtle); }
+/* Multiviewer editor: the tiles as the mosaic. */
+.s2-mv-grid { display: grid; gap: 4px; margin-bottom: 4px; }
+.s2-mv-tile {
+  display: flex; flex-direction: column; gap: 3px; padding: 4px; min-height: 44px; box-sizing: border-box;
+  border: 1px dashed var(--border-strong); border-radius: 2px;
+}
+.s2-mv-tile.on { border-style: solid; }
+.s2-mv-tile.audio { border-color: var(--accent); }
+.s2-mv-idx { display: flex; justify-content: space-between; align-items: center; font: 0.64rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text-muted); }
+.s2-mv-idx i { color: var(--accent); font-size: 0.62rem; }
+.s2-mv-tile select {
+  width: 100%; min-width: 0; padding: 1px 2px; background: var(--bg-base); color: var(--text-primary);
+  border: 1px solid var(--border-strong); border-radius: 2px; font: 0.72rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.s2-mv-src { display: block; margin-bottom: 8px; font: 0.7rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text-secondary); word-break: break-all; }

@@ -70,7 +70,7 @@ function OutputCard({ o, channels, media }: { o: St2110Output; channels: St2110C
         : { cls: "warn", text: video?.status.error ?? "Starting" };
 
   // Source picker value: TC is one choice (its input is set below).
-  const pickerValue = kind === "tc" ? "tc" : o.source;
+  const pickerValue = kind === "tc" ? "tc" : kind === "multiview" ? "multiview" : o.source;
   const onSource = (v: string) => {
     const tcInput = sourceInput(o.source) ?? inputs[0]?.input ?? 1;
     const next = v === "tc" ? `tc:${tcInput}` : v;
