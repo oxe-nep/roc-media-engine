@@ -1299,6 +1299,13 @@ export interface ModuleInfo {
     audio_chunks?: number;
     audio_missed?: number;
     audio_resyncs?: number;
+    /** mxl-publish */
+    domain?: string | null;
+    grains_repeated_index?: number;
+    samples?: number;
+    dropped_video?: number;
+    dropped_audio?: number;
+    untimed?: number;
   };
 }
 

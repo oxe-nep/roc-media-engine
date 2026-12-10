@@ -107,16 +107,17 @@ const GROUP_GAP = 28;
 const HEAD = 24;
 const GRID = 8;
 
-type MxlFlow = { device: number; grains: number; errors: number };
-type MxlStatus = { domain: string | null; inputs: MxlFlow[]; outputs?: MxlFlow[] } | null;
-
-function mxlOf(status: St2110StatusWithSenders | null): MxlStatus {
-  const m = (status as unknown as { mxl?: MxlStatus } | null)?.mxl;
-  return m && Array.isArray(m.inputs) ? m : null;
+/** What an `mxl-publish` module publishes: `in:N` or `out:N`. */
+function published(m: ModuleInfo): { role: "in" | "out"; device: number } | null {
+  if (m.kind !== "mxl-publish") return null;
+  const r = /^(in|out):(\d+)$/.exec(String(m.config.stream ?? "").trim());
+  return r ? { role: r[1] as "in" | "out", device: Number(r[2]) } : null;
 }
 
 /** A module as a node title: an MXL source by its flow's label. */
 function moduleTitle(m: ModuleInfo): string {
+  const p = published(m);
+  if (p) return `MXL publish · ${p.role === "in" ? "RX" : "TX"} ${p.device}`;
   if (m.kind === "mxl-source") {
     const label = m.status.video_label ?? m.status.audio_label;
     return label ? `MXL · ${label.replace(/ (video|audio)$/i, "")}` : `MXL source ${m.id}`;
@@ -154,7 +155,8 @@ function build(
   const edges: GEdge[] = [];
   const outputs = outs?.outputs ?? [];
   const channels = outs?.channels ?? [];
-  const mxl = mxlOf(status);
+  const publishers = mods.filter((m) => m.kind === "mxl-publish");
+  const sources = mods.filter((m) => m.kind !== "mxl-publish");
 
   const all = new Set<number>(outs?.inputs ?? []);
   status?.streams.forEach((s) => all.add(s.device));
@@ -167,7 +169,10 @@ function build(
     const m = parseMv(o.source);
     if (m) mvInputs(m).forEach((i) => used.add(i));
   });
-  mxl?.inputs.forEach((i) => used.add(i.device));
+  publishers.forEach((m) => {
+    const p = published(m);
+    if (p?.role === "in") used.add(p.device);
+  });
   pending?.forEach((p) => {
     if (p.input != null) used.add(p.input);
     const m = p.source ? parseMv(p.source) : null;
@@ -192,7 +197,7 @@ function build(
   }
   const hasInput = (n: number | null | undefined) => n != null && inputs.includes(n);
 
-  for (const m of mods) {
+  for (const m of sources) {
     const st = m.status;
     const running = st.state === "running";
     const what = [m.video_format ?? st.video_format, st.audio_channels ? `${st.audio_channels} ch` : null].filter(Boolean).join(" · ");
@@ -311,15 +316,23 @@ function build(
     nodes.push({ id, kind: "channel", col: 2, title: c.name, sub: `channel · record + stream${c.input != null ? ` · RX ${c.input}` : ""}`, accepts: true, emits: false, channel: c.id, input: c.input ?? undefined });
     if (hasInput(c.input)) edges.push({ id: `e:${id}`, from: `in:${c.input}`, to: id });
   }
-  if (mxl) {
-    const flows = [...mxl.inputs, ...(mxl.outputs ?? [])];
-    nodes.push({ id: "mxl", kind: "mxl", col: 2, title: "MXL publish", sub: mxl.domain ?? "", state: flows.some((i) => i.errors > 0) ? "warn" : "ok", accepts: false, emits: false });
-    for (const i of mxl.inputs) {
-      if (hasInput(i.device)) edges.push({ id: `e:mxl:${i.device}`, from: `in:${i.device}`, to: "mxl", faint: true });
-    }
-    for (const o of mxl.outputs ?? []) {
-      if (outputs.some((x) => x.device === o.device)) edges.push({ id: `e:mxl:tx:${o.device}`, from: `out:${o.device}`, to: "mxl", faint: true });
-    }
+  for (const m of publishers) {
+    const p = published(m);
+    const st = m.status;
+    const running = st.state === "running" && !st.last_error;
+    nodes.push({
+      id: `mod:${m.id}`,
+      kind: "mxl",
+      col: 2,
+      title: moduleTitle(m),
+      sub: st.state !== "running" ? (st.state ?? "starting") : st.video_format ? `${st.video_format} · ${st.grains ?? 0} grains` : "waiting for media",
+      state: running ? "ok" : "warn",
+      accepts: false,
+      emits: false,
+      module: m.id,
+    });
+    if (p?.role === "in" && hasInput(p.device)) edges.push({ id: `e:mod:${m.id}`, from: `in:${p.device}`, to: `mod:${m.id}`, faint: true });
+    if (p?.role === "out" && outputs.some((x) => x.device === p.device)) edges.push({ id: `e:mod:${m.id}`, from: `out:${p.device}`, to: `mod:${m.id}`, faint: true });
   }
   return { nodes, edges };
 }
@@ -435,6 +448,18 @@ export default function GraphView() {
   }, [reloadMods]);
   const modList = useMemo(() => mods?.modules ?? [], [mods]);
   const canMxl = !!mods?.kinds.some((k) => k.kind === "mxl-source");
+  const canPublish = !!mods?.kinds.some((k) => k.kind === "mxl-publish");
+  /** The module publishing `in:N` / `out:N`, if any. */
+  const publisherOf = (stream: string) => modList.find((m) => m.kind === "mxl-publish" && String(m.config.stream ?? "").trim() === stream);
+  const publish = (stream: string) => async () => {
+    setError(null);
+    try {
+      await addModule("mxl-publish", { stream });
+      reloadMods();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const persist = useCallback(async (next: GraphLayout) => {
     setSaved(next);
@@ -719,13 +744,17 @@ export default function GraphView() {
     if (n.kind === "input" && n.input != null) {
       const k = n.input;
       items.push({ label: `New channel on RX ${k}…`, icon: "fa-plus", run: () => setAdding(k) });
+      if (canPublish && !publisherOf(`in:${k}`)) items.push({ label: "Publish to MXL", icon: "fa-share-nodes", run: () => void publish(`in:${k}`)() });
     }
-    if (n.kind === "module" && n.module) {
+    if (n.kind === "output" && n.output != null && !n.pending && canPublish && !publisherOf(`out:${n.output}`)) {
+      items.push({ label: "Publish to MXL", icon: "fa-share-nodes", run: () => void publish(`out:${n.output}`)() });
+    }
+    if ((n.kind === "module" || n.kind === "mxl") && n.module) {
       const id = n.module;
       items.push("sep", {
         label: "Remove…",
         danger: true,
-        run: ask(`Remove ${n.title}`, "Stops reading its flows and removes it.", "Remove", async () => {
+        run: ask(`Remove ${n.title}`, n.kind === "mxl" ? "Stops publishing; its flows stay in the domain until the next start." : "Stops reading its flows and removes it.", "Remove", async () => {
           await removeModule(id);
           reloadMods();
           setSel((s) => (s === n.id ? null : s));
@@ -1024,6 +1053,25 @@ function NodePanel({
   onModules: () => void;
 }) {
   const { refresh } = useSt2110();
+  if (node.kind === "mxl" && node.module) {
+    const m = mods.find((x) => x.id === node.module);
+    return (
+      <Panel title={node.title} onClose={onClose}>
+        {m ? <PublishDetails m={m} /> : <p className="s2-muted s2-gpanel-note">Module {node.module} is gone.</p>}
+        <section className="s2-gsec">
+          <Confirm
+            label="Remove"
+            question="Stops publishing to MXL and removes the module."
+            run={() => removeModule(node.module!)}
+            onDone={() => {
+              onModules();
+              onClose();
+            }}
+          />
+        </section>
+      </Panel>
+    );
+  }
   if (node.kind === "module" && node.module) {
     const m = mods.find((x) => x.id === node.module);
     const users = outputs.outputs.filter((o) => o.source === `module:${node.module}`).map((o) => `TX ${o.device}`);
@@ -1139,7 +1187,6 @@ function NodePanel({
   const text: Partial<Record<Kind, string>> = {
     test: "Colour bars, tone, ident and time. Wire it to an output to send it.",
     player: "Plays files from the media library. Wire it to an output, then pick the files on the Outputs tab.",
-    mxl: "Inputs and outputs published as MXL flows in shared memory (st2110.mxl.inputs and .outputs in the config).",
   };
   return (
     <Panel title={node.title} onClose={onClose}>
@@ -1215,6 +1262,43 @@ function ModuleDetails({ m, users }: { m: ModuleInfo; users: string[] }) {
         {row("state", st.state)}
         {st.video_flow ? row("grains read", `${st.grains ?? 0} · missed ${st.grains_missed ?? 0} · resyncs ${st.video_resyncs ?? 0}`) : null}
         {st.audio_flow ? row("audio chunks", `${st.audio_chunks ?? 0} · missed ${st.audio_missed ?? 0} · resyncs ${st.audio_resyncs ?? 0}`) : null}
+        {st.last_error ? <div className="s2-err">{st.last_error}</div> : null}
+      </section>
+    </>
+  );
+}
+
+function PublishDetails({ m }: { m: ModuleInfo }) {
+  const st = m.status;
+  const p = published(m);
+  const row = (k: string, v: ReactNode) =>
+    v == null || v === "" ? null : (
+      <div className="s2-kv">
+        <span>{k}</span>
+        <span>{v}</span>
+      </div>
+    );
+  return (
+    <>
+      <p className="s2-muted s2-gpanel-note">
+        {p?.role === "out" ? `Publishes what TX ${p.device} sends` : `Publishes RX ${p?.device ?? "?"}`} as MXL flows in shared memory, for other
+        MXL applications on this host (or across the fabric) to read.
+      </p>
+      <section className="s2-gsec">
+        <h4>Flows</h4>
+        {row("domain", st.domain ? <code>{st.domain}</code> : null)}
+        {row("video", st.video_flow ? <code>{st.video_flow}</code> : "not yet")}
+        {row("format", st.video_format)}
+        {row("audio", st.audio_flow ? <code>{st.audio_flow}</code> : "not yet")}
+      </section>
+      <section className="s2-gsec">
+        <h4>Status</h4>
+        {row("state", st.state)}
+        {row("grains", `${st.grains ?? 0}${st.grains_repeated_index ? ` · repeated index ${st.grains_repeated_index}` : ""}`)}
+        {row("samples", st.samples ?? 0)}
+        {row("dropped", `video ${st.dropped_video ?? 0} · audio ${st.dropped_audio ?? 0}`)}
+        {st.untimed ? row("untimed", st.untimed) : null}
+        {row("errors", st.errors ?? 0)}
         {st.last_error ? <div className="s2-err">{st.last_error}</div> : null}
       </section>
     </>
