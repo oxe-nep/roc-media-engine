@@ -363,7 +363,7 @@ pub fn to_v210(fmt: &VideoFormat, src: &[u8], dst: &mut [u8]) {
     let src_stride = fmt.stride();
     let comps = fmt.width as usize * 2;
     for y in 0..h {
-        let s = src.get(y * src_stride..(y + 1) * src_stride).unwrap_or(&[]);
+        let s = src.get(y * src_stride..src.len().min((y + 1) * src_stride)).unwrap_or(&[]);
         let d = &mut dst[y * dst_stride..(y + 1) * dst_stride];
         if fmt.depth == 8 {
             row_8(s, d, comps);
