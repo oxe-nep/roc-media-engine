@@ -350,7 +350,6 @@ fn read_audio(
 pub fn flows() -> Result<Value, String> {
     let (inst, domain) = crate::mxl_out::instance().ok_or("MXL is not running (st2110.mxl in the config)")?;
     let own = crate::mxl_out::own_flows();
-    let now = inst.get_time();
     let mut out = Vec::new();
     let dir = std::fs::read_dir(domain).map_err(|e| format!("{domain}: {e}"))?;
     for entry in dir.flatten() {
@@ -358,7 +357,16 @@ pub fn flows() -> Result<Value, String> {
         let Some(id) = name.strip_suffix(".mxl-flow") else { continue };
         let Ok(def) = flow_def(&inst, id) else { continue };
         let runtime = inst.create_flow_reader(id).and_then(|r| r.get_info()).ok().map(|i| i.runtime);
-        let last_write = runtime.as_ref().map(|r| r.last_write_time()).unwrap_or(0);
+        let head = runtime.as_ref().map(|r| r.head_index()).unwrap_or(0);
+        // Being written: its head is within 2 s of "now" at its own rate (the
+        // last write time is not kept for audio flows).
+        let active = match rate(&def["grain_rate"]).or_else(|| rate(&def["sample_rate"])) {
+            Some((n, d)) if head > 0 => {
+                let now = inst.get_current_index(&mxl::Rational { numerator: n as _, denominator: d as _ });
+                now.abs_diff(head) <= 2 * n as u64 / d as u64
+            }
+            _ => false,
+        };
         let kind = match def["format"].as_str() {
             Some("urn:x-nmos:format:video") => "video",
             Some("urn:x-nmos:format:audio") => "audio",
@@ -378,7 +386,7 @@ pub fn flows() -> Result<Value, String> {
             "video_format": video_format(&def).ok().map(|f| f.describe()),
             "channels": def["channel_count"],
             "sample_rate": def["sample_rate"]["numerator"],
-            "active": last_write > 0 && now.saturating_sub(last_write) < 2_000_000_000,
+            "active": active,
             "head_index": runtime.as_ref().map(|r| r.head_index()),
             "ours": own.iter().any(|o| o == id),
         }));
