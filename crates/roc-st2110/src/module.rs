@@ -61,6 +61,20 @@ pub fn kinds() -> Value {
         "inputs": [],
         "outputs": ["video", "audio"],
     }));
+    k.push(json!({
+        "kind": "converter",
+        "label": "Converter",
+        "description": "Cross-converts a stream to one format: de-interlaces (1080i50 → 1080p50), interlaces (1080p50 → 1080i50) and scales (720p50 → 1080p50). Audio passes through.",
+        "config": {
+            "source": "in:N or module:ID",
+            "format": crate::convert::FORMATS,
+            "depth": "8 or 10 (default 10)",
+            "deinterlace": crate::convert::DEINTERLACE,
+            "audio_delay_ms": "0–1000 (default: what the conversion adds)",
+        },
+        "inputs": ["stream"],
+        "outputs": ["video", "audio"],
+    }));
     #[cfg(feature = "mxl")]
     k.push(json!({
         "kind": "mxl-source",
@@ -110,6 +124,7 @@ fn start(id: &str, kind: &str, config: &Value) -> Result<Box<dyn Module>, String
         "test-signal" => crate::generator::TestSignal::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
         #[cfg(feature = "gst")]
         "player" => crate::playback::PlayerModule::start(id, config).map(|m| Box::new(m) as Box<dyn Module>),
+        "converter" => crate::convert::Converter::start(id, config).map(|m| Box::new(m) as Box<dyn Module>),
         #[cfg(feature = "mxl")]
         "mxl-source" => crate::mxl_in::MxlSource::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
         #[cfg(feature = "mxl")]
@@ -137,6 +152,7 @@ pub fn check(kind: &str, config: &Value) -> Result<(), String> {
         "test-signal" => crate::generator::TestSignal::check(config),
         #[cfg(feature = "gst")]
         "player" => crate::playback::PlayerModule::check(config),
+        "converter" => crate::convert::Converter::check(config),
         #[cfg(feature = "mxl")]
         "mxl-source" => crate::mxl_in::MxlSource::check(config),
         #[cfg(feature = "mxl")]

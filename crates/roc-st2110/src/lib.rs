@@ -10,6 +10,7 @@ pub mod netif;
 pub mod assembler;
 pub mod audio;
 pub mod clock;
+pub mod convert;
 pub mod format;
 pub mod module;
 pub mod monitor;

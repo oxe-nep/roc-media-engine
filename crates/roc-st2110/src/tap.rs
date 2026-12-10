@@ -10,6 +10,8 @@
 //! receivers produce).
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, LazyLock};
 
 use parking_lot::Mutex;
@@ -66,6 +68,24 @@ struct AudioTap {
 
 static VIDEO: LazyLock<Mutex<Vec<VideoTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static AUDIO: LazyLock<Mutex<Vec<AudioTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// Every frame of a stream, whatever its format (processing modules).
+struct AnyVideoTap {
+    id: u64,
+    stream: StreamId,
+    tx: SyncSender<(VideoFormat, crate::tx::FrameRef)>,
+}
+
+/// Every audio chunk of a stream as it comes (S32LE, 8 channels).
+struct RawAudioTap {
+    id: u64,
+    stream: StreamId,
+    tx: SyncSender<Vec<u8>>,
+}
+
+static ANY_VIDEO: LazyLock<Mutex<Vec<AnyVideoTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static RAW_AUDIO: LazyLock<Mutex<Vec<RawAudioTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static NEXT_TAP: AtomicU64 = AtomicU64::new(1);
+
 /// Last video format published on each module stream.
 static MODULE_FORMATS: LazyLock<Mutex<HashMap<String, VideoFormat>>> = LazyLock::new(Default::default);
 
@@ -73,6 +93,8 @@ static MODULE_FORMATS: LazyLock<Mutex<HashMap<String, VideoFormat>>> = LazyLock:
 pub enum TapGuard {
     Video(FrameQueue),
     Audio(AudioRing),
+    AnyVideo(u64),
+    RawAudio(u64),
 }
 
 impl Drop for TapGuard {
@@ -82,6 +104,8 @@ impl Drop for TapGuard {
             TapGuard::Audio(r) => AUDIO
                 .lock()
                 .retain(|t| !Arc::ptr_eq(&t.ring.inner, &r.inner)),
+            TapGuard::AnyVideo(id) => ANY_VIDEO.lock().retain(|t| t.id != *id),
+            TapGuard::RawAudio(id) => RAW_AUDIO.lock().retain(|t| t.id != *id),
         }
     }
 }
@@ -111,6 +135,32 @@ pub fn subscribe_audio(stream: StreamId, channels: u16, delay_of: Option<u32>) -
         delay: delay_of.map(|sender| crate::delay::audio(sender, ring.clone())),
     });
     (ring.clone(), TapGuard::Audio(ring))
+}
+
+/// Every frame of `stream` with its format, whatever the format (for
+/// processing modules). Up to `depth` frames wait; more are dropped.
+pub fn subscribe_video_any(stream: StreamId, depth: usize) -> (Receiver<(VideoFormat, crate::tx::FrameRef)>, TapGuard) {
+    let (tx, rx) = sync_channel(depth.max(1));
+    let id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
+    ANY_VIDEO.lock().push(AnyVideoTap { id, stream, tx });
+    (rx, TapGuard::AnyVideo(id))
+}
+
+/// Every audio chunk of `stream` as it comes (interleaved S32LE, 8
+/// channels, 48 kHz). Up to `depth` chunks wait; more are dropped.
+pub fn subscribe_audio_raw(stream: StreamId, depth: usize) -> (Receiver<Vec<u8>>, TapGuard) {
+    let (tx, rx) = sync_channel(depth.max(1));
+    let id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
+    RAW_AUDIO.lock().push(RawAudioTap { id, stream, tx });
+    (rx, TapGuard::RawAudio(id))
+}
+
+/// A module announces its stream's video format before its first frame
+/// (senders playing it switch format right away).
+pub fn declare_format(stream: &StreamId, fmt: &VideoFormat) {
+    if let StreamId::Module(id) = stream {
+        MODULE_FORMATS.lock().insert(id.clone(), fmt.clone());
+    }
 }
 
 /// Frames of receiver `device` that match `fmt`.
@@ -146,6 +196,9 @@ pub fn tap_audio_following_tc(device: u32, channels: u16) -> (AudioRing, TapGuar
 }
 
 fn dispatch_video(stream: &StreamId, fmt: &VideoFormat, frame: &crate::tx::FrameRef) {
+    for t in ANY_VIDEO.lock().iter().filter(|t| t.stream == *stream) {
+        let _ = t.tx.try_send((fmt.clone(), frame.clone()));
+    }
     let taps = VIDEO.lock();
     for t in taps.iter().filter(|t| t.stream == *stream && t.fmt.same_raster(fmt)) {
         match &t.delay {
@@ -198,17 +251,24 @@ pub fn forget(stream: &StreamId) {
 /// worker, so the frame is only shared when needed.)
 pub fn wants_video(device: u32) -> bool {
     let me = StreamId::Input(device);
-    VIDEO.lock().iter().any(|t| t.stream == me) || crate::multiview::wants(device) || crate::scope::wants(device)
+    VIDEO.lock().iter().any(|t| t.stream == me)
+        || ANY_VIDEO.lock().iter().any(|t| t.stream == me)
+        || crate::multiview::wants(device)
+        || crate::scope::wants(device)
 }
 
 /// Does anyone subscribe to `stream` (video or audio)?
 pub fn has_subscribers(stream: &StreamId) -> bool {
-    VIDEO.lock().iter().any(|t| t.stream == *stream) || AUDIO.lock().iter().any(|t| t.stream == *stream)
+    VIDEO.lock().iter().any(|t| t.stream == *stream)
+        || AUDIO.lock().iter().any(|t| t.stream == *stream)
+        || ANY_VIDEO.lock().iter().any(|t| t.stream == *stream)
+        || RAW_AUDIO.lock().iter().any(|t| t.stream == *stream)
 }
 
 /// From a receive worker: an audio chunk of `device` (interleaved S32LE, 8 channels).
 pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
     crate::multiview::offer_audio(device, s32le_8ch);
+    raw_audio(&StreamId::Input(device), s32le_8ch);
     let taps = AUDIO.lock();
     let tc_input = taps.iter().any(|t| t.follow_tc).then(|| crate::tc_burn::control().input);
     for t in taps.iter().filter(|t| {
@@ -228,12 +288,20 @@ pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
 
 /// From a module: an audio chunk of its stream (interleaved S32LE, 8 channels).
 pub fn publish_audio(stream: &StreamId, s32le_8ch: &[u8]) {
+    raw_audio(stream, s32le_8ch);
     let taps = AUDIO.lock();
     for t in taps.iter().filter(|t| t.stream == *stream) {
         match &t.delay {
             Some(d) => d.offer(s32le_8ch),
             None => t.ring.push_s32le_8ch(s32le_8ch),
         }
+    }
+}
+
+fn raw_audio(stream: &StreamId, s32le_8ch: &[u8]) {
+    let taps = RAW_AUDIO.lock();
+    for t in taps.iter().filter(|t| t.stream == *stream) {
+        let _ = t.tx.try_send(s32le_8ch.to_vec());
     }
 }
 
