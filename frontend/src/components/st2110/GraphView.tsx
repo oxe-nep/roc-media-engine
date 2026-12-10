@@ -89,6 +89,8 @@ type GNode = {
   pending?: boolean;
   /** Multiviewer layout (null: pending one not set up yet). */
   mv?: MvSpec | null;
+  /** A converter module: its config (a wire in sets its source). */
+  conv?: Record<string, unknown>;
 };
 
 type GEdge = {
@@ -133,6 +135,7 @@ function moduleTitle(m: ModuleInfo): string {
   if (p) return `MXL publish · ${p.role === "in" ? "RX" : "TX"} ${p.device}`;
   if (m.kind === "mxl-send") return `MXL send · ${sentName(m)} → ${String(m.config.receiver ?? "?").replace(/:\d+$/, "")}`;
   if (m.kind === "test-signal") return `Test signal ${m.id}`;
+  if (m.kind === "converter") return `Converter ${m.id} → ${String(m.config.format ?? "?")}`;
   if (m.kind === "player") return `Media player ${m.id}`;
   if (m.kind === "mxl-source") {
     const label = m.status.video_label ?? m.status.audio_label;
@@ -223,7 +226,10 @@ function build(
         ? [st.pattern, fmt, st.tone].filter(Boolean).join(" · ")
         : m.kind === "player"
           ? [st.playback, st.current, fmt].filter(Boolean).join(" · ")
-          : [fmt, st.audio_channels ? `${st.audio_channels} ch` : null].filter(Boolean).join(" · ");
+          : m.kind === "converter"
+            ? [st.input_format ? `${st.input_format} → ${fmt}` : null, st.plan].filter(Boolean).join(" · ")
+            : [fmt, st.audio_channels ? `${st.audio_channels} ch` : null].filter(Boolean).join(" · ");
+    const conv = m.kind === "converter";
     nodes.push({
       id: `mod:${m.id}`,
       kind: "module",
@@ -231,10 +237,19 @@ function build(
       title: moduleTitle(m),
       sub: running ? what || "running" : (st.last_error ?? st.state ?? "starting"),
       state: running ? "ok" : "warn",
-      accepts: false,
+      accepts: conv,
       emits: true,
       module: m.id,
+      conv: conv ? m.config : undefined,
     });
+  }
+  // Converters' sources (after all module nodes exist).
+  for (const m of sources.filter((x) => x.kind === "converter")) {
+    const src = String(m.config.source ?? "");
+    const r = /^in:(\d+)$/.exec(src);
+    if (r && hasInput(Number(r[1]))) edges.push({ id: `e:conv:${m.id}`, from: `in:${r[1]}`, to: `mod:${m.id}` });
+    const mm = /^module:(.+)$/.exec(src);
+    if (mm && sources.some((x) => x.id === mm[1])) edges.push({ id: `e:conv:${m.id}`, from: `mod:${mm[1]}`, to: `mod:${m.id}` });
   }
 
   nodes.push({ id: "test", kind: "test", col: 1, title: "Test signal", sub: "bars · tone · ident · time", accepts: false, emits: true });
@@ -490,6 +505,7 @@ export default function GraphView() {
   const canMxl = !!mods?.kinds.some((k) => k.kind === "mxl-source");
   const canPublish = !!mods?.kinds.some((k) => k.kind === "mxl-publish");
   const canTest = !!mods?.kinds.some((k) => k.kind === "test-signal");
+  const canConvert = !!mods?.kinds.some((k) => k.kind === "converter");
   const canPlayer = !!mods?.kinds.some((k) => k.kind === "player");
   /** The module publishing `in:N` / `out:N`, if any. */
   const publisherOf = (stream: string) => modList.find((m) => m.kind === "mxl-publish" && String(m.config.stream ?? "").trim() === stream);
@@ -634,6 +650,18 @@ export default function GraphView() {
         }
         return null;
       }
+      if (to.kind === "module" && to.module && to.conv) {
+        const id = to.module;
+        const cfg = to.conv;
+        const source = from.kind === "input" && n != null ? `in:${n}` : from.kind === "module" && from.module && from.module !== id ? `module:${from.module}` : null;
+        if (!source) return null;
+        return {
+          ...at,
+          title: `Convert ${from.title}`,
+          body: "Outputs playing the converter switch to the new source.",
+          choices: [{ label: `Convert ${from.title} to ${String(cfg.format ?? "")}`, run: () => updateModule(id, { ...cfg, source }) }],
+        };
+      }
       if (to.kind === "multiview" && from.kind === "input" && n != null) {
         const cur = to.mv ?? { cols: 2, rows: 2, tiles: [0, 0, 0, 0], audio: 0 };
         if (to.pending) {
@@ -755,6 +783,22 @@ export default function GraphView() {
   };
 
   /** Add a test signal or media player in the outputs' most common format (at `at`, else in its column). */
+  /** A converter from `source`: interlaced sources to progressive, others to 1080i50. */
+  const addConverter = async (source: string, at?: Pos) => {
+    setError(null);
+    const r = /^in:(\d+)$/.exec(source);
+    const fmt = r ? (inputStream(status, Number(r[1]))?.format ?? "") : (modList.find((m) => `module:${m.id}` === source)?.video_format ?? "");
+    const format = /^1080i/.test(fmt) ? "1080p50" : "1080i50";
+    try {
+      const { id } = await addModule("converter", { source, format });
+      reloadMods();
+      if (at) void persist({ ...saved, positions: withSpot(`mod:${id}`, at) });
+      setSel(`mod:${id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const addGenerator = async (kind: "test-signal" | "player", at?: Pos) => {
     setError(null);
     const count = new Map<string, number>();
@@ -805,6 +849,11 @@ export default function GraphView() {
       const k = n.input;
       items.push({ label: `New channel on RX ${k}…`, icon: "fa-plus", run: () => setAdding(k) });
       if (canPublish && !publisherOf(`in:${k}`)) items.push({ label: "Publish to MXL", icon: "fa-share-nodes", run: () => void publish(`in:${k}`)() });
+      if (canConvert) items.push({ label: "Convert…", icon: "fa-right-left", run: () => void addConverter(`in:${k}`, { x: at.x + 40, y: at.y }) });
+    }
+    if (n.kind === "module" && n.module && canConvert) {
+      const src = `module:${n.module}`;
+      items.push({ label: "Convert…", icon: "fa-right-left", run: () => void addConverter(src, { x: at.x + 40, y: at.y }) });
     }
     if (n.kind === "output" && n.output != null && !n.pending && canPublish && !publisherOf(`out:${n.output}`)) {
       items.push({ label: "Publish to MXL", icon: "fa-share-nodes", run: () => void publish(`out:${n.output}`)() });
@@ -1330,6 +1379,7 @@ function removeText(m: ModuleInfo | undefined): string {
 
 function ModuleDetails({ m, users, onSaved }: { m: ModuleInfo; users: string[]; onSaved: () => void }) {
   if (m.kind === "test-signal") return <TestSignalDetails m={m} users={users} onSaved={onSaved} />;
+  if (m.kind === "converter") return <ConverterDetails m={m} users={users} onSaved={onSaved} />;
   if (m.kind === "player") return <PlayerDetails m={m} users={users} onSaved={onSaved} />;
   return <MxlSourceDetails m={m} users={users} />;
 }
@@ -1734,6 +1784,108 @@ function PlayerDetails({ m, users, onSaved }: { m: ModuleInfo; users: string[]; 
           }}
           idle="Starting…"
         />
+      </section>
+    </>
+  );
+}
+
+const CONVERT_FORMATS = ["1080i50", "1080p50", "720p50", "1080i5994", "1080p5994", "720p5994"];
+
+/** A converter: what it reads, what it makes and how. */
+function ConverterDetails({ m, users, onSaved }: { m: ModuleInfo; users: string[]; onSaved: () => void }) {
+  const st = m.status;
+  const c = m.config;
+  const init = useMemo(
+    () => ({
+      source: String(c.source ?? ""),
+      format: String(c.format ?? "1080p50"),
+      deinterlace: String(c.deinterlace ?? "linear"),
+      delay: c.audio_delay_ms == null ? "" : String(c.audio_delay_ms),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [JSON.stringify(c)],
+  );
+  const [f, setF] = useState(init);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => setF(init), [init]);
+  const set = (k: keyof typeof f, v: string) => setF((x) => ({ ...x, [k]: v }));
+  const dirty = JSON.stringify(f) !== JSON.stringify(init);
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await updateModule(m.id, {
+        ...c,
+        source: f.source.trim(),
+        format: f.format,
+        deinterlace: f.deinterlace,
+        audio_delay_ms: f.delay.trim() === "" ? null : Number(f.delay),
+      });
+      onSaved();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const row = (k: string, v: ReactNode) =>
+    v == null || v === "" ? null : (
+      <div className="s2-kv">
+        <span>{k}</span>
+        <span>{v}</span>
+      </div>
+    );
+  return (
+    <>
+      <p className="s2-muted s2-gpanel-note">
+        Converts its source to one format: de-interlaces, interlaces and scales (the picture rate stays). Wire an input or module into it, and
+        it into outputs; they take its format.{onAirNote(users)}
+      </p>
+      <section className="s2-gsec">
+        <h4>Status</h4>
+        {row("state", st.state)}
+        {row("source", st.source)}
+        {row("conversion", st.input_format ? `${st.input_format} → ${m.video_format ?? st.video_format ?? ""}` : "waiting for the source")}
+        {row("steps", st.plan)}
+        {row("frames", `${st.frames_in ?? 0} in · ${st.frames ?? 0} out`)}
+        {row("time per frame", st.convert_ms != null ? `${st.convert_ms} ms` : null)}
+        {row("audio held back", st.audio_delay_ms != null ? `${st.audio_delay_ms} ms` : null)}
+        {st.last_error ? <div className="s2-err">{st.last_error}</div> : null}
+      </section>
+      <section className="s2-gsec s2-gform">
+        <h4>Settings</h4>
+        <label className="s2-field">
+          Source
+          <input value={f.source} placeholder="in:1 or module:ID" onChange={(e) => set("source", e.target.value)} />
+        </label>
+        <label className="s2-field">
+          Format
+          <select value={f.format} onChange={(e) => set("format", e.target.value)}>
+            {CONVERT_FORMATS.map((x) => (
+              <option key={x} value={x}>
+                {x}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="s2-field">
+          De-interlace
+          <select value={f.deinterlace} onChange={(e) => set("deinterlace", e.target.value)}>
+            <option value="linear">Linear (interpolated lines)</option>
+            <option value="double">Line doubling</option>
+          </select>
+        </label>
+        <label className="s2-field">
+          Audio delay (ms)
+          <input value={f.delay} placeholder="auto" inputMode="numeric" onChange={(e) => set("delay", e.target.value)} />
+        </label>
+        <div className="s2-row">
+          <button className="s2-btn" disabled={busy || !dirty} onClick={() => void save()}>
+            Save
+          </button>
+        </div>
+        {error ? <div className="s2-err">{error}</div> : null}
       </section>
     </>
   );

@@ -1321,6 +1321,13 @@ export interface ModuleInfo {
     dropped_video?: number;
     dropped_audio?: number;
     untimed?: number;
+    /** converter */
+    source?: string;
+    input_format?: string | null;
+    plan?: string | null;
+    frames_in?: number;
+    convert_ms?: number;
+    audio_delay_ms?: number;
     /** mxl-send */
     stream?: string;
     receiver?: string;
