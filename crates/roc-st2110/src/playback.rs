@@ -11,6 +11,10 @@
 //!
 //! One player per sender device, steered through [`command`]; the last play
 //! request is remembered so a sender restart (format change) carries on.
+//!
+//! The `player` module is the same player on the media bus (`module:ID`):
+//! there the pipeline clock paces it (sinks sync to it), so one player can
+//! feed several outputs. Its playlist lives in the module's config.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,9 +29,10 @@ use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
 use parking_lot::Mutex;
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::format::VideoFormat;
-use crate::tap::AudioRing;
+use crate::tap::{AudioRing, StreamId};
 use crate::tx::{black_frame, FrameQueue, FrameRef};
 
 /// A file in the playlist.
@@ -70,9 +75,43 @@ struct Handle {
     status: Arc<Mutex<Status>>,
 }
 
-static PLAYERS: LazyLock<Mutex<HashMap<u32, Handle>>> = LazyLock::new(Default::default);
+/// Whose player: a sender's own, or a `player` module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    Sender(u32),
+    Module(String),
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Owner::Sender(n) => write!(f, "sender {n}"),
+            Owner::Module(id) => write!(f, "module {id}"),
+        }
+    }
+}
+
+/// Where a player's media goes.
+#[derive(Clone)]
+enum Out {
+    /// A sender's queue and audio ring; the transmit thread sets the pace.
+    Queue(FrameQueue, u32),
+    /// The media bus, paced by the pipeline clock.
+    Bus(StreamId),
+}
+
+impl Out {
+    fn black(&self, fmt: &VideoFormat) {
+        match self {
+            Out::Queue(q, _) => q.push(black_frame(fmt)),
+            Out::Bus(s) => crate::tap::publish_video(s, fmt, black_frame(fmt)),
+        }
+    }
+}
+
+static PLAYERS: LazyLock<Mutex<HashMap<Owner, Handle>>> = LazyLock::new(Default::default);
 /// Last play request per sender (survives sender restarts).
-static WANTED: LazyLock<Mutex<HashMap<u32, Wanted>>> = LazyLock::new(Default::default);
+static WANTED: LazyLock<Mutex<HashMap<Owner, Wanted>>> = LazyLock::new(Default::default);
 /// Audio rings of the senders' audio streams.
 static AUDIO: LazyLock<Mutex<HashMap<u32, AudioRing>>> = LazyLock::new(Default::default);
 
@@ -86,13 +125,64 @@ struct Wanted {
 
 /// Send a command to sender `sender`'s player.
 pub fn command(sender: u32, cmd: Cmd) -> Result<(), String> {
+    command_to(&Owner::Sender(sender), cmd).map_err(|_| format!("sender {sender} is not a running playback sender"))
+}
+
+/// Send a command to player module `id`.
+pub fn command_module(id: &str, cmd: Cmd) -> Result<(), String> {
+    command_to(&Owner::Module(id.to_string()), cmd).map_err(|_| format!("`{id}` is not a running player module"))
+}
+
+fn command_to(owner: &Owner, cmd: Cmd) -> Result<(), ()> {
     let players = PLAYERS.lock();
-    let h = players.get(&sender).ok_or_else(|| format!("sender {sender} is not a running playback sender"))?;
-    h.tx.send(cmd).map_err(|_| "player stopped".to_string())
+    let h = players.get(owner).ok_or(())?;
+    h.tx.send(cmd).map_err(|_| ())
 }
 
 pub fn status(sender: u32) -> Option<Status> {
-    PLAYERS.lock().get(&sender).map(|h| h.status.lock().clone())
+    PLAYERS.lock().get(&Owner::Sender(sender)).map(|h| h.status.lock().clone())
+}
+
+pub fn status_module(id: &str) -> Option<Status> {
+    PLAYERS.lock().get(&Owner::Module(id.to_string())).map(|h| h.status.lock().clone())
+}
+
+/// Player module `id`'s playlist as its config keeps it (with the files'
+/// paths), or null when it plays nothing.
+pub fn module_playlist(id: &str) -> Value {
+    let Some(st) = status_module(id) else { return Value::Null };
+    if st.items.is_empty() || st.state == "stopped" {
+        return Value::Null;
+    }
+    json!({
+        "items": st.items.iter().map(|i| json!({ "id": i.id, "name": i.name, "path": i.path })).collect::<Vec<_>>(),
+        "index": st.index.unwrap_or(0),
+        "loop": st.looping,
+        "paused": st.state == "paused",
+    })
+}
+
+/// A config's `playlist` (see [`module_playlist`]).
+fn playlist_arg(config: &Value) -> Result<Option<Wanted>, String> {
+    let p = &config["playlist"];
+    if p.is_null() {
+        return Ok(None);
+    }
+    let items = p["items"].as_array().ok_or("`playlist.items` must be a list")?;
+    let mut list = Vec::with_capacity(items.len());
+    for i in items {
+        let path = i["path"].as_str().ok_or("playlist items need a `path`")?;
+        list.push(Item {
+            id: i["id"].as_str().unwrap_or(path).to_string(),
+            name: i["name"].as_str().unwrap_or(path).to_string(),
+            path: PathBuf::from(path),
+        });
+    }
+    if list.is_empty() {
+        return Ok(None);
+    }
+    let index = (p["index"].as_u64().unwrap_or(0) as usize).min(list.len() - 1);
+    Ok(Some(Wanted { items: list, index, looping: p["loop"].as_bool().unwrap_or(false), paused: p["paused"].as_bool().unwrap_or(false) }))
 }
 
 /// Play `items` on sender `sender` now if its player runs, else as soon as it
@@ -102,19 +192,20 @@ pub fn restore(sender: u32, items: Vec<Item>, index: usize, looping: bool, pause
         return;
     }
     let index = index.min(items.len() - 1);
-    if let Some(h) = PLAYERS.lock().get(&sender) {
+    let owner = Owner::Sender(sender);
+    if let Some(h) = PLAYERS.lock().get(&owner) {
         let _ = h.tx.send(Cmd::Play { items, index, looping });
         if paused {
             let _ = h.tx.send(Cmd::Pause);
         }
         return;
     }
-    WANTED.lock().insert(sender, Wanted { items, index, looping, paused });
+    WANTED.lock().insert(owner, Wanted { items, index, looping, paused });
 }
 
 /// Sender devices with a running player.
 pub fn senders() -> Vec<u32> {
-    let mut v: Vec<u32> = PLAYERS.lock().keys().copied().collect();
+    let mut v: Vec<u32> = PLAYERS.lock().keys().filter_map(|o| if let Owner::Sender(n) = o { Some(*n) } else { None }).collect();
     v.sort();
     v
 }
@@ -138,7 +229,7 @@ impl Drop for AudioGuard {
 
 /// A running player. Dropping it stops playback.
 pub struct Player {
-    sender: u32,
+    owner: Owner,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -146,7 +237,11 @@ pub struct Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        PLAYERS.lock().remove(&self.sender);
+        PLAYERS.lock().remove(&self.owner);
+        if matches!(self.owner, Owner::Module(_)) {
+            // A module's playlist is in its config, not here.
+            WANTED.lock().remove(&self.owner);
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -154,32 +249,83 @@ impl Drop for Player {
 }
 
 impl Player {
+    /// Sender `sender`'s own player, into the returned queue.
     pub fn start(sender: u32, fmt: &VideoFormat) -> Result<(Player, FrameQueue)> {
-        gst::init().context("gstreamer::init")?;
         let queue = FrameQueue::default();
-        queue.push(black_frame(fmt));
+        let p = Self::start_with(Owner::Sender(sender), fmt, Out::Queue(queue.clone(), sender))?;
+        Ok((p, queue))
+    }
+
+    fn start_with(owner: Owner, fmt: &VideoFormat, out: Out) -> Result<Player> {
+        gst::init().context("gstreamer::init")?;
+        out.black(fmt);
         let (tx, rx) = channel();
         let status = Arc::new(Mutex::new(Status { state: "stopped", format: fmt.describe(), ..Default::default() }));
         let stop = Arc::new(AtomicBool::new(false));
-        PLAYERS.lock().insert(sender, Handle { tx: tx.clone(), status: status.clone() });
-        if let Some(w) = WANTED.lock().get(&sender).cloned() {
+        PLAYERS.lock().insert(owner.clone(), Handle { tx: tx.clone(), status: status.clone() });
+        if let Some(w) = WANTED.lock().get(&owner).cloned() {
             let _ = tx.send(Cmd::Play { items: w.items, index: w.index, looping: w.looping });
             if w.paused {
                 let _ = tx.send(Cmd::Pause);
             }
         }
-        let thread = {
-            let (q, fmt, stop) = (queue.clone(), fmt.clone(), stop.clone());
-            std::thread::Builder::new()
-                .name(format!("st2110-play{sender}"))
-                .spawn(move || control(sender, fmt, q, rx, status, stop))?
+        let name = match &owner {
+            Owner::Sender(n) => format!("st2110-play{n}"),
+            Owner::Module(id) => format!("play-{id}"),
         };
-        Ok((Player { sender, stop, thread: Some(thread) }, queue))
+        let thread = {
+            let (owner, fmt, stop) = (owner.clone(), fmt.clone(), stop.clone());
+            std::thread::Builder::new().name(name).spawn(move || control(owner, fmt, out, rx, status, stop))?
+        };
+        Ok(Player { owner, stop, thread: Some(thread) })
     }
 }
 
-/// GStreamer description for `path` → the sender's format.
-fn describe(path: &str, fmt: &VideoFormat) -> String {
+/// The `player` module: files from the media library onto the bus.
+pub struct PlayerModule {
+    id: String,
+    fmt: VideoFormat,
+    _player: Player,
+}
+
+impl PlayerModule {
+    /// Config: `{"format": "1080i50", "depth"?: 8|10, "playlist"?: {"items":
+    /// [{"id", "name", "path"}], "index", "loop", "paused"}}`.
+    pub fn check(config: &Value) -> Result<(), String> {
+        crate::generator::format_arg(config)?;
+        playlist_arg(config).map(|_| ())
+    }
+
+    pub fn start(id: &str, config: &Value) -> Result<PlayerModule, String> {
+        let fmt = crate::generator::format_arg(config)?;
+        let owner = Owner::Module(id.to_string());
+        match playlist_arg(config)? {
+            Some(w) => WANTED.lock().insert(owner.clone(), w),
+            None => WANTED.lock().remove(&owner),
+        };
+        let player = Player::start_with(owner, &fmt, Out::Bus(StreamId::Module(id.to_string()))).map_err(|e| format!("{e:#}"))?;
+        Ok(PlayerModule { id: id.to_string(), fmt, _player: player })
+    }
+}
+
+impl crate::module::Module for PlayerModule {
+    fn status(&self) -> Value {
+        let st = status_module(&self.id).unwrap_or_default();
+        let mut v = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
+        let current = st.index.and_then(|i| st.items.get(i)).map(|i| i.name.clone());
+        v["playback"] = v["state"].clone();
+        v["state"] = json!(if st.state == "error" { "error" } else { "running" });
+        v["last_error"] = json!(st.error);
+        v["video_format"] = json!(self.fmt.describe());
+        v["audio_channels"] = json!(2);
+        v["current"] = json!(current);
+        v
+    }
+}
+
+/// GStreamer description for `path` → the sender's format. `sync`: the sinks
+/// keep to the pipeline clock (the bus); else the consumer paces them.
+fn describe(path: &str, fmt: &VideoFormat, sync: bool) -> String {
     let path = path.replace('\\', "\\\\").replace('"', "\\\"");
     // Interlaced out: make progressive frames at the field rate, then weave
     // pairs into fields (top field first).
@@ -193,11 +339,11 @@ fn describe(path: &str, fmt: &VideoFormat) -> String {
          d. ! queue max-size-time=2000000000 max-size-buffers=0 max-size-bytes=0 \
             ! videoconvert ! deinterlace mode=auto fields=all ! videoscale add-borders=true ! videorate \
             ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1,framerate={rate} {weave}\
-            ! videoconvert ! {caps} ! appsink name=vsink sync=false async=false max-buffers=2 \
+            ! videoconvert ! {caps} ! appsink name=vsink sync={sync} async=false max-buffers=2 \
          d. ! queue max-size-time=2000000000 max-size-buffers=0 max-size-bytes=0 \
             ! audioconvert ! audioresample \
             ! audio/x-raw,format=S32LE,rate=48000,channels=2,layout=interleaved \
-            ! appsink name=asink sync=false async=false max-buffers=16",
+            ! appsink name=asink sync={sync} async=false max-buffers=16",
         w = fmt.width,
         h = fmt.height,
         caps = fmt.caps(),
@@ -231,10 +377,10 @@ impl Drop for Playing {
     }
 }
 
-fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Result<Playing> {
-    let desc = describe(&item.path.to_string_lossy(), fmt);
+fn launch(owner: &Owner, item: &Item, fmt: &VideoFormat, out: &Out) -> Result<Playing> {
+    let desc = describe(&item.path.to_string_lossy(), fmt, matches!(out, Out::Bus(_)));
     let pipeline = gst::parse::launch(&desc)
-        .with_context(|| format!("playback {sender}: {desc}"))?
+        .with_context(|| format!("playback {owner}: {desc}"))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
     let flushing = Arc::new(AtomicBool::new(false));
@@ -249,7 +395,7 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
     let need = fmt.frame_bytes();
     let video_eos = Arc::new(AtomicBool::new(false));
     {
-        let (q, fl) = (queue.clone(), flushing.clone());
+        let (out, fl, fmt) = (out.clone(), flushing.clone(), fmt.clone());
         let eos = video_eos.clone();
         vsink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
@@ -261,21 +407,27 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
                     if map.len() < need {
                         return Ok(gst::FlowSuccess::Ok);
                     }
-                    // Paced by the transmit thread taking frames.
-                    while q.len() >= 2 {
-                        if fl.load(Ordering::Relaxed) {
-                            return Err(gst::FlowError::Flushing);
+                    let frame = Arc::new(map[..need].to_vec()) as FrameRef;
+                    match &out {
+                        Out::Queue(q, _) => {
+                            // Paced by the transmit thread taking frames.
+                            while q.len() >= 2 {
+                                if fl.load(Ordering::Relaxed) {
+                                    return Err(gst::FlowError::Flushing);
+                                }
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            q.push(frame);
                         }
-                        std::thread::sleep(Duration::from_millis(2));
+                        Out::Bus(s) => crate::tap::publish_video(s, &fmt, frame),
                     }
-                    q.push(Arc::new(map[..need].to_vec()) as FrameRef);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
         );
     }
     {
-        let fl = flushing.clone();
+        let (fl, out, owner) = (flushing.clone(), out.clone(), owner.clone());
         let mut logged = false;
         asink.set_callbacks(
             gstreamer_app::AppSinkCallbacks::builder()
@@ -283,10 +435,17 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let Some(buf) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
                     let Ok(map) = buf.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
+                    let sender = match &out {
+                        Out::Bus(s) => {
+                            crate::tap::publish_audio(s, &stereo_to_8ch(&map));
+                            return Ok(gst::FlowSuccess::Ok);
+                        }
+                        Out::Queue(_, n) => *n,
+                    };
                     let ring = AUDIO.lock().get(&sender).cloned();
                     if !logged {
                         logged = true;
-                        tracing::info!(sender, bytes = map.len(), attached = ring.is_some(), "ST 2110 playback: first audio buffer");
+                        tracing::info!(%owner, bytes = map.len(), attached = ring.is_some(), "ST 2110 playback: first audio buffer");
                     }
                     let Some(ring) = ring else {
                         return Ok(gst::FlowSuccess::Ok); // no audio stream: drop
@@ -313,9 +472,9 @@ fn launch(sender: u32, item: &Item, fmt: &VideoFormat, queue: &FrameQueue) -> Re
 }
 
 fn control(
-    sender: u32,
+    owner: Owner,
     fmt: VideoFormat,
-    queue: FrameQueue,
+    out: Out,
     rx: Receiver<Cmd>,
     status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
@@ -325,27 +484,27 @@ fn control(
     let mut error: Option<String> = None;
     let set_wanted = |w: &Option<Wanted>| match w {
         Some(w) => {
-            WANTED.lock().insert(sender, w.clone());
+            WANTED.lock().insert(owner.clone(), w.clone());
         }
         None => {
-            WANTED.lock().remove(&sender);
+            WANTED.lock().remove(&owner);
         }
     };
     // Start item `w.index` (skipping files that fail); None when nothing can play.
     let start = |w: &mut Wanted, error: &mut Option<String>| -> Option<Playing> {
         for _ in 0..w.items.len() {
             let item = w.items[w.index].clone();
-            match launch(sender, &item, &fmt, &queue) {
+            match launch(&owner, &item, &fmt, &out) {
                 Ok(p) => {
                     if w.paused {
                         let _ = p.pipeline.set_state(gst::State::Paused);
                     }
                     *error = None;
-                    tracing::info!(sender, file = %item.name, "ST 2110 playback: playing");
+                    tracing::info!(%owner, file = %item.name, "playback: playing");
                     return Some(p);
                 }
                 Err(e) => {
-                    tracing::warn!(sender, file = %item.name, error = %format!("{e:#}"), "ST 2110 playback: can't play");
+                    tracing::warn!(%owner, file = %item.name, error = %format!("{e:#}"), "playback: can't play");
                     *error = Some(format!("{}: {e:#}", item.name));
                     w.index = (w.index + 1) % w.items.len();
                 }
@@ -362,7 +521,7 @@ fn control(
                 if items.is_empty() {
                     want = None;
                     playing = None;
-                    queue.push(black_frame(&fmt));
+                    out.black(&fmt);
                 } else {
                     let index = index.min(items.len() - 1);
                     want = Some(Wanted { items, index, looping, paused: false });
@@ -404,7 +563,7 @@ fn control(
                 want = None;
                 playing = None;
                 error = None;
-                queue.push(black_frame(&fmt));
+                out.black(&fmt);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -428,7 +587,7 @@ fn control(
                         gst::MessageView::Eos(_) => ended = true,
                         gst::MessageView::Error(e) => {
                             error = Some(format!("{}", e.error()));
-                            tracing::warn!(sender, error = %e.error(), debug = ?e.debug(), "ST 2110 playback error");
+                            tracing::warn!(%owner, error = %e.error(), debug = ?e.debug(), "playback error");
                             ended = true;
                         }
                         _ => {}
@@ -442,7 +601,7 @@ fn control(
                 let last = w.index + 1 >= w.items.len();
                 if last && !w.looping {
                     // End of the list: hold the last frame.
-                    tracing::info!(sender, "ST 2110 playback: end of list");
+                    tracing::info!(%owner, "playback: end of list");
                     want = None;
                 } else {
                     w.index = (w.index + 1) % w.items.len();
@@ -497,13 +656,14 @@ mod tests {
             "sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=25; depth=10; interlace",
         )
         .unwrap();
-        let d = describe("/media/a b.mp4", &fmt);
+        let d = describe("/media/a b.mp4", &fmt, false);
+        assert!(d.contains("vsink sync=false") && describe("x", &fmt, true).contains("vsink sync=true"));
         assert!(d.contains("framerate=50/1 ! interlace"), "{d}");
         assert!(d.contains("location=\"/media/a b.mp4\""));
         let p = crate::format::parse_fmtp(
             "sampling=YCbCr-4:2:2; width=1920; height=1080; exactframerate=50; depth=10",
         )
         .unwrap();
-        assert!(!describe("x", &p).contains("interlace top"));
+        assert!(!describe("x", &p, false).contains("interlace top"));
     }
 }

@@ -31,6 +31,8 @@ pub mod gst_sink;
 #[cfg(feature = "gst")]
 pub mod gst_source;
 #[cfg(feature = "gst")]
+pub mod generator;
+#[cfg(feature = "gst")]
 pub mod playback;
 #[cfg(feature = "mxl")]
 pub mod mxl_in;

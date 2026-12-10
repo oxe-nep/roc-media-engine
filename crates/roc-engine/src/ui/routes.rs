@@ -26,7 +26,8 @@ pub fn router() -> Router<AppState> {
     let r = r
         .route("/api/st2110/playback", get(st2110_playback_list))
         .route("/api/st2110/playback/{sender}", get(st2110_playback_get).post(st2110_playback_cmd))
-        .route("/api/st2110/senders/{device}/format", put(st2110_sender_format));
+        .route("/api/st2110/senders/{device}/format", put(st2110_sender_format))
+        .route("/api/st2110/modules/{id}/player", post(st2110_module_player));
     r
         .route("/api/st2110/outputs", get(st2110_outputs))
         .route("/api/st2110/outputs/{device}/source", put(st2110_output_source))
@@ -1669,27 +1670,7 @@ async fn st2110_playback_cmd(
     Path(sender): Path<u32>,
     Json(body): Json<PlaybackCmdBody>,
 ) -> Result<Json<Value>, UiError> {
-    use roc_st2110::playback::{Cmd, Item};
-    let cmd = match body.cmd.as_str() {
-        "play" => {
-            let mut items = Vec::new();
-            for id in &body.media {
-                let m = st.playout_media.get(id).ok_or_else(|| UiError::not_found(format!("media {id} not found")))?;
-                let path = st.playout_media.path_for(id).ok_or_else(|| UiError::not_found(format!("media {id} not found")))?;
-                items.push(Item { id: m.id.clone(), name: m.name.clone(), path });
-            }
-            if items.is_empty() {
-                return Err(UiError::bad("play needs at least one media id"));
-            }
-            Cmd::Play { items, index: body.index, looping: body.looping }
-        }
-        "pause" => Cmd::Pause,
-        "resume" => Cmd::Resume,
-        "stop" => Cmd::Stop,
-        "next" => Cmd::Next,
-        "jump" => Cmd::Jump(body.index),
-        other => return Err(UiError::bad(format!("unknown cmd `{other}`"))),
-    };
+    let cmd = playback_cmd(&st, &body)?;
     roc_st2110::playback::command(sender, cmd).map_err(UiError::bad)?;
     // Let the player act before reporting.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1709,6 +1690,50 @@ async fn st2110_playback_cmd(
         crate::ui::st2110::set_playlist(sender, playlist);
     }
     Ok(Json(json!({ "sender": sender, "status": status })))
+}
+
+/// `POST /api/st2110/modules/{id}/player` — a playback command (as for a
+/// sender's player) to player module `id`; its playlist is kept in its config.
+#[cfg(feature = "gst")]
+async fn st2110_module_player(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PlaybackCmdBody>,
+) -> Result<Json<Value>, UiError> {
+    let cmd = playback_cmd(&st, &body)?;
+    roc_st2110::playback::command_module(&id, cmd).map_err(UiError::bad)?;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let keep = id.clone();
+    tokio::task::spawn_blocking(move || crate::ui::st2110::keep_player_playlist(&keep))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map_err(UiError::bad)?;
+    Ok(Json(json!({ "id": id, "status": roc_st2110::playback::status_module(&id) })))
+}
+
+#[cfg(feature = "gst")]
+fn playback_cmd(st: &AppState, body: &PlaybackCmdBody) -> Result<roc_st2110::playback::Cmd, UiError> {
+    use roc_st2110::playback::{Cmd, Item};
+    Ok(match body.cmd.as_str() {
+        "play" => {
+            let mut items = Vec::new();
+            for id in &body.media {
+                let m = st.playout_media.get(id).ok_or_else(|| UiError::not_found(format!("media {id} not found")))?;
+                let path = st.playout_media.path_for(id).ok_or_else(|| UiError::not_found(format!("media {id} not found")))?;
+                items.push(Item { id: m.id.clone(), name: m.name.clone(), path });
+            }
+            if items.is_empty() {
+                return Err(UiError::bad("play needs at least one media id"));
+            }
+            Cmd::Play { items, index: body.index, looping: body.looping }
+        }
+        "pause" => Cmd::Pause,
+        "resume" => Cmd::Resume,
+        "stop" => Cmd::Stop,
+        "next" => Cmd::Next,
+        "jump" => Cmd::Jump(body.index),
+        other => return Err(UiError::bad(format!("unknown cmd `{other}`"))),
+    })
 }
 
 async fn st2110_outputs(State(st): State<AppState>) -> Json<Value> {

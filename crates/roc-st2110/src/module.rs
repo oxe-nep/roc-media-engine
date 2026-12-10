@@ -1,7 +1,7 @@
 //! Modules: the building blocks of the node's media graph.
 //!
-//! A module is an instance of a kind (an MXL source, later a multiviewer, a
-//! timecode inserter, …) with a JSON config. It publishes what it produces
+//! A module is an instance of a kind (a test signal, a media player, an MXL
+//! source, later a multiviewer, a timecode inserter, …) with a JSON config. It publishes what it produces
 //! on the media bus as stream `module:ID` ([`crate::tap`]), where senders and
 //! other modules subscribe. The registry creates, reconfigures and removes
 //! modules at runtime; the engine keeps the list so it survives a restart.
@@ -31,6 +31,36 @@ static MODULES: LazyLock<Mutex<BTreeMap<String, Entry>>> = LazyLock::new(Default
 /// Kinds this build can create.
 pub fn kinds() -> Value {
     let mut k = Vec::new();
+    #[cfg(feature = "gst")]
+    k.push(json!({
+        "kind": "test-signal",
+        "label": "Test signal",
+        "description": "A test pattern with ident, text, clock and counter, and a tone on all eight channels.",
+        "config": {
+            "format": crate::generator::FORMATS,
+            "depth": "8 or 10 (default 10)",
+            "pattern": crate::gst_source::PATTERNS,
+            "color": "#RRGGBB (solid-color)",
+            "ident": "text at the top (default: TEST module:ID)",
+            "text": "text in the middle, optional",
+            "clock": "date and time, bottom left (default true)",
+            "counter": "running time, bottom right (default true)",
+            "tone": "default true",
+            "tone_hz": "20–20000 (default 1000)",
+            "tone_dbfs": "−60–0 (default −18)",
+        },
+        "inputs": [],
+        "outputs": ["video", "audio"],
+    }));
+    #[cfg(feature = "gst")]
+    k.push(json!({
+        "kind": "player",
+        "label": "Media player",
+        "description": "Plays files from the media library (picture and stereo sound on channels 1–2).",
+        "config": { "format": crate::generator::FORMATS, "depth": "8 or 10 (default 10)", "playlist": "kept by the engine" },
+        "inputs": [],
+        "outputs": ["video", "audio"],
+    }));
     #[cfg(feature = "mxl")]
     k.push(json!({
         "kind": "mxl-source",
@@ -60,6 +90,10 @@ pub fn valid_id(id: &str) -> bool {
 fn start(id: &str, kind: &str, config: &Value) -> Result<Box<dyn Module>, String> {
     let stream = StreamId::Module(id.to_string());
     match kind {
+        #[cfg(feature = "gst")]
+        "test-signal" => crate::generator::TestSignal::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
+        #[cfg(feature = "gst")]
+        "player" => crate::playback::PlayerModule::start(id, config).map(|m| Box::new(m) as Box<dyn Module>),
         #[cfg(feature = "mxl")]
         "mxl-source" => crate::mxl_in::MxlSource::start(stream, config).map(|m| Box::new(m) as Box<dyn Module>),
         #[cfg(feature = "mxl")]
@@ -81,6 +115,10 @@ fn kind_names() -> Vec<String> {
 /// Check a config without starting anything.
 pub fn check(kind: &str, config: &Value) -> Result<(), String> {
     match kind {
+        #[cfg(feature = "gst")]
+        "test-signal" => crate::generator::TestSignal::check(config),
+        #[cfg(feature = "gst")]
+        "player" => crate::playback::PlayerModule::check(config),
         #[cfg(feature = "mxl")]
         "mxl-source" => crate::mxl_in::MxlSource::check(config),
         #[cfg(feature = "mxl")]
@@ -127,6 +165,21 @@ pub fn update(id: &str, config: Value) -> Result<(), String> {
     e.config = config;
     tracing::info!(module = %id, kind, "module reconfigured");
     Ok(())
+}
+
+/// Keep `config` as module `id`'s config without restarting it: for state
+/// the module changed itself (a player's playlist), so a restart restores it.
+pub fn store_config(id: &str, config: Value) -> Result<(), String> {
+    let mut all = MODULES.lock();
+    let e = all.get_mut(id).ok_or_else(|| format!("no module `{id}`"))?;
+    check(&e.kind, &config)?;
+    e.config = config;
+    Ok(())
+}
+
+/// Kind and config of module `id`.
+pub fn spec(id: &str) -> Option<(String, Value)> {
+    MODULES.lock().get(id).map(|e| (e.kind.clone(), e.config.clone()))
 }
 
 /// Stop and remove module `id`.

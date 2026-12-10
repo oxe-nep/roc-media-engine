@@ -109,6 +109,24 @@ pub fn add_module(id: Option<&str>, kind: &str, config: Value) -> Result<String,
     Ok(id)
 }
 
+/// Keep player module `id`'s playlist in its config (so it plays on after a
+/// restart).
+#[cfg(feature = "gst")]
+pub fn keep_player_playlist(id: &str) -> Result<(), String> {
+    let _g = MODULES_LOCK.lock();
+    let (kind, mut config) = roc_st2110::module::spec(id).ok_or_else(|| format!("no module `{id}`"))?;
+    if kind != "player" {
+        return Err(format!("`{id}` is not a player"));
+    }
+    let playlist = roc_st2110::playback::module_playlist(id);
+    if config["playlist"] == playlist {
+        return Ok(());
+    }
+    config["playlist"] = playlist;
+    roc_st2110::module::store_config(id, config)?;
+    save_modules()
+}
+
 /// Reconfigure module `id`.
 pub fn update_module(id: &str, config: Value) -> Result<(), String> {
     let _g = MODULES_LOCK.lock();
