@@ -263,6 +263,64 @@ impl NmosNode {
         changed
     }
 
+    /// Device `device`'s receivers as IS-05 sees them: what each receives
+    /// (the transport file) and on which legs.
+    pub fn receiver_transport(&self, device: u32) -> Vec<Value> {
+        let store = self.store.lock();
+        store
+            .receivers
+            .iter()
+            .filter(|(_, r)| r.device == device)
+            .map(|(id, r)| {
+                json!({
+                    "receiver_id": id,
+                    "format": r.format,
+                    "master_enable": r.active.master_enable,
+                    "sender_id": r.active.sender_id,
+                    "sdp": r.active.transport_file.data,
+                    "legs": r.active.transport_params,
+                })
+            })
+            .collect()
+    }
+
+    /// Device `device`'s senders: active legs, what is staged, and the SDP.
+    pub fn sender_transport(&self, device: u32) -> Vec<Value> {
+        let store = self.store.lock();
+        self.model
+            .senders
+            .iter()
+            .filter(|d| d.device_index == device)
+            .filter_map(|d| {
+                let st = store.senders.get(&d.id)?;
+                Some(json!({
+                    "sender_id": d.id,
+                    "format": d.format,
+                    "label": d.label,
+                    "master_enable": st.active.master_enable,
+                    "receiver_id": st.active.receiver_id,
+                    "legs": st.active.transport_params,
+                    "staged_legs": st.staged.transport_params,
+                    "sdp": self.sender_sdp(&self.live_def(d), st),
+                }))
+            })
+            .collect()
+    }
+
+    /// IS-05 PATCH of device `device`'s `format` sender, exactly as a
+    /// controller would send it (`body` is a staged-parameters object). The
+    /// UI uses it to set destinations; a controller may change them again.
+    pub fn patch_sender_of(self: &Arc<Self>, device: u32, format: Format, body: &Value) -> Result<Value, String> {
+        let id = self
+            .model
+            .senders
+            .iter()
+            .find(|d| d.device_index == device && d.format == format)
+            .map(|d| d.id.clone())
+            .ok_or_else(|| format!("device {device} has no {} sender", format.word()))?;
+        self.patch_sender(&id, body).map(|(_, v)| v).map_err(|e| e.1)
+    }
+
     /// Device numbers that have a video receiver (the inputs a channel can use).
     pub fn video_inputs(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self

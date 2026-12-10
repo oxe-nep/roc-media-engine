@@ -1204,6 +1204,75 @@ export async function setSt2110OutputSource(device: number, source: string | nul
   return jsonOrThrow(res, "set output source");
 }
 
+/** One leg (red, blue) of a receiver, as IS-05 has it. */
+export interface St2110RxLeg {
+  multicast_ip: string | null;
+  source_ip: string | null;
+  interface_ip: string | number | null;
+  destination_port: string | number | null;
+  rtp_enabled: boolean;
+}
+
+export interface St2110InputReceiver {
+  receiver_id: string;
+  format: "video" | "audio" | "data";
+  master_enable: boolean;
+  sender_id: string | null;
+  /** The transport file (SDP) the controller gave it. */
+  sdp: string | null;
+  legs: St2110RxLeg[];
+}
+
+export interface St2110InputDetail {
+  device: number;
+  receivers: St2110InputReceiver[];
+}
+
+/** One leg of a sender; values are concrete when active, may be `auto` when staged. */
+export interface St2110TxLeg {
+  source_ip: string | null;
+  destination_ip: string | null;
+  source_port: string | number | null;
+  destination_port: string | number | null;
+  rtp_enabled: boolean;
+}
+
+export interface St2110OutputSender {
+  sender_id: string;
+  format: "video" | "audio" | "data";
+  label: string;
+  master_enable: boolean;
+  receiver_id: string | null;
+  legs: St2110TxLeg[];
+  staged_legs: St2110TxLeg[];
+  sdp: string;
+}
+
+export interface St2110OutputTransport {
+  device: number;
+  senders: St2110OutputSender[];
+}
+
+export interface St2110TransportEdit {
+  format: "video" | "audio";
+  master_enable?: boolean;
+  legs?: { destination_ip?: string; destination_port?: number; rtp_enabled?: boolean }[];
+}
+
+export async function fetchSt2110Input(device: number): Promise<St2110InputDetail> {
+  return jsonOrThrow(await apiFetch(`/api/st2110/inputs/${device}`), "input");
+}
+
+export async function fetchSt2110OutputTransport(device: number): Promise<St2110OutputTransport> {
+  return jsonOrThrow(await apiFetch(`/api/st2110/outputs/${device}/transport`), "output transport");
+}
+
+/** Set an output's destinations through IS-05 (activates immediately). */
+export async function setSt2110OutputTransport(device: number, edit: St2110TransportEdit): Promise<St2110OutputTransport> {
+  const res = await apiFetch(`/api/st2110/outputs/${device}/transport`, { method: "PATCH", body: JSON.stringify(edit) });
+  return jsonOrThrow(res, "set output transport");
+}
+
 export async function setSt2110OutputFormat(device: number, format: string | null): Promise<void> {
   const res = await apiFetch(`/api/st2110/senders/${device}/format`, {
     method: "PUT",

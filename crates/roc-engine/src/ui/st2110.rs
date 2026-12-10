@@ -228,6 +228,87 @@ pub fn outputs_json(orch: &Orchestrator) -> Value {
     json!({ "outputs": outputs, "channels": channels, "inputs": s.node.video_inputs() })
 }
 
+/// Input `n`: what its receivers get (transport file, legs).
+pub fn input_json(n: u32) -> Result<Value, String> {
+    let s = store()?;
+    let receivers = s.node.receiver_transport(n);
+    if receivers.is_empty() {
+        return Err(format!("there is no ST 2110 input {n}"));
+    }
+    Ok(json!({ "device": n, "receivers": receivers }))
+}
+
+/// Output `device`: its senders' legs (active and staged) and SDPs.
+pub fn output_transport_json(device: u32) -> Result<Value, String> {
+    let s = store()?;
+    let senders = s.node.sender_transport(device);
+    if senders.is_empty() {
+        return Err(format!("no sender device {device}"));
+    }
+    Ok(json!({ "device": device, "senders": senders }))
+}
+
+/// A change to one sender's destinations, from the UI.
+#[derive(Debug, Deserialize)]
+pub struct TransportEdit {
+    /// `video` or `audio`.
+    pub format: String,
+    #[serde(default)]
+    pub master_enable: Option<bool>,
+    /// Per leg (red, blue); missing fields stay as they are.
+    #[serde(default)]
+    pub legs: Vec<LegEdit>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LegEdit {
+    /// Multicast group, or `auto` for the configured default.
+    #[serde(default)]
+    pub destination_ip: Option<String>,
+    #[serde(default)]
+    pub destination_port: Option<u16>,
+    #[serde(default)]
+    pub rtp_enabled: Option<bool>,
+}
+
+/// Apply `edit` to output `device` through IS-05 (stage + activate now),
+/// the same path a controller uses.
+pub fn set_output_transport(device: u32, edit: TransportEdit) -> Result<Value, String> {
+    let s = store()?;
+    let format = match edit.format.as_str() {
+        "video" => roc_nmos::Format::Video,
+        "audio" => roc_nmos::Format::Audio,
+        f => return Err(format!("format must be video or audio, not `{f}`")),
+    };
+    let legs: Vec<Value> = edit
+        .legs
+        .iter()
+        .map(|l| {
+            let mut m = serde_json::Map::new();
+            if let Some(ip) = &l.destination_ip {
+                m.insert("destination_ip".into(), json!(ip.trim()));
+            }
+            if let Some(p) = l.destination_port {
+                m.insert("destination_port".into(), json!(p));
+            }
+            if let Some(e) = l.rtp_enabled {
+                m.insert("rtp_enabled".into(), json!(e));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let mut body = json!({ "activation": { "mode": "activate_immediate" } });
+    if !legs.is_empty() {
+        body["transport_params"] = json!(legs);
+    }
+    if let Some(e) = edit.master_enable {
+        body["master_enable"] = json!(e);
+    }
+    s.node.patch_sender_of(device, format, &body)?;
+    tracing::info!(device, format = %edit.format, "ST 2110 output transport set from the UI");
+    output_transport_json(device)
+}
+
 /// Device name of ST 2110 input `n` (what the capture graph reads).
 fn input_device(n: u32) -> String {
     format!("ST 2110 ({n})")

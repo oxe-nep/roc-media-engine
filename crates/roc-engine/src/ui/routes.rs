@@ -31,6 +31,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/st2110/outputs", get(st2110_outputs))
         .route("/api/st2110/outputs/{device}/source", put(st2110_output_source))
         .route("/api/st2110/outputs/{device}/delay", put(st2110_output_delay))
+        .route("/api/st2110/outputs/{device}/transport", get(st2110_output_transport).patch(st2110_output_transport_set))
+        .route("/api/st2110/inputs/{device}", get(st2110_input))
         .route("/api/st2110/channels", axum::routing::post(st2110_channel_add))
         .route("/api/st2110/channels/{id}", put(st2110_channel_update).delete(st2110_channel_remove))
         .route("/api/st2110/channels/{id}/srt-preset", put(st2110_channel_srt_preset))
@@ -1772,6 +1774,28 @@ async fn st2110_channel_remove(State(st): State<AppState>, Path(id): Path<u32>) 
         .map_err(|e| UiError::bad(e.to_string()))?
         .map_err(UiError::bad)?;
     Ok(Json(json!({ "removed": id })))
+}
+
+/// `GET /api/st2110/inputs/{device}` — what input `device` receives (SDP, legs).
+async fn st2110_input(Path(device): Path<u32>) -> Result<Json<Value>, UiError> {
+    crate::ui::st2110::input_json(device).map(Json).map_err(UiError::bad)
+}
+
+/// `GET /api/st2110/outputs/{device}/transport` — the output's senders: legs and SDP.
+async fn st2110_output_transport(Path(device): Path<u32>) -> Result<Json<Value>, UiError> {
+    crate::ui::st2110::output_transport_json(device).map(Json).map_err(UiError::bad)
+}
+
+/// `PATCH /api/st2110/outputs/{device}/transport` — set destinations (activates now).
+async fn st2110_output_transport_set(
+    Path(device): Path<u32>,
+    Json(body): Json<crate::ui::st2110::TransportEdit>,
+) -> Result<Json<Value>, UiError> {
+    tokio::task::spawn_blocking(move || crate::ui::st2110::set_output_transport(device, body))
+        .await
+        .map_err(|e| UiError::bad(e.to_string()))?
+        .map(Json)
+        .map_err(UiError::bad)
 }
 
 #[derive(Debug, Deserialize)]

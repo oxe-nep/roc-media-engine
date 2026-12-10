@@ -9,11 +9,13 @@ import InputsView from "./InputsView";
 import OutputsView from "./OutputsView";
 import MediaView from "./MediaView";
 import SettingsView from "./SettingsView";
+import GraphView from "./GraphView";
 
-type Tab = "inputs" | "outputs" | "media" | "settings" | "system";
+type Tab = "inputs" | "outputs" | "graph" | "media" | "settings" | "system";
 const TABS: { id: Tab; label: string; icon: string }[] = [
   { id: "inputs", label: "Channels", icon: "fa-table-cells" },
   { id: "outputs", label: "Outputs", icon: "fa-tower-broadcast" },
+  { id: "graph", label: "Graph", icon: "fa-diagram-project" },
   { id: "media", label: "Playout media", icon: "fa-film" },
   { id: "settings", label: "Settings", icon: "fa-sliders" },
   { id: "system", label: "System", icon: "fa-gauge" },
@@ -81,6 +83,7 @@ function Shell() {
       {error ? <div className="s2-err s2-banner">Engine: {error}</div> : null}
       {tab === "inputs" ? <InputsView /> : null}
       {tab === "outputs" ? <OutputsView /> : null}
+      {tab === "graph" ? <GraphView /> : null}
       {tab === "media" ? <MediaView /> : null}
       {tab === "settings" ? <SettingsView /> : null}
       {tab === "system" ? (
