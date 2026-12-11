@@ -178,6 +178,98 @@ pub fn set_reserved_cpus(cpus: Vec<u32>) {
     all.dedup();
     tracing::info!(cpus = ?all, "recordings avoid these CPUs");
     *RESERVED.lock() = all;
+    // Not only recordings: no other thread (tokio, GStreamer, CUDA, ...) may
+    // share a core with a busy-polling receive / transmit worker. Without
+    // isolcpus the scheduler put channel start-up threads there and the
+    // receive workers fell behind (input packets lost with no NIC drop).
+    let moved = sweep_off_reserved_cpus();
+    tracing::info!(threads_moved = moved, "ST 2110: threads kept off the receive / transmit CPUs");
+    static GUARD: AtomicBool = AtomicBool::new(false);
+    if !GUARD.swap(true, Ordering::SeqCst) {
+        let _ = std::thread::Builder::new().name("cpu-guard".into()).spawn(|| {
+            run_off_reserved_cpus();
+            let (mut moved, mut since) = (0usize, std::time::Instant::now());
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                moved += sweep_off_reserved_cpus();
+                if since.elapsed() >= std::time::Duration::from_secs(60) {
+                    if moved > 0 {
+                        tracing::info!(threads_moved = moved, "ST 2110: threads moved off the receive / transmit CPUs (last minute)");
+                    }
+                    (moved, since) = (0, std::time::Instant::now());
+                }
+            }
+        });
+    }
+}
+
+/// Take the reserved CPUs away from every thread of this process that may
+/// run on them, except the receive / transmit workers (`st2110-rx<n>` /
+/// `st2110-tx<n>`, which pin themselves). A thread pinned to one reserved
+/// CPU that is not a worker (started from one) gets all other online CPUs.
+/// Returns how many threads were changed.
+pub(crate) fn sweep_off_reserved_cpus() -> usize {
+    let reserved = RESERVED.lock().clone();
+    if reserved.is_empty() {
+        return 0;
+    }
+    sweep_threads(&reserved)
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_threads(reserved: &[u32]) -> usize {
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    let others: Vec<u32> = parse_cpu_list(online.trim()).into_iter().filter(|c| !reserved.contains(c)).collect();
+    if others.is_empty() {
+        return 0;
+    }
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return 0 };
+    let size = std::mem::size_of::<libc::cpu_set_t>();
+    let fits = |c: u32| (c as usize) < libc::CPU_SETSIZE as usize;
+    // The workers pin themselves (st2110-rx3, st2110-tx0, ...): never touched,
+    // not even before they pin (the sweep could undo the pin).
+    let worker = |name: &str| {
+        ["st2110-rx", "st2110-tx"].iter().any(|p| {
+            name.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    let mut changed = 0;
+    for t in tasks.flatten() {
+        let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<libc::pid_t>().ok()) else { continue };
+        let name = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+        if worker(name.trim()) {
+            continue;
+        }
+        // SAFETY: affinity calls on a thread of this process with locally built sets.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(tid, size, &mut set) != 0 {
+                continue;
+            }
+            if !reserved.iter().any(|&c| fits(c) && libc::CPU_ISSET(c as usize, &set)) {
+                continue;
+            }
+            if libc::CPU_COUNT(&set) == 1 {
+                set = std::mem::zeroed();
+                for &c in others.iter().filter(|&&c| fits(c)) {
+                    libc::CPU_SET(c as usize, &mut set);
+                }
+            } else {
+                for &c in reserved.iter().filter(|&&c| fits(c)) {
+                    libc::CPU_CLR(c as usize, &mut set);
+                }
+            }
+            if libc::CPU_COUNT(&set) > 0 && libc::sched_setaffinity(tid, size, &set) == 0 {
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sweep_threads(_reserved: &[u32]) -> usize {
+    0
 }
 
 /// `0-3,8,10-11` → [0, 1, 2, 3, 8, 10, 11].
