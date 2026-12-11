@@ -92,11 +92,15 @@ pub struct St2110Config {
     /// work for 1080p50 (timed pairs, still ST 2110-21 narrow: CMAX ≥ 4).
     #[serde(default)]
     pub tx_ts_gap_ns: u32,
-    /// How video senders are paced with hardware pacing on. `timestamps`:
-    /// every packet carries its send time (the ConnectX-6 Dx scheduler tops
-    /// out near 6 Mpps a port). `rate`: each video queue gets a hardware rate
-    /// limit (one packet per TRS) and only the first packet of each frame or
-    /// field is timed; needs DPDK 26.07 or later (mlx5 per-queue rate limit).
+    /// How video senders are paced. `timestamps`: send scheduling (tx_pp),
+    /// every packet (or pair, `tx_ts_gap_ns`) carries its send time (the
+    /// ConnectX-6 Dx scheduler tops out near 6 Mpps a port). `rate`: no
+    /// tx_pp; each video queue gets a hardware rate limit (one packet per
+    /// TRS), and the first packet of each frame or field is held in software
+    /// until its time on the NIC (PTP) clock. Audio is then sent on software
+    /// timing. On ConnectX-6 Dx a rate limit cannot be combined with send
+    /// scheduling, hence no tx_pp. Needs DPDK 26.07 or later (mlx5 per-queue
+    /// rate limit).
     #[serde(default)]
     pub tx_pacing: TxPacing,
     /// `rate` pacing: added to the computed rate, % (default 1). Keep it

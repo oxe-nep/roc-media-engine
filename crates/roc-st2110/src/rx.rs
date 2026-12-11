@@ -258,8 +258,11 @@ mod dpdk {
         !cfg.tx_cpus.is_empty() && cfg.tx_queues > 0
     }
 
+    /// Send scheduling (tx_pp). Not with rate pacing: on ConnectX-6 Dx a queue
+    /// rate limit cannot be combined with wait-on-time scheduling (DPDK mlx5
+    /// guide, "Tx Rate Limiting"), so rate pacing runs without the clock queue.
     fn tx_hw(cfg: &RxConfig) -> bool {
-        tx_enabled(cfg) && cfg.tx_pp_ns > 0
+        tx_enabled(cfg) && cfg.tx_pp_ns > 0 && !cfg.tx_rate_pacing
     }
 
     struct ErrBuf([c_char; 512]);
@@ -432,11 +435,9 @@ mod dpdk {
         let (tx_cpus, tx_queues, hw) =
             (if tx_enabled(&cfg) { cfg.tx_cpus.clone() } else { Vec::new() }, cfg.tx_queues, tx_hw(&cfg));
         let ts_gap = cfg.tx_ts_gap_ns as u64;
-        // Rate pacing times frame starts with the NIC clock: needs tx_pp.
-        let rate = cfg.tx_rate_pacing.then_some(cfg.tx_rate_margin).filter(|_| hw);
-        if cfg.tx_rate_pacing && rate.is_none() {
-            tracing::warn!("st2110.tx_pacing: rate needs hardware pacing (tx_pp_ns > 0); using timestamps");
-        }
+        // Rate pacing: queue rate limits, frame starts timed in software
+        // against the NIC (PTP) clock; no tx_pp.
+        let rate = cfg.tx_rate_pacing.then_some(cfg.tx_rate_margin);
         let pcis = cfg.pci.clone();
         status.lock().workers = cpus.iter().map(|&cpu| WorkerStatus { cpu, ..Default::default() }).collect();
 
@@ -761,13 +762,13 @@ mod dpdk {
                         return;
                     }
                     let _ = up_tx.send(Ok(()));
-                    crate::tx::dpdk::run(pool, clock_port, hw, ts_gap, rx, busy)
+                    crate::tx::dpdk::run(pool, clock_port, hw, rate.is_some(), ts_gap, rx, busy)
                 })
                 .map_err(|e| format!("spawn transmit thread: {e}"))?;
             up_rx.recv().unwrap_or(Err("transmit thread exited".into()))?;
             threads.push(TxThread { cpu, cmds: tx, busy_ns, last: (0, std::time::Instant::now()), busy_pct: 0.0 });
         }
-        tracing::info!(?cpus, tx_queues, mbufs = n, pool = %ops, hardware_pacing = hw, ts_gap_ns = ts_gap, "ST 2110: transmit threads running");
+        tracing::info!(?cpus, tx_queues, mbufs = n, pool = %ops, hardware_pacing = hw, rate_pacing = rate.is_some(), ts_gap_ns = ts_gap, "ST 2110: transmit threads running");
         Ok(TxHandle { threads, placed: Vec::new(), ports: ports.to_vec(), macs, rate })
     }
 

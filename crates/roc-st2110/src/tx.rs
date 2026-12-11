@@ -771,9 +771,14 @@ pub(crate) mod dpdk {
 
     /// The thread body. `clock_port`: the port whose clock (PTP, TAI ns) is
     /// "now" and timestamps the packets; `hw` = the NIC paces (tx_pp).
+    /// `nic_clock`: read "now" from the NIC even without tx_pp (rate pacing:
+    /// frame starts are timed in software against PTP, the queue rate limit
+    /// spaces the rest; on ConnectX-6 Dx a rate limit and wait-on-time
+    /// scheduling cannot be combined).
     /// `busy_ns` adds up the time of passes that built or sent packets.
     /// `ts_gap`: see `St2110Config::tx_ts_gap_ns`.
-    pub fn run(pool: Pool, clock_port: u16, hw: bool, ts_gap: u64, cmds: Receiver<Cmd>, busy_ns: Arc<AtomicU64>) {
+    pub fn run(pool: Pool, clock_port: u16, hw: bool, nic_clock: bool, ts_gap: u64, cmds: Receiver<Cmd>, busy_ns: Arc<AtomicU64>) {
+        let nic_clock = hw || nic_clock;
         let mut streams: Vec<Box<Active>> = Vec::new();
         let mut scratch = vec![0u8; 2048];
         let sys_tai = || {
@@ -781,7 +786,7 @@ pub(crate) mod dpdk {
             d.as_nanos() as u64 + 37_000_000_000
         };
         let now = || {
-            if hw {
+            if nic_clock {
                 let mut c = 0u64;
                 if unsafe { roc_dpdk_read_clock(clock_port, &mut c) } == 0 && c > 0 {
                     return c;
@@ -789,12 +794,14 @@ pub(crate) mod dpdk {
             }
             sys_tai()
         };
-        if hw {
+        if nic_clock {
             let (n, s) = (now(), sys_tai());
             tracing::info!(nic_minus_system_tai_us = (n as i64 - s as i64) / 1000, "ST 2110 transmit: NIC clock check");
         }
-        let lead = if hw { LEAD_NS } else { 0 };
-        let batch = if hw { MIN_BATCH_NS } else { 0 };
+        // Built ahead: everything with tx_pp; without it only rate paced
+        // streams (the queue spaces them; frame starts are held below).
+        let lead_of = |s: &Active| if hw || s.rate_paced { LEAD_NS } else { 0 };
+        let batch_of = |s: &Active| if hw || s.rate_paced { MIN_BATCH_NS } else { 0 };
         // Passes over 400 µs: logged at most every 10 s, with the count since.
         let mut slow_passes = 0u64;
         let mut last_slow_log: Option<Instant> = None;
@@ -836,6 +843,9 @@ pub(crate) mod dpdk {
             let mut slowest: (u128, &'static str, Option<StreamKey>) = (pass_start.elapsed().as_micros(), "clock read", None);
             let mut worked = false;
             for s in streams.iter_mut() {
+                let (lead, batch) = (lead_of(&**s), batch_of(&**s));
+                // Rate paced without tx_pp: a frame (field) starts only at its time.
+                let hold_starts = !hw && s.rate_paced;
                 if !s.started {
                     s.start_after(t + lead);
                     s.started = true;
@@ -844,7 +854,7 @@ pub(crate) mod dpdk {
                     s.resync_after(t + lead);
                 }
                 // Nothing to build, send or publish: skip without reading the clock.
-                let due = s.next_time() + batch <= t + lead;
+                let due = s.next_time() + batch <= t + lead && !(hold_starts && s.at_unit_start() && s.next_time() > t);
                 if !due
                     && s.legs.iter().all(|l| l.pending.is_empty())
                     && pass_start.saturating_duration_since(s.last_publish) < PUBLISH_EVERY
@@ -856,6 +866,9 @@ pub(crate) mod dpdk {
                 while due && built < BURST && s.next_time() <= t + lead {
                     let when = s.next_time();
                     let unit_start = s.at_unit_start();
+                    if hold_starts && unit_start && when > t {
+                        break;
+                    }
                     let len = s.write_next(&mut scratch);
                     let total = HDR_LEN + len;
                     // 0 = right behind the previous packet of this queue
@@ -953,7 +966,7 @@ pub(crate) mod dpdk {
             }
             // Packets queued this pass whose send time had already passed
             // when the pass ended: the NIC counts these as timestamp_past.
-            if hw && worked {
+            if nic_clock && worked {
                 let t_end = now();
                 for s in streams.iter_mut() {
                     for (i, leg) in s.legs.iter_mut().enumerate() {
