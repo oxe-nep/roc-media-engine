@@ -743,6 +743,31 @@ mod dpdk {
             macs.push(mac);
         }
         let clock_port = ports[0];
+        // Rate pacing (no tx_pp): NIC time from a clock thread, see `ClockOffset`.
+        let clock = match rate.is_some() && !hw {
+            true => {
+                let off = crate::tx::dpdk::new_clock_offset();
+                let o = off.clone();
+                std::thread::Builder::new()
+                    .name("st2110-clock".into())
+                    .spawn(move || {
+                        if unsafe { roc_dpdk_thread_register() } != 0 {
+                            tracing::warn!("ST 2110: rte_thread_register failed for the clock thread");
+                        }
+                        crate::tx::dpdk::run_clock(clock_port, o)
+                    })
+                    .map_err(|e| format!("spawn clock thread: {e}"))?;
+                let t0 = std::time::Instant::now();
+                while off.load(std::sync::atomic::Ordering::Relaxed) == i64::MIN && t0.elapsed() < std::time::Duration::from_secs(1) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if off.load(std::sync::atomic::Ordering::Relaxed) == i64::MIN {
+                    tracing::warn!("ST 2110: no NIC clock offset yet; transmit threads read the NIC clock directly until there is");
+                }
+                Some(off)
+            }
+            false => None,
+        };
         let mut threads = Vec::new();
         for (i, &cpu) in cpus.iter().enumerate() {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -750,6 +775,7 @@ mod dpdk {
             let pool = crate::tx::dpdk::Pool(pool);
             let busy_ns = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let busy = busy_ns.clone();
+            let clock = clock.clone();
             std::thread::Builder::new()
                 .name(format!("st2110-tx{i}"))
                 .spawn(move || {
@@ -762,7 +788,7 @@ mod dpdk {
                         return;
                     }
                     let _ = up_tx.send(Ok(()));
-                    crate::tx::dpdk::run(pool, clock_port, hw, rate.is_some(), ts_gap, rx, busy)
+                    crate::tx::dpdk::run(pool, clock_port, hw, clock, ts_gap, rx, busy)
                 })
                 .map_err(|e| format!("spawn transmit thread: {e}"))?;
             up_rx.recv().unwrap_or(Err("transmit thread exited".into()))?;

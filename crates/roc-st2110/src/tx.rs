@@ -565,7 +565,7 @@ pub(crate) mod dpdk {
     //! each due packet once and sending a copy on every leg, timestamped.
 
     use std::ffi::{c_int, c_void};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -769,16 +769,69 @@ pub(crate) mod dpdk {
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
     }
 
+    /// CLOCK_MONOTONIC_RAW in ns (not slewed: a steady base for `ClockOffset`).
+    fn mono_raw_ns() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: plain clock read into a local.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    /// NIC (PTP) time minus CLOCK_MONOTONIC_RAW, ns; `i64::MIN` until known.
+    /// Without tx_pp the NIC clock is a PCI BAR read, and on ConnectX-6 Dx
+    /// that read stalls the CPU ~3 ms every ~10 s: `run_clock` takes the
+    /// stalls off the transmit threads, which read only the CPU clock.
+    pub type ClockOffset = Arc<AtomicI64>;
+
+    pub fn new_clock_offset() -> ClockOffset {
+        Arc::new(AtomicI64::new(i64::MIN))
+    }
+
+    /// Keeps `offset` current (every 10 ms) until no transmit thread holds it.
+    /// Samples whose read took over 20 µs are dropped (a stall: the midpoint
+    /// would be off by up to half of it).
+    pub fn run_clock(clock_port: u16, offset: ClockOffset) {
+        const EVERY: Duration = Duration::from_millis(10);
+        const MAX_READ_NS: u64 = 20_000;
+        let (mut stalls, mut max_read, mut since) = (0u64, 0u64, Instant::now());
+        while Arc::strong_count(&offset) > 1 {
+            let mut c = 0u64;
+            let m1 = mono_raw_ns();
+            let rc = unsafe { roc_dpdk_read_clock(clock_port, &mut c) };
+            let m2 = mono_raw_ns();
+            let took = m2 - m1;
+            max_read = max_read.max(took);
+            if rc == 0 && c > 0 && took <= MAX_READ_NS {
+                offset.store(c as i64 - ((m1 + m2) / 2) as i64, Ordering::Relaxed);
+            } else {
+                stalls += 1;
+            }
+            if since.elapsed() >= Duration::from_secs(600) {
+                tracing::info!(slow_reads = stalls, max_read_us = max_read / 1000, "ST 2110 transmit: NIC clock reads (10 min)");
+                (stalls, max_read, since) = (0, 0, Instant::now());
+            }
+            std::thread::sleep(EVERY);
+        }
+    }
+
     /// The thread body. `clock_port`: the port whose clock (PTP, TAI ns) is
     /// "now" and timestamps the packets; `hw` = the NIC paces (tx_pp).
-    /// `nic_clock`: read "now" from the NIC even without tx_pp (rate pacing:
-    /// frame starts are timed in software against PTP, the queue rate limit
-    /// spaces the rest; on ConnectX-6 Dx a rate limit and wait-on-time
-    /// scheduling cannot be combined).
+    /// `clock`: without tx_pp, "now" is NIC time via this offset (rate
+    /// pacing: frame starts are timed in software against PTP, the queue
+    /// rate limit spaces the rest; on ConnectX-6 Dx a rate limit and
+    /// wait-on-time scheduling cannot be combined).
     /// `busy_ns` adds up the time of passes that built or sent packets.
     /// `ts_gap`: see `St2110Config::tx_ts_gap_ns`.
-    pub fn run(pool: Pool, clock_port: u16, hw: bool, nic_clock: bool, ts_gap: u64, cmds: Receiver<Cmd>, busy_ns: Arc<AtomicU64>) {
-        let nic_clock = hw || nic_clock;
+    pub fn run(
+        pool: Pool,
+        clock_port: u16,
+        hw: bool,
+        clock: Option<ClockOffset>,
+        ts_gap: u64,
+        cmds: Receiver<Cmd>,
+        busy_ns: Arc<AtomicU64>,
+    ) {
+        let nic_clock = hw || clock.is_some();
         let mut streams: Vec<Box<Active>> = Vec::new();
         let mut scratch = vec![0u8; 2048];
         let sys_tai = || {
@@ -786,6 +839,11 @@ pub(crate) mod dpdk {
             d.as_nanos() as u64 + 37_000_000_000
         };
         let now = || {
+            if !hw {
+                if let Some(off) = clock.as_ref().map(|o| o.load(Ordering::Relaxed)).filter(|&o| o != i64::MIN) {
+                    return (mono_raw_ns() as i64 + off) as u64;
+                }
+            }
             if nic_clock {
                 let mut c = 0u64;
                 if unsafe { roc_dpdk_read_clock(clock_port, &mut c) } == 0 && c > 0 {
@@ -969,6 +1027,12 @@ pub(crate) mod dpdk {
             if nic_clock && worked {
                 let t_end = now();
                 for s in streams.iter_mut() {
+                    // Software timed (no tx_pp, not rate paced): built at its
+                    // time, so always "after" it; lateness shows as skips.
+                    if !hw && !s.rate_paced {
+                        s.legs.iter_mut().for_each(|l| l.sent_when.clear());
+                        continue;
+                    }
                     for (i, leg) in s.legs.iter_mut().enumerate() {
                         if leg.sent_when.is_empty() {
                             continue;
