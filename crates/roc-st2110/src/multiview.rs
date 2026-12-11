@@ -11,7 +11,7 @@
 //! hands a frame over whenever the transmit thread is about to need one —
 //! production follows consumption, so nothing is repeated or dropped.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -387,6 +387,9 @@ struct Shared {
 }
 
 static ACTIVE: LazyLock<Mutex<Vec<Arc<Shared>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// `ACTIVE.len()`, read without the lock on the receive workers' hot path
+/// (set under the lock wherever `ACTIVE` changes).
+static ACTIVE_N: AtomicUsize = AtomicUsize::new(0);
 
 /// What the engine knows about the channel on input N (UMD text, REC tally).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -404,12 +407,15 @@ pub fn set_tallies(t: std::collections::HashMap<u32, Tally>) {
 
 /// Is `device` on any multiviewer?
 pub fn wants(device: u32) -> bool {
-    device > 0 && ACTIVE.lock().iter().any(|m| m.devices.contains(&device))
+    device > 0 && ACTIVE_N.load(Ordering::Relaxed) > 0 && ACTIVE.lock().iter().any(|m| m.devices.contains(&device))
 }
 
 /// From a receive worker: the newest frame of `device` (a reference; the
 /// scaler threads do the work).
 pub fn offer_video(device: u32, fmt: &VideoFormat, frame: &FrameRef) {
+    if ACTIVE_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let mvs = ACTIVE.lock();
     for mv in mvs.iter() {
         for (i, _) in mv.devices.iter().enumerate().filter(|(_, d)| **d == device) {
@@ -460,6 +466,9 @@ fn avoid_cpus(_cpus: &[u32]) {}
 
 /// From a receive worker: audio of `device` (interleaved S32LE, 8 channels) for the meters.
 pub fn offer_peaks(device: u32, peaks: &[f32]) {
+    if ACTIVE_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let mvs = ACTIVE.lock();
     for mv in mvs.iter() {
         for (i, _) in mv.devices.iter().enumerate().filter(|(_, d)| **d == device) {
@@ -474,7 +483,7 @@ pub fn offer_peaks(device: u32, peaks: &[f32]) {
 
 /// From a receive worker: audio of `device` (interleaved S32LE, 8 channels) for the meters.
 pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
-    if ACTIVE.lock().is_empty() {
+    if ACTIVE_N.load(Ordering::Relaxed) == 0 {
         return;
     }
     let mut peak = [0f32; METERS];
@@ -497,7 +506,11 @@ pub struct Multiview {
 impl Drop for Multiview {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        ACTIVE.lock().retain(|m| !Arc::ptr_eq(m, &self.shared));
+        {
+            let mut a = ACTIVE.lock();
+            a.retain(|m| !Arc::ptr_eq(m, &self.shared));
+            ACTIVE_N.store(a.len(), Ordering::Relaxed);
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -537,7 +550,11 @@ impl Multiview {
             tile_w_pg,
             tile_h,
         });
-        ACTIVE.lock().push(shared.clone());
+        {
+            let mut a = ACTIVE.lock();
+            a.push(shared.clone());
+            ACTIVE_N.store(a.len(), Ordering::Relaxed);
+        }
         let queue = FrameQueue::default();
         let stop = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();

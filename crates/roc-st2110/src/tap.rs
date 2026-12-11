@@ -10,7 +10,7 @@
 //! receivers produce).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, LazyLock};
 
@@ -86,6 +86,46 @@ static ANY_VIDEO: LazyLock<Mutex<Vec<AnyVideoTap>>> = LazyLock::new(|| Mutex::ne
 static RAW_AUDIO: LazyLock<Mutex<Vec<RawAudioTap>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 static NEXT_TAP: AtomicU64 = AtomicU64::new(1);
 
+// Tap counts, read without a lock on the receive workers' hot path (every
+// audio chunk / video frame of every input); set under the list's lock
+// wherever the list changes. With no listener a worker takes no lock.
+static VIDEO_N: AtomicUsize = AtomicUsize::new(0);
+static ANY_VIDEO_N: AtomicUsize = AtomicUsize::new(0);
+static RAW_AUDIO_N: AtomicUsize = AtomicUsize::new(0);
+/// Audio taps on inputs (module taps are fed by `publish_audio`).
+static INPUT_AUDIO_N: AtomicUsize = AtomicUsize::new(0);
+/// Of those, taps following the timecode output's input.
+static FOLLOW_TC_N: AtomicUsize = AtomicUsize::new(0);
+
+fn count_audio(taps: &[AudioTap]) {
+    let inputs = taps.iter().filter(|t| matches!(t.stream, StreamId::Input(_)));
+    INPUT_AUDIO_N.store(inputs.clone().count(), Ordering::Relaxed);
+    FOLLOW_TC_N.store(inputs.filter(|t| t.follow_tc).count(), Ordering::Relaxed);
+}
+
+/// Where an audio chunk goes; taken out of the tap list so the push (which
+/// locks the ring the transmit thread reads) runs without the list's lock.
+enum AudioTarget {
+    Ring(AudioRing),
+    Delay(crate::delay::AudioIn),
+}
+
+impl AudioTarget {
+    fn of(t: &AudioTap) -> Self {
+        match &t.delay {
+            Some(d) => AudioTarget::Delay(d.clone()),
+            None => AudioTarget::Ring(t.ring.clone()),
+        }
+    }
+
+    fn push(&self, s32le_8ch: &[u8]) {
+        match self {
+            AudioTarget::Delay(d) => d.offer(s32le_8ch),
+            AudioTarget::Ring(r) => r.push_s32le_8ch(s32le_8ch),
+        }
+    }
+}
+
 /// Last video format published on each module stream.
 static MODULE_FORMATS: LazyLock<Mutex<HashMap<String, VideoFormat>>> = LazyLock::new(Default::default);
 
@@ -100,12 +140,26 @@ pub enum TapGuard {
 impl Drop for TapGuard {
     fn drop(&mut self) {
         match self {
-            TapGuard::Video(q) => VIDEO.lock().retain(|t| !t.queue.same(q)),
-            TapGuard::Audio(r) => AUDIO
-                .lock()
-                .retain(|t| !Arc::ptr_eq(&t.ring.inner, &r.inner)),
-            TapGuard::AnyVideo(id) => ANY_VIDEO.lock().retain(|t| t.id != *id),
-            TapGuard::RawAudio(id) => RAW_AUDIO.lock().retain(|t| t.id != *id),
+            TapGuard::Video(q) => {
+                let mut v = VIDEO.lock();
+                v.retain(|t| !t.queue.same(q));
+                VIDEO_N.store(v.len(), Ordering::Relaxed);
+            }
+            TapGuard::Audio(r) => {
+                let mut a = AUDIO.lock();
+                a.retain(|t| !Arc::ptr_eq(&t.ring.inner, &r.inner));
+                count_audio(&a);
+            }
+            TapGuard::AnyVideo(id) => {
+                let mut v = ANY_VIDEO.lock();
+                v.retain(|t| t.id != *id);
+                ANY_VIDEO_N.store(v.len(), Ordering::Relaxed);
+            }
+            TapGuard::RawAudio(id) => {
+                let mut a = RAW_AUDIO.lock();
+                a.retain(|t| t.id != *id);
+                RAW_AUDIO_N.store(a.len(), Ordering::Relaxed);
+            }
         }
     }
 }
@@ -115,12 +169,14 @@ impl Drop for TapGuard {
 /// `delay_of`'s delay ([`crate::delay`]) if given.
 pub fn subscribe_video(stream: StreamId, fmt: &VideoFormat, delay_of: Option<u32>) -> (FrameQueue, TapGuard) {
     let queue = FrameQueue::default();
-    VIDEO.lock().push(VideoTap {
+    let mut v = VIDEO.lock();
+    v.push(VideoTap {
         stream,
         fmt: fmt.clone(),
         queue: queue.clone(),
         delay: delay_of.map(|sender| crate::delay::video(sender, queue.clone())),
     });
+    VIDEO_N.store(v.len(), Ordering::Relaxed);
     (queue.clone(), TapGuard::Video(queue))
 }
 
@@ -128,12 +184,14 @@ pub fn subscribe_video(stream: StreamId, fmt: &VideoFormat, delay_of: Option<u32
 /// `delay_of`'s delay if given.
 pub fn subscribe_audio(stream: StreamId, channels: u16, delay_of: Option<u32>) -> (AudioRing, TapGuard) {
     let ring = AudioRing::new(channels);
-    AUDIO.lock().push(AudioTap {
+    let mut a = AUDIO.lock();
+    a.push(AudioTap {
         stream,
         follow_tc: false,
         ring: ring.clone(),
         delay: delay_of.map(|sender| crate::delay::audio(sender, ring.clone())),
     });
+    count_audio(&a);
     (ring.clone(), TapGuard::Audio(ring))
 }
 
@@ -142,7 +200,9 @@ pub fn subscribe_audio(stream: StreamId, channels: u16, delay_of: Option<u32>) -
 pub fn subscribe_video_any(stream: StreamId, depth: usize) -> (Receiver<(VideoFormat, crate::tx::FrameRef)>, TapGuard) {
     let (tx, rx) = sync_channel(depth.max(1));
     let id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
-    ANY_VIDEO.lock().push(AnyVideoTap { id, stream, tx });
+    let mut v = ANY_VIDEO.lock();
+    v.push(AnyVideoTap { id, stream, tx });
+    ANY_VIDEO_N.store(v.len(), Ordering::Relaxed);
     (rx, TapGuard::AnyVideo(id))
 }
 
@@ -151,7 +211,9 @@ pub fn subscribe_video_any(stream: StreamId, depth: usize) -> (Receiver<(VideoFo
 pub fn subscribe_audio_raw(stream: StreamId, depth: usize) -> (Receiver<Vec<u8>>, TapGuard) {
     let (tx, rx) = sync_channel(depth.max(1));
     let id = NEXT_TAP.fetch_add(1, Ordering::Relaxed);
-    RAW_AUDIO.lock().push(RawAudioTap { id, stream, tx });
+    let mut a = RAW_AUDIO.lock();
+    a.push(RawAudioTap { id, stream, tx });
+    RAW_AUDIO_N.store(a.len(), Ordering::Relaxed);
     (rx, TapGuard::RawAudio(id))
 }
 
@@ -186,25 +248,40 @@ pub fn tap_audio(device: u32, channels: u16) -> (AudioRing, TapGuard) {
 /// Audio of whichever input the timecode output plays (default `device`).
 pub fn tap_audio_following_tc(device: u32, channels: u16) -> (AudioRing, TapGuard) {
     let ring = AudioRing::new(channels);
-    AUDIO.lock().push(AudioTap {
+    let mut a = AUDIO.lock();
+    a.push(AudioTap {
         stream: StreamId::Input(device),
         follow_tc: true,
         ring: ring.clone(),
         delay: None,
     });
+    count_audio(&a);
     (ring.clone(), TapGuard::Audio(ring))
 }
 
 fn dispatch_video(stream: &StreamId, fmt: &VideoFormat, frame: &crate::tx::FrameRef) {
-    for t in ANY_VIDEO.lock().iter().filter(|t| t.stream == *stream) {
-        let _ = t.tx.try_send((fmt.clone(), frame.clone()));
-    }
-    let taps = VIDEO.lock();
-    for t in taps.iter().filter(|t| t.stream == *stream && t.fmt.same_raster(fmt)) {
-        match &t.delay {
-            Some(d) => d.offer(frame.clone()),
-            None => t.queue.push(frame.clone()),
+    if ANY_VIDEO_N.load(Ordering::Relaxed) > 0 {
+        for t in ANY_VIDEO.lock().iter().filter(|t| t.stream == *stream) {
+            let _ = t.tx.try_send((fmt.clone(), frame.clone()));
         }
+    }
+    if VIDEO_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // Queue pushes lock the queue the transmit thread reads: done after
+    // the list's lock is released (delay offers are a try_send).
+    let mut queues = Vec::new();
+    {
+        let taps = VIDEO.lock();
+        for t in taps.iter().filter(|t| t.stream == *stream && t.fmt.same_raster(fmt)) {
+            match &t.delay {
+                Some(d) => d.offer(frame.clone()),
+                None => queues.push(t.queue.clone()),
+            }
+        }
+    }
+    for q in queues {
+        q.push(frame.clone());
     }
 }
 
@@ -251,8 +328,8 @@ pub fn forget(stream: &StreamId) {
 /// worker, so the frame is only shared when needed.)
 pub fn wants_video(device: u32) -> bool {
     let me = StreamId::Input(device);
-    VIDEO.lock().iter().any(|t| t.stream == me)
-        || ANY_VIDEO.lock().iter().any(|t| t.stream == me)
+    (VIDEO_N.load(Ordering::Relaxed) > 0 && VIDEO.lock().iter().any(|t| t.stream == me))
+        || (ANY_VIDEO_N.load(Ordering::Relaxed) > 0 && ANY_VIDEO.lock().iter().any(|t| t.stream == me))
         || crate::multiview::wants(device)
         || crate::scope::wants(device)
 }
@@ -269,36 +346,44 @@ pub fn has_subscribers(stream: &StreamId) -> bool {
 pub fn offer_audio(device: u32, s32le_8ch: &[u8]) {
     crate::multiview::offer_audio(device, s32le_8ch);
     raw_audio(&StreamId::Input(device), s32le_8ch);
-    let taps = AUDIO.lock();
-    let tc_input = taps.iter().any(|t| t.follow_tc).then(|| crate::tc_burn::control().input);
-    for t in taps.iter().filter(|t| {
-        let want = match (&t.stream, t.follow_tc) {
-            (StreamId::Input(d), true) => tc_input.flatten().unwrap_or(*d),
-            (StreamId::Input(d), false) => *d,
-            (StreamId::Module(_), _) => return false,
-        };
-        want == device
-    }) {
-        match &t.delay {
-            Some(d) => d.offer(s32le_8ch),
-            None => t.ring.push_s32le_8ch(s32le_8ch),
-        }
+    if INPUT_AUDIO_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    // Outside the list's lock (it has its own).
+    let tc_input = if FOLLOW_TC_N.load(Ordering::Relaxed) > 0 { crate::tc_burn::control().input } else { None };
+    let targets: Vec<AudioTarget> = AUDIO
+        .lock()
+        .iter()
+        .filter(|t| {
+            let want = match (&t.stream, t.follow_tc) {
+                (StreamId::Input(d), true) => tc_input.unwrap_or(*d),
+                (StreamId::Input(d), false) => *d,
+                (StreamId::Module(_), _) => return false,
+            };
+            want == device
+        })
+        .map(AudioTarget::of)
+        .collect();
+    for t in &targets {
+        t.push(s32le_8ch);
     }
 }
 
 /// From a module: an audio chunk of its stream (interleaved S32LE, 8 channels).
 pub fn publish_audio(stream: &StreamId, s32le_8ch: &[u8]) {
     raw_audio(stream, s32le_8ch);
-    let taps = AUDIO.lock();
-    for t in taps.iter().filter(|t| t.stream == *stream) {
-        match &t.delay {
-            Some(d) => d.offer(s32le_8ch),
-            None => t.ring.push_s32le_8ch(s32le_8ch),
-        }
+    // The pushes lock rings the transmit threads read: not under the list's
+    // lock, which every receive worker needs.
+    let targets: Vec<AudioTarget> = AUDIO.lock().iter().filter(|t| t.stream == *stream).map(AudioTarget::of).collect();
+    for t in &targets {
+        t.push(s32le_8ch);
     }
 }
 
 fn raw_audio(stream: &StreamId, s32le_8ch: &[u8]) {
+    if RAW_AUDIO_N.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let taps = RAW_AUDIO.lock();
     for t in taps.iter().filter(|t| t.stream == *stream) {
         let _ = t.tx.try_send(s32le_8ch.to_vec());

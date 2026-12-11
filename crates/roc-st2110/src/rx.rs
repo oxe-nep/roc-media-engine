@@ -530,6 +530,7 @@ mod dpdk {
             let cmd = match cmds.recv_timeout(Duration::from_secs(1)) {
                 Ok(c) => c,
                 Err(RecvTimeoutError::Timeout) => {
+                    read_rx_counters(&ports, &status);
                     if let Some(t) = tx.as_mut() {
                         read_tx_counters(&ports, &status);
                         let load = t.load();
@@ -798,6 +799,37 @@ mod dpdk {
         Ok(TxHandle { threads, placed: Vec::new(), ports: ports.to_vec(), macs, rate })
     }
 
+    /// Port counters, on the control thread: on mlx5 a stats read goes
+    /// through the kernel / firmware and can take milliseconds, which a
+    /// receive worker must not spend (its queues stall), let alone under the
+    /// status lock (every other worker waits for it).
+    fn read_rx_counters(ports: &[u16], status: &Arc<Mutex<RxStatus>>) {
+        let mut out = Vec::new();
+        for &port in ports {
+            let mut p = PortStatus::default();
+            let mut up: c_int = 0;
+            unsafe {
+                roc_dpdk_port_stats(port, &mut p.ipackets, &mut p.imissed, &mut p.ierrors, &mut p.rx_nombuf);
+                roc_dpdk_port_info(port, &mut p.ibytes, &mut p.obytes, &mut p.opackets, &mut p.oerrors, &mut up, &mut p.speed_mbps);
+            }
+            p.link_up = up != 0;
+            out.push(p);
+        }
+        let mut st = status.lock();
+        for (dst, src) in st.ports.iter_mut().zip(out) {
+            dst.ipackets = src.ipackets;
+            dst.imissed = src.imissed;
+            dst.ierrors = src.ierrors;
+            dst.rx_nombuf = src.rx_nombuf;
+            dst.ibytes = src.ibytes;
+            dst.obytes = src.obytes;
+            dst.opackets = src.opackets;
+            dst.oerrors = src.oerrors;
+            dst.link_up = src.link_up;
+            dst.speed_mbps = src.speed_mbps;
+        }
+    }
+
     fn read_tx_counters(ports: &[u16], status: &Arc<Mutex<RxStatus>>) {
         let mut out = Vec::new();
         for &p in ports {
@@ -836,7 +868,7 @@ mod dpdk {
         status: Arc<Mutex<RxStatus>>,
         ready: std::sync::mpsc::Sender<Result<Vec<u16>, String>>,
     ) {
-        let ports = match cfg {
+        let _ports = match cfg {
             Some(cfg) => match init(&cfg) {
                 Ok(p) => {
                     let mut s = status.lock();
@@ -869,8 +901,6 @@ mod dpdk {
                 ports
             }
         };
-        let read_ports = idx == 0;
-
         let mut streams: Vec<Active> = Vec::new();
         let mut bufs: [Mbuf; BURST] = [std::ptr::null_mut(); BURST];
         let mut last_stats = Instant::now();
@@ -926,33 +956,18 @@ mod dpdk {
                 }
             }
 
+            // Port counters are read on the control thread (`read_rx_counters`).
             let since = last_stats.elapsed();
             if since >= Duration::from_secs(1) {
-                last_stats = Instant::now();
-                let mut st = status.lock();
-                if let Some(w) = st.workers.get_mut(idx) {
-                    w.streams = streams.len();
-                    w.busy_pct = (busy.as_secs_f64() / since.as_secs_f64() * 1000.0).round() / 10.0;
-                }
-                busy = Duration::ZERO;
-                if read_ports {
-                    for (i, &port) in ports.iter().enumerate() {
-                        let p = &mut st.ports[i];
-                        unsafe {
-                            roc_dpdk_port_stats(port, &mut p.ipackets, &mut p.imissed, &mut p.ierrors, &mut p.rx_nombuf);
-                            let mut up: c_int = 0;
-                            roc_dpdk_port_info(
-                                port,
-                                &mut p.ibytes,
-                                &mut p.obytes,
-                                &mut p.opackets,
-                                &mut p.oerrors,
-                                &mut up,
-                                &mut p.speed_mbps,
-                            );
-                            p.link_up = up != 0;
-                        }
+                // try_lock: a worker never waits for the status lock (retried
+                // on the next pass; the busy window grows until it gets it).
+                if let Some(mut st) = status.try_lock() {
+                    if let Some(w) = st.workers.get_mut(idx) {
+                        w.streams = streams.len();
+                        w.busy_pct = (busy.as_secs_f64() / since.as_secs_f64() * 1000.0).round() / 10.0;
                     }
+                    busy = Duration::ZERO;
+                    last_stats = Instant::now();
                 }
             }
         }
