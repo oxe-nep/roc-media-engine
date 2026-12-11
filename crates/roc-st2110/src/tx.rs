@@ -586,6 +586,10 @@ pub(crate) mod dpdk {
     const LEAD_NS: u64 = 500_000;
     /// Behind by more than this: skip ahead instead of bursting late packets.
     const LATE_NS: u64 = 2_000_000;
+    /// Rate pacing: how far after its time a packet may be handed to the NIC
+    /// before it counts as late (frame starts are released at their time,
+    /// so the pass that sends them always ends a little after; ~160 µs seen).
+    const RATE_LATE_TOLERANCE_NS: u64 = 250_000;
     /// Packets built per stream per loop pass (fairness).
     const BURST: usize = 64;
     /// With hardware pacing, a stream is built only once this much of it is
@@ -1033,15 +1037,22 @@ pub(crate) mod dpdk {
                         s.legs.iter_mut().for_each(|l| l.sent_when.clear());
                         continue;
                     }
+                    // Rate paced: a frame's first packet is held until its
+                    // time, so it (and what follows in the pass) is always a
+                    // little "after" it; only past the tolerance is it late.
+                    // late_max_ns still shows the real worst lag.
+                    let tol = if !hw && s.rate_paced { RATE_LATE_TOLERANCE_NS } else { 0 };
                     for (i, leg) in s.legs.iter_mut().enumerate() {
                         if leg.sent_when.is_empty() {
                             continue;
                         }
-                        let late = leg.sent_when.partition_point(|w| *w < t_end);
+                        if leg.sent_when[0] < t_end {
+                            leg.late_max_ns = leg.late_max_ns.max(t_end - leg.sent_when[0]);
+                        }
+                        let late = leg.sent_when.partition_point(|w| *w + tol < t_end);
                         if late > 0 {
                             let lag = t_end - leg.sent_when[0];
                             leg.late += late as u64;
-                            leg.late_max_ns = leg.late_max_ns.max(lag);
                             if leg.last_late_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                                 leg.last_late_log = Some(Instant::now());
                                 tracing::debug!(
